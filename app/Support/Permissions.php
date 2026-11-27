@@ -148,6 +148,8 @@ class Permissions
     public const MANUAL_BILLING_VIEW = 'manual_billing.view';
     public const MANUAL_BILLING_CONFIRM = 'manual_billing.confirm';
     public const MANUAL_BILLING_SKIP = 'manual_billing.skip';
+    public const MANUAL_BILLING_ADJUST = 'manual_billing.adjust';
+    public const CREDITS_BALANCE_ADJUST_REVERSE = 'credits.balance.adjust.reverse';
 
     public const USERS_VIEW = 'users.view';
     public const USERS_CREATE = 'users.create';
@@ -306,6 +308,8 @@ class Permissions
             self::MANUAL_BILLING_VIEW => ['name' => 'Ver control manual de facturación', 'group' => 'Facturación'],
             self::MANUAL_BILLING_CONFIRM => ['name' => 'Confirmar facturación manual', 'group' => 'Facturación'],
             self::MANUAL_BILLING_SKIP => ['name' => 'Clasificar no facturada', 'group' => 'Facturación'],
+            self::MANUAL_BILLING_ADJUST => ['name' => 'Ajustar inventario de control', 'group' => 'Facturación'],
+            self::CREDITS_BALANCE_ADJUST_REVERSE => ['name' => 'Revertir ajustes de crédito', 'group' => 'Créditos'],
             self::USERS_VIEW => ['name' => 'Ver usuarios', 'group' => 'Usuarios'],
             self::USERS_CREATE => ['name' => 'Crear usuarios', 'group' => 'Usuarios'],
             self::USERS_UPDATE => ['name' => 'Editar usuarios', 'group' => 'Usuarios'],

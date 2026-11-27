@@ -280,6 +280,23 @@ class AccountReceivableController extends Controller
         return back()->with('success', 'Ajuste de saldo registrado. No se modificaron facturas ni asignaciones existentes.');
     }
 
+    public function reverseBalanceAdjustment(Request $request, CustomerCreditBalanceAdjustment $adjustment): RedirectResponse
+    {
+        $this->ensureAvailable($request, Permissions::CREDITS_BALANCE_ADJUST_REVERSE);
+        abort_unless((int) $adjustment->business_id === (int) currentBusinessId(), 403);
+        $data = $request->validate(['idempotency_key' => ['required','string','min:8','max:120'], 'reason' => ['required','string','min:3','max:2000']]);
+        DB::transaction(function () use ($adjustment, $data, $request) {
+            $original = CustomerCreditBalanceAdjustment::query()->lockForUpdate()->findOrFail($adjustment->id);
+            if ($original->reversed_at) throw \Illuminate\Validation\ValidationException::withMessages(['adjustment' => 'Este ajuste ya fue revertido.']);
+            $account = CustomerCreditAccount::query()->lockForUpdate()->findOrFail($original->customer_credit_account_id);
+            $next = $original->direction === 'debit' ? bcsub((string)$account->current_balance,(string)$original->amount,2) : bcadd((string)$account->current_balance,(string)$original->amount,2);
+            if (bccomp($next,'0',2)<0) throw \Illuminate\Validation\ValidationException::withMessages(['adjustment'=>'La reversión dejaría el saldo negativo.']);
+            $reverse = CustomerCreditBalanceAdjustment::query()->firstOrCreate(['business_id'=>$original->business_id,'idempotency_key'=>$data['idempotency_key']],['branch_id'=>$original->branch_id,'customer_id'=>$original->customer_id,'customer_credit_account_id'=>$account->id,'direction'=>$original->direction==='debit'?'credit':'debit','amount'=>$original->amount,'reason'=>'Reversión: '.$data['reason'],'reversal_of_id'=>$original->id,'created_by'=>$request->user()->id]);
+            if ($reverse->wasRecentlyCreated) { $account->update(['current_balance'=>$next]); CustomerAccountMovement::query()->create(['business_id'=>$original->business_id,'branch_id'=>$original->branch_id,'customer_id'=>$original->customer_id,'customer_credit_account_id'=>$account->id,'type'=>'manual_adjustment_reversal','direction'=>$reverse->direction,'description'=>'Reversión de ajuste manual','amount'=>$original->amount,'balance_after'=>$next,'notes'=>$data['reason'],'metadata'=>['adjustment_id'=>$original->id,'reversal_id'=>$reverse->id],'created_by'=>$request->user()->id]); $original->update(['reversed_at'=>now(),'reversed_by'=>$request->user()->id]); }
+        });
+        return back()->with('success','Ajuste revertido.');
+    }
+
     public function cancelPayment(Request $request, CustomerCreditPayment $payment): RedirectResponse
     {
         $this->ensureAvailable($request, Permissions::CREDITS_PAYMENTS_CANCEL);

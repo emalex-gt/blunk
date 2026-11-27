@@ -194,6 +194,9 @@ Route::middleware('auth')->group(function () {
         Route::post('/sales', [SaleController::class, 'store'])->middleware(['module:pos', 'permission:pos.sell'])->name('sales.store');
         Route::get('/manual-billing-controls', [ManualBillingControlController::class, 'index'])->middleware(['module:pos', 'permission:manual_billing.view'])->name('manual-billing.index');
         Route::get('/manual-billing-controls/inventory', [ManualBillingControlController::class, 'inventory'])->middleware(['module:pos', 'permission:manual_billing.view'])->name('manual-billing.inventory');
+        Route::post('/manual-billing-controls/bulk', [ManualBillingControlController::class, 'bulkResolve'])->middleware(['module:pos'])->name('manual-billing.bulk');
+        Route::post('/manual-billing-controls/adjustments', [ManualBillingControlController::class, 'adjust'])->middleware(['module:pos','permission:manual_billing.adjust'])->name('manual-billing.adjust');
+        Route::post('/manual-billing-controls/adjustments/{adjustment}/reverse', [ManualBillingControlController::class, 'reverseAdjustment'])->middleware(['module:pos','permission:manual_billing.adjust'])->name('manual-billing.adjustments.reverse');
         Route::post('/manual-billing-controls/{control}', [ManualBillingControlController::class, 'resolve'])->middleware(['module:pos'])->name('manual-billing.resolve');
         Route::get('/quotations', [QuotationController::class, 'index'])->middleware(['module:pos', 'permission:quotations.view'])->name('quotations.index');
         Route::post('/quotations', [QuotationController::class, 'store'])->middleware(['module:pos', 'permission:quotations.create'])->name('quotations.store');
@@ -256,6 +259,9 @@ Route::middleware('auth')->group(function () {
             Route::post('/credits/accounts/{customer}/adjustments', [AccountReceivableController::class, 'storeBalanceAdjustment'])
                 ->middleware('permission:credits.balance.adjust')
                 ->name('credits.accounts.adjustments.store');
+            Route::post('/credits/adjustments/{adjustment}/reverse', [AccountReceivableController::class, 'reverseBalanceAdjustment'])
+                ->middleware('permission:credits.balance.adjust.reverse')
+                ->name('credits.adjustments.reverse');
             Route::post('/credits/payments/{payment}/cancel', [AccountReceivableController::class, 'cancelPayment'])
                 ->middleware('permission:credits.payments.cancel')
                 ->name('credits.payments.cancel');
