@@ -112,6 +112,7 @@ class FelCancellationFinalizer
                     'cancelled_by' => $actor->id,
                     'cancellation_reason' => $lockedRequest->reason,
                 ]);
+                app(\App\Services\ManualBillingControlService::class)->cancel($sale);
 
                 CashRegisterClosingCorrections::recordSaleCancellation(
                     $sale,

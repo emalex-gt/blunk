@@ -1901,6 +1901,7 @@ class SaleController extends Controller
                 'cancelled_by' => $request->user()->id,
                 'cancellation_reason' => $data['reason'],
             ]);
+            app(\App\Services\ManualBillingControlService::class)->cancel($sale);
 
             CashRegisterClosingCorrections::recordSaleCancellation(
                 $sale,

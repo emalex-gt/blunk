@@ -426,6 +426,8 @@ class RoutePreSaleInvoiceService
                             }
                         }
 
+                        app(\App\Services\ManualBillingControlService::class)->capture($sale);
+
                         if (! $isCreditSale && ! $isUnpaidRouteReceipt && ! $skipPaymentPosting) {
                             $sale->payments()->create([
                                 'business_id' => $sale->business_id,

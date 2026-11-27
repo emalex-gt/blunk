@@ -21,4 +21,18 @@ class ManualBillingControlService
         foreach ($items as $item) $control->items()->firstOrCreate(['sale_item_id' => $item->id], ['product_id' => $item->product_id, 'quantity' => $item->quantity]);
         return $control;
     }
+
+    public function resolve(ManualBillingControl $control, string $status, ?string $reason, int $userId): ManualBillingControl
+    {
+        if (! in_array($status, ['confirmed', 'not_invoiced'], true)) throw new \InvalidArgumentException('Estado de control inválido.');
+        if ($control->status !== 'pending') return $control;
+        if ($status === 'not_invoiced' && blank($reason)) throw \Illuminate\Validation\ValidationException::withMessages(['reason' => 'Debes indicar el motivo.']);
+        $control->update(['status' => $status, 'reason' => $reason, 'resolved_by' => $userId, 'resolved_at' => now()]);
+        return $control->refresh();
+    }
+
+    public function cancel(Sale $sale): void
+    {
+        ManualBillingControl::query()->where('business_id', $sale->business_id)->where('sale_id', $sale->id)->where('status', 'pending')->update(['status' => 'cancelled', 'resolved_at' => now()]);
+    }
 }

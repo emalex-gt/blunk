@@ -145,6 +145,9 @@ class Permissions
     public const CREDITS_STATEMENT_VIEW = 'credits.statement.view';
     public const CREDITS_LIMITS_MANAGE = 'credits.limits.manage';
     public const CREDITS_BALANCE_ADJUST = 'credits.balance.adjust';
+    public const MANUAL_BILLING_VIEW = 'manual_billing.view';
+    public const MANUAL_BILLING_CONFIRM = 'manual_billing.confirm';
+    public const MANUAL_BILLING_SKIP = 'manual_billing.skip';
 
     public const USERS_VIEW = 'users.view';
     public const USERS_CREATE = 'users.create';
@@ -300,6 +303,9 @@ class Permissions
             self::CREDITS_STATEMENT_VIEW => ['name' => 'Ver estados de cuenta', 'group' => 'Créditos'],
             self::CREDITS_LIMITS_MANAGE => ['name' => 'Gestionar límites de crédito', 'group' => 'Créditos'],
             self::CREDITS_BALANCE_ADJUST => ['name' => 'Ajustar saldo de crédito', 'group' => 'Créditos'],
+            self::MANUAL_BILLING_VIEW => ['name' => 'Ver control manual de facturación', 'group' => 'Facturación'],
+            self::MANUAL_BILLING_CONFIRM => ['name' => 'Confirmar facturación manual', 'group' => 'Facturación'],
+            self::MANUAL_BILLING_SKIP => ['name' => 'Clasificar no facturada', 'group' => 'Facturación'],
             self::USERS_VIEW => ['name' => 'Ver usuarios', 'group' => 'Usuarios'],
             self::USERS_CREATE => ['name' => 'Crear usuarios', 'group' => 'Usuarios'],
             self::USERS_UPDATE => ['name' => 'Editar usuarios', 'group' => 'Usuarios'],

@@ -89,6 +89,7 @@ export default function Form({
         route_cash_custody_policy?: 'collector_custody_until_settlement' | 'immediate_branch_register';
         enable_credit_sales?: boolean;
         credit_statement_view?: 'standard' | 'notebook';
+        manual_billing_control_enabled?: boolean;
         enable_credit_reservations?: boolean;
         reserve_stock_on_credit_reservations?: boolean;
         allow_negative_stock?: boolean;
@@ -135,6 +136,7 @@ export default function Form({
         route_cash_custody_policy: settings.route_cash_custody_policy ?? 'collector_custody_until_settlement',
         enable_credit_sales: settings.enable_credit_sales ?? false,
         credit_statement_view: settings.credit_statement_view ?? 'standard',
+        manual_billing_control_enabled: settings.manual_billing_control_enabled ?? false,
         enable_credit_reservations: settings.enable_credit_reservations ?? false,
         reserve_stock_on_credit_reservations: settings.reserve_stock_on_credit_reservations ?? true,
         allow_negative_stock: settings.allow_negative_stock ?? false,
@@ -449,6 +451,7 @@ export default function Form({
                                     </select>
                                 </Field>
                             </div>
+                            <div className="mt-3"><Toggle checked={data.manual_billing_control_enabled} onChange={(checked) => setData('manual_billing_control_enabled', checked)} label="Control manual de facturación" description="Registra una revisión administrativa para productos marcados al finalizar ventas." /></div>
                             <div className="mt-3">
                                 <Toggle
                                     checked={data.enable_credit_reservations}

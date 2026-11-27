@@ -15,6 +15,7 @@ use App\Http\Controllers\CreditReceiptController;
 use App\Http\Controllers\FiscalDocumentIntentController;
 use App\Http\Controllers\InventoryTransferController;
 use App\Http\Controllers\OperationDraftController;
+use App\Http\Controllers\ManualBillingControlController;
 use App\Http\Controllers\ReportController;
 use App\Http\Controllers\RouteController;
 use App\Http\Controllers\RoutePreSaleCollectionController;
@@ -191,6 +192,8 @@ Route::middleware('auth')->group(function () {
             ->middleware(['module:pos', 'permission:pos.sell'])
             ->name('sales.trace.timing');
         Route::post('/sales', [SaleController::class, 'store'])->middleware(['module:pos', 'permission:pos.sell'])->name('sales.store');
+        Route::get('/manual-billing-controls', [ManualBillingControlController::class, 'index'])->middleware(['module:pos', 'permission:manual_billing.view'])->name('manual-billing.index');
+        Route::post('/manual-billing-controls/{control}', [ManualBillingControlController::class, 'resolve'])->middleware(['module:pos'])->name('manual-billing.resolve');
         Route::get('/quotations', [QuotationController::class, 'index'])->middleware(['module:pos', 'permission:quotations.view'])->name('quotations.index');
         Route::post('/quotations', [QuotationController::class, 'store'])->middleware(['module:pos', 'permission:quotations.create'])->name('quotations.store');
         Route::get('/quotations/{quotation}/edit', [QuotationController::class, 'edit'])->middleware(['module:pos', 'permission:quotations.create', 'permission:pos.view'])->name('quotations.edit');

@@ -42,6 +42,7 @@ type Product = {
     stock: number | string;
     min_stock: number | string;
     allow_decimal_quantity: boolean;
+    requires_manual_billing_control?: boolean;
     location: string | null;
     is_active: boolean;
     image_url: string | null;
@@ -114,6 +115,7 @@ type ProductForm = {
     stock: string;
     min_stock: string;
     allow_decimal_quantity: boolean;
+    requires_manual_billing_control: boolean;
     location: string;
     is_active: boolean;
     image: File | null;
@@ -146,6 +148,7 @@ const emptyForm: ProductForm = {
     stock: '0',
     min_stock: '0',
     allow_decimal_quantity: false,
+    requires_manual_billing_control: false,
     location: '',
     is_active: true,
     image: null,
@@ -512,6 +515,7 @@ export default function ProductIndex({
             stock: String(product.stock),
             min_stock: String(product.min_stock),
             allow_decimal_quantity: product.allow_decimal_quantity,
+            requires_manual_billing_control: product.requires_manual_billing_control ?? false,
             location: product.location ?? '',
             is_active: product.is_active,
             image: null,
@@ -985,6 +989,7 @@ export default function ProductIndex({
                         <input type="checkbox" checked={data.allow_decimal_quantity} onChange={(event) => setData('allow_decimal_quantity', event.target.checked)} className="mt-0.5 rounded border-slate-300 text-orange-600 focus:ring-orange-500" />
                         <span><span className="font-semibold text-slate-900">Permitir cantidades decimales</span><span className="mt-1 block text-xs text-slate-500">Permite fracciones de hasta cuatro decimales en operaciones de inventario habilitadas.</span></span>
                     </label>
+                        <label className="flex items-start gap-2 text-sm text-slate-700"><input type="checkbox" checked={data.requires_manual_billing_control} onChange={(event) => setData('requires_manual_billing_control', event.target.checked)} className="mt-0.5 rounded border-slate-300 text-orange-600 focus:ring-orange-500" /><span><span className="font-medium">Requiere control manual de facturación</span><span className="block text-xs text-slate-500">Se captura al finalizar ventas sólo si el tenant lo habilitó.</span></span></label>
 
                     <div className="grid grid-cols-2 gap-3">
                         <div>

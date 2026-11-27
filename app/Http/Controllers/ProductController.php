@@ -437,6 +437,7 @@ class ProductController extends Controller
             'stock' => ['required', 'numeric', 'decimal:0,4', 'min:0'],
             'min_stock' => ['required', 'numeric', 'decimal:0,4', 'min:0'],
             'allow_decimal_quantity' => ['sometimes', 'boolean'],
+            'requires_manual_billing_control' => ['sometimes', 'boolean'],
             'location' => ['nullable', 'string', 'max:255'],
             'location_name' => ['nullable', 'string', 'max:255'],
             'is_active' => ['boolean'],
@@ -470,6 +471,7 @@ class ProductController extends Controller
         }
         $data['brand_id'] = $data['brand_id'] ?? null;
         $data['allow_decimal_quantity'] = (bool) ($data['allow_decimal_quantity'] ?? $product?->allow_decimal_quantity ?? false);
+        $data['requires_manual_billing_control'] = (bool) ($data['requires_manual_billing_control'] ?? $product?->requires_manual_billing_control ?? false);
         $quantityProduct = new Product(['allow_decimal_quantity' => $data['allow_decimal_quantity']]);
         $data['stock'] = ProductQuantityPolicy::absolute($quantityProduct, $data['stock']);
         $data['min_stock'] = ProductQuantityPolicy::absolute($quantityProduct, $data['min_stock']);
