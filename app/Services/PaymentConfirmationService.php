@@ -1,0 +1,192 @@
+<?php
+
+namespace App\Services;
+
+use App\Models\Business;
+use App\Models\CustomerCreditPayment;
+use App\Models\PaymentConfirmation;
+use App\Models\Purchase;
+use App\Models\Sale;
+use App\Models\SalePayment;
+use App\Models\TenantSetting;
+use App\Support\CheckoutPaymentMethods;
+use Illuminate\Database\Eloquent\Builder;
+use Illuminate\Support\Facades\DB;
+
+class PaymentConfirmationService
+{
+    public const TYPES = ['sale', 'purchase', 'customer_payment'];
+
+    public const PERMISSIONS = [
+        'payment_confirmations.view' => 'Consultar confirmaciones de pagos',
+        'payment_confirmations.confirm' => 'Confirmar pagos',
+        'payment_confirmations.observe' => 'Observar pagos',
+        'payment_confirmations.reverse' => 'Revertir confirmaciones de pagos',
+        'payment_confirmations.configure' => 'Configurar confirmaciones de pagos',
+    ];
+
+    public static function canonicalMethod(string $method): string
+    {
+        return $method === 'bank_transfer' ? 'transfer' : $method;
+    }
+
+    public static function methods(string $country, string $type): array
+    {
+        return CheckoutPaymentMethods::forOperation($country, $type);
+    }
+
+    public function documentLinks(string $type, int $business, ?int $branch, array $ids): array
+    {
+        if (! $branch || ! $ids || ! \App\Support\Permissions::userHas(auth()->user(), 'payment_confirmations.view')) {
+            return [];
+        }
+
+        return PaymentConfirmation::query()->where('business_id', $business)->where('branch_id', $branch)
+            ->where('operation_type', $type)->whereIn('operation_id', $ids)
+            ->get(['id', 'operation_id', 'payment_method', 'status'])->groupBy('operation_id')->toArray();
+    }
+
+    public function salePayment(SalePayment $payment): void
+    {
+        if (($payment->status ?? 'captured') !== 'captured') {
+            return;
+        }
+
+        $sale = $payment->sale()->where('business_id', $payment->business_id)->first();
+        if (! $sale || ($sale->status ?? 'completed') !== 'completed') {
+            return;
+        }
+
+        $this->capture('sale', $sale, $payment->method, $payment->amount, [
+            'component_id' => $payment->id,
+            'customer_id' => $sale->customer_id,
+            'document_number' => (string) $sale->business_number,
+            'reference' => $payment->reference,
+            'registered_at' => $payment->collected_at ?? $payment->created_at,
+            'registered_by' => $payment->collected_by ?? $sale->created_by,
+        ]);
+    }
+
+    public function purchase(Purchase $purchase): void
+    {
+        if (($purchase->status ?? 'completed') !== 'completed') {
+            return;
+        }
+
+        $this->capture('purchase', $purchase, (string) $purchase->payment_method, $purchase->total, [
+            'supplier_id' => $purchase->supplier_id,
+            'document_number' => $purchase->purchase_number ?? (string) $purchase->business_number,
+            'reference' => $purchase->supplier_invoice_number,
+            'registered_by' => $purchase->created_by,
+        ]);
+    }
+
+    public function creditPayment(CustomerCreditPayment $payment): void
+    {
+        if ($payment->status !== 'completed') {
+            return;
+        }
+
+        $this->capture('customer_payment', $payment, $payment->payment_method, $payment->amount, [
+            'customer_id' => $payment->customer_id,
+            'document_number' => (string) $payment->payment_number,
+            'reference' => $payment->reference,
+            'registered_by' => $payment->created_by,
+        ]);
+    }
+
+    private function capture(string $type, Sale|Purchase|CustomerCreditPayment $source, string $method, string $amount, array $attributes): void
+    {
+        if (! $source->branch_id || bccomp($amount, '0', 5) <= 0 || $method === 'credit') {
+            return;
+        }
+
+        $setting = TenantSetting::query()->where('business_id', $source->business_id)->first();
+        $method = self::canonicalMethod($method);
+        if (! $setting?->payment_confirmations_enabled
+            || ! in_array($method, $setting->payment_confirmation_methods[$type] ?? [], true)) {
+            return;
+        }
+
+        $business = Business::query()->findOrFail($source->business_id);
+        if (! in_array($method, array_column(self::methods((string) $business->country, $type), 'id'), true)) {
+            return;
+        }
+
+        PaymentConfirmation::query()->firstOrCreate([
+            'business_id' => $source->business_id,
+            'operation_type' => $type,
+            'operation_id' => $source->id,
+            'component_id' => $attributes['component_id'] ?? 0,
+        ], $attributes + [
+            'branch_id' => $source->branch_id,
+            'payment_method' => $method,
+            'amount' => $amount,
+            'currency' => $business->currency,
+            'registered_at' => $source->created_at,
+            'status' => 'pending',
+        ]);
+    }
+
+    public function cancel(string $type, int $business, int $operation, ?int $component = null, ?int $actor = null): void
+    {
+        DB::transaction(function () use ($type, $business, $operation, $component, $actor) {
+            PaymentConfirmation::query()->where('business_id', $business)->where('operation_type', $type)
+                ->where('operation_id', $operation)->when($component !== null, fn ($q) => $q->where('component_id', $component))
+                ->where('status', '!=', 'cancelled')->orderBy('id')->lockForUpdate()->get()
+                ->each(fn ($record) => $this->apply($record, 'cancelled', $actor, null));
+        });
+    }
+
+    public function transition(Builder $scope, int $id, string $action, int $version, int $actor, ?string $reason): string
+    {
+        return DB::transaction(function () use ($scope, $id, $action, $version, $actor, $reason) {
+            $record = (clone $scope)->lockForUpdate()->find($id);
+            if (! $record) {
+                return 'rejected';
+            }
+
+            $target = match ($action) {
+                'confirm' => 'confirmed',
+                'observe' => 'observed',
+                'reopen', 'reverse' => 'pending',
+            };
+            if ($record->status === $target) {
+                return 'skipped';
+            }
+            $allowed = match ($action) {
+                'confirm' => ['pending', 'observed'],
+                'observe' => ['pending'],
+                'reopen' => ['observed'],
+                'reverse' => ['confirmed'],
+            };
+            if ($record->version !== $version || ! in_array($record->status, $allowed, true)) {
+                return 'rejected';
+            }
+
+            $this->apply($record, $target, $actor, $reason);
+
+            return 'updated';
+        }, 3);
+    }
+
+    private function apply(PaymentConfirmation $record, string $status, ?int $actor, ?string $reason): void
+    {
+        $now = now();
+        $record->history()->create([
+            'version' => $record->version + 1,
+            'from_status' => $record->status,
+            'to_status' => $status,
+            'actor_id' => $actor,
+            'occurred_at' => $now,
+            'reason' => $reason,
+        ]);
+        $changes = ['status' => $status, 'version' => $record->version + 1];
+        if ($status === 'confirmed') {
+            $changes += ['confirmed_at' => $now, 'confirmed_on' => null, 'confirmed_by' => $actor];
+        } elseif ($status === 'pending') {
+            $changes += ['confirmed_at' => null, 'confirmed_on' => null, 'confirmed_by' => null];
+        }
+        $record->update($changes);
+    }
+}

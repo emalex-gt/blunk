@@ -41,6 +41,27 @@ class RoutePreSaleInvoiceTest extends TestCase
 {
     use RefreshDatabase;
 
+    public function test_payment_confirmation_starts_only_when_picked_route_sale_is_converted(): void
+    {
+        [$business, $admin, $branch] = $this->tenant();
+        $business->tenantSetting->update(['payment_confirmations_enabled' => true, 'payment_confirmation_methods' => ['sale' => ['cash']]]);
+        $product = $this->product($business, $branch);
+        $preSale = $this->pickedPreSale($business, $branch, $admin, $product);
+        $this->openCashRegister($business, $branch, $admin);
+        $this->assertDatabaseCount('payment_confirmations', 0);
+
+        $payload = $this->invoicePayload('receipt', 'paid', 'cash', 'route-admin-confirmations');
+        for ($attempt = 0; $attempt < 2; $attempt++) {
+            $this->actingAs($admin)->post(route('routes.pre-sales.invoice', $preSale), $payload)->assertSessionHasNoErrors();
+        }
+        $sale = Sale::query()->where('business_id', $business->id)->sole();
+        $this->assertDatabaseCount('payment_confirmations', 1);
+        $this->assertDatabaseHas('payment_confirmations', [
+            'operation_type' => 'sale', 'operation_id' => $sale->id, 'component_id' => $sale->payments()->sole()->id,
+            'branch_id' => $branch->id, 'payment_method' => 'cash', 'status' => 'pending', 'amount' => 100,
+        ]);
+    }
+
     protected function setUp(): void
     {
         parent::setUp();

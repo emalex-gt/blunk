@@ -171,6 +171,16 @@ Route::middleware('auth')->group(function () {
     })->name('tenant.switch');
 
     Route::middleware('tenant.active')->group(function () {
+        Route::prefix('payment-confirmations')->name('payment-confirmations.')
+            ->controller(\App\Http\Controllers\PaymentConfirmationController::class)->group(function () {
+                Route::get('/', 'index')->middleware('permission:payment_confirmations.view')->name('index');
+                Route::get('/export', 'export')->middleware('permission:payment_confirmations.view')->name('export');
+                Route::get('/settings', 'settings')->middleware('permission:payment_confirmations.configure')->name('settings');
+                Route::put('/settings', 'saveSettings')->middleware('permission:payment_confirmations.configure')->name('settings.save');
+                Route::post('/bulk', 'bulk')->middleware(['permission:payment_confirmations.view', 'permission:payment_confirmations.confirm'])->name('bulk');
+                Route::get('/{confirmation}', 'show')->whereNumber('confirmation')->middleware('permission:payment_confirmations.view')->name('show');
+                Route::patch('/{confirmation}', 'update')->whereNumber('confirmation')->middleware('permission:payment_confirmations.view')->name('update');
+            });
         Route::get('/operation-drafts', [OperationDraftController::class, 'index'])->name('operation-drafts.index');
         Route::get('/operation-drafts/pending-pos-fiscal-operations', [OperationDraftController::class, 'pendingPosFiscalOperations'])
             ->middleware(['module:pos', 'permission:pos.view'])

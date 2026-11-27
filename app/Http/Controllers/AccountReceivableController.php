@@ -88,6 +88,8 @@ class AccountReceivableController extends Controller
 
         return Inertia::render('Credits/Payments', [
             'payments' => $payments,
+            'paymentConfirmations' => app(\App\Services\PaymentConfirmationService::class)
+                ->documentLinks('customer_payment', $businessId, $branch->id, $payments->getCollection()->modelKeys()),
             'filters' => [
                 'date_from' => $range->dateFrom,
                 'date_to' => $range->dateTo,
@@ -140,6 +142,10 @@ class AccountReceivableController extends Controller
             'customer' => $customer->only(['id', 'name', 'doc_type', 'doc_number', 'address']),
             'account' => $account,
             'movements' => $movements,
+            'paymentConfirmations' => app(\App\Services\PaymentConfirmationService::class)
+                ->documentLinks('customer_payment', $businessId, $branch->id, $movements->getCollection()->pluck('payment_id')->filter()->all()),
+            'saleConfirmations' => app(\App\Services\PaymentConfirmationService::class)
+                ->documentLinks('sale', $businessId, $branch->id, $movements->getCollection()->pluck('sale_id')->filter()->all()),
             'filters' => ['date_from' => $range->dateFrom, 'date_to' => $range->dateTo],
             'opening_balance' => $openingBalance,
             'statement_view' => $statementView,
@@ -153,7 +159,7 @@ class AccountReceivableController extends Controller
         $businessId = currentBusinessId();
         $branch = BranchInventory::activeBranch($businessId);
         $country = (string) Business::query()->whereKey($businessId)->value('country');
-        $paymentMethods = [...CheckoutPaymentMethods::codesForCountry($country), 'bank_transfer', 'other'];
+        $paymentMethods = [...array_column(CheckoutPaymentMethods::forOperation($country, 'customer_payment'), 'id'), 'bank_transfer'];
         $data = $request->validate([
             'idempotency_key' => ['required', 'string', 'min:8', 'max:120'],
             'customer_id' => ['required', 'integer'],

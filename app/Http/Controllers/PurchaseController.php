@@ -340,6 +340,7 @@ class PurchaseController extends Controller
 
             $purchaseTotal = $this->roundDecimal(bcadd($total, $this->decimal($data['transport_cost'] ?? 0, 2), 5), 5);
             $purchase->update(['total' => $purchaseTotal]);
+            app(\App\Services\PaymentConfirmationService::class)->purchase($purchase);
 
             if ($paidFromCash && $cashSession && bccomp($purchaseTotal, '0', 5) > 0) {
                 $cashPurchaseAmount = (float) $this->roundDecimal($purchaseTotal, 2);
@@ -380,6 +381,8 @@ class PurchaseController extends Controller
         $this->authorizePurchaseBranch($request, $purchase);
 
         return Inertia::render('Purchases/Show', [
+            'paymentConfirmations' => app(\App\Services\PaymentConfirmationService::class)
+                ->documentLinks('purchase', $purchase->business_id, $purchase->branch_id, [$purchase->id])[$purchase->id] ?? [],
             'purchase' => $purchase->load([
                 'supplier:id,name',
                 'branch:id,name',

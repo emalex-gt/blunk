@@ -98,6 +98,8 @@ export default function Authenticated({
         hasModule('cash_register') && can('cash_register.view') ? { label: 'Caja', href: route('cash-register.index'), active: route().current('cash-register.*') } : null,
         creditSalesEnabled && can('credits.accounts.view') ? { label: 'Cuentas por cobrar', href: route('credits.accounts.index'), active: route().current('credits.accounts.*') } : null,
         creditSalesEnabled && (can('credits.payments.view') || can('credits.payments.create')) ? { label: 'Abonos', href: route('credits.payments.index'), active: route().current('credits.payments.*') } : null,
+        can('payment_confirmations.view') ? { label: 'Confirmaciones de pagos', href: route('payment-confirmations.index'), active: route().current('payment-confirmations.index') || route().current('payment-confirmations.show') } : null,
+        can('payment_confirmations.configure') ? { label: 'Configurar confirmaciones', href: route('payment-confirmations.settings'), active: route().current('payment-confirmations.settings') } : null,
         creditReservationsEnabled && canViewCredits ? { label: 'Reservas pendientes', href: route('credits.index'), active: route().current('credits.index') || route().current('credits.customers.*') || route().current('credits.receipts.*') } : null,
         hasModule('routes') && can('routes.work') ? { label: 'Mis rutas', href: route('routes.mobile.zones'), active: route().current('routes.mobile.*') } : null,
         hasModule('routes') && can('routes.manage') ? { label: 'Rutas', href: route('routes.zones.index'), active: route().current('routes.zones.*') } : null,

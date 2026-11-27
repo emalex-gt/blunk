@@ -1,3 +1,4 @@
+import { ConfirmationLinks, type ConfirmationRows } from '@/Pages/PaymentConfirmations/Shared';
 import AuthenticatedLayout from '@/Layouts/AuthenticatedLayout';
 import { formatCurrency } from '@/utils/currency';
 import { Head, Link, useForm, usePage } from '@inertiajs/react';
@@ -35,7 +36,7 @@ type Purchase = {
     items: PurchaseItem[];
 };
 
-export default function Show({ purchase, canCancel }: { purchase: Purchase; canCancel: boolean }) {
+export default function Show({ purchase, canCancel, paymentConfirmations }: { purchase: Purchase; canCancel: boolean; paymentConfirmations?: ConfirmationRows }) {
     const business = usePage().props.business as { country?: string | null } | null;
     const country = business?.country ?? 'GT';
     const purchaseNumber = `C-${purchase.business_number ?? purchase.id}`;
@@ -92,6 +93,7 @@ export default function Show({ purchase, canCancel }: { purchase: Purchase; canC
                             <Summary label="Proveedor" value={purchase.supplier?.name ?? 'Sin proveedor'} />
                             <Summary label="Sucursal" value={purchase.branch?.name ?? '-'} />
                             <Summary label="Forma de pago" value={paymentMethodLabel(purchase.payment_method)} />
+                            <ConfirmationLinks records={paymentConfirmations} />
                             <Summary label="Usuario" value={purchase.created_by?.name ?? '-'} />
                             <Summary label="Subtotal productos" value={formatCurrency(productsSubtotal, country, 5)} />
                             <Summary label="Transporte" value={formatCurrency(purchase.transport_cost ?? 0, country, 2)} />

@@ -1,3 +1,4 @@
+import { ConfirmationLinks, type ConfirmationRows } from '@/Pages/PaymentConfirmations/Shared';
 import AuthenticatedLayout from '@/Layouts/AuthenticatedLayout';
 import Toast from '@/Components/Toast';
 import { useToast } from '@/hooks/useToast';
@@ -117,7 +118,7 @@ function priceSourceLabel(source: SaleDetail['items'][number]['price_source']) {
     return source ? (priceSourceLabels[source] ?? source) : '-';
 }
 
-export default function Show({ sale }: { sale: SaleDetail; canCancel?: boolean }) {
+export default function Show({ sale, paymentConfirmations }: { sale: SaleDetail; canCancel?: boolean; paymentConfirmations?: ConfirmationRows }) {
     const page = usePage();
     const business = page.props.business as { country?: string | null } | null;
     const auth = page.props.auth as {
@@ -232,6 +233,7 @@ export default function Show({ sale }: { sale: SaleDetail; canCancel?: boolean }
 
     return (
         <AuthenticatedLayout header={<h2 className="text-xl font-semibold text-slate-950">Venta {sale.display_number}</h2>}>
+            <ConfirmationLinks records={paymentConfirmations} />
             <Head title={`Venta ${sale.display_number}`} />
             <Toast toasts={toast.toasts} onClose={toast.removeToast} />
 

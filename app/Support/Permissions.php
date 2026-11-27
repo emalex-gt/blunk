@@ -309,6 +309,10 @@ class Permissions
             self::MANUAL_BILLING_CONFIRM => ['name' => 'Confirmar facturación manual', 'group' => 'Facturación'],
             self::MANUAL_BILLING_SKIP => ['name' => 'Clasificar no facturada', 'group' => 'Facturación'],
             self::MANUAL_BILLING_ADJUST => ['name' => 'Ajustar inventario de control', 'group' => 'Facturación'],
+            ...array_map(
+                fn (string $name) => ['name' => $name, 'group' => 'Control de pagos'],
+                \App\Services\PaymentConfirmationService::PERMISSIONS,
+            ),
             self::CREDITS_BALANCE_ADJUST_REVERSE => ['name' => 'Revertir ajustes de crédito', 'group' => 'Créditos'],
             self::USERS_VIEW => ['name' => 'Ver usuarios', 'group' => 'Usuarios'],
             self::USERS_CREATE => ['name' => 'Crear usuarios', 'group' => 'Usuarios'],
@@ -336,6 +340,7 @@ class Permissions
         $tenantPermissions = array_values(array_filter(
             array_keys(self::catalog()),
             fn (string $permission) => ! str_starts_with($permission, 'super_admin.')
+                && ! str_starts_with($permission, 'payment_confirmations.')
         ));
 
         return [

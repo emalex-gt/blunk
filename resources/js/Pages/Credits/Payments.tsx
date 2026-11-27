@@ -1,3 +1,4 @@
+import { ConfirmationLinks, type ConfirmationRows } from '@/Pages/PaymentConfirmations/Shared';
 import AuthenticatedLayout from '@/Layouts/AuthenticatedLayout';
 import { makeOperationKey } from '@/lib/idempotency';
 import { formatCurrency } from '@/utils/currency';
@@ -21,10 +22,12 @@ export default function Payments({
     payments,
     filters,
     can_view_payments,
+    paymentConfirmations,
 }: {
     payments: PageData;
     filters: Record<string, string>;
     can_view_payments: boolean;
+    paymentConfirmations?: Record<number, ConfirmationRows>;
 }) {
     const page = usePage().props as {
         business?: { country?: string } | null;
@@ -126,7 +129,7 @@ export default function Payments({
                                                     {payment.customer.name}
                                                     <div className="text-xs text-slate-500">{payment.customer.doc_number}</div>
                                                 </td>
-                                                <td className="px-4 py-3">{payment.payment_method}</td>
+                                                <td className="px-4 py-3">{payment.payment_method}<ConfirmationLinks records={paymentConfirmations?.[payment.id]} /></td>
                                                 <td className="px-4 py-3 text-right font-semibold">{formatCurrency(payment.amount, country)}</td>
                                                 <td className="px-4 py-3">{payment.status}</td>
                                                 <td className="space-x-3 px-4 py-3 text-right">

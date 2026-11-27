@@ -189,6 +189,37 @@ class CriticalPosFelFlowTest extends TestCase
         $this->assertSame('2.0000', $line->fresh()->qty_pending);
     }
 
+    public function test_payment_confirmation_appears_after_fel_finalization_and_not_at_certification(): void
+    {
+        [$business, $user] = $this->tenant(country: 'GT', modules: ['pos', 'cash_register', 'fel_gt'], allowInvoices: true);
+        $business->tenantSetting->update(['payment_confirmations_enabled' => true, 'payment_confirmation_methods' => ['sale' => ['cash']]]);
+        $this->felSettings($business);
+        $this->setConfirmedFelBranchLocation($business);
+        $product = $this->product($business);
+        $this->openCashRegister($business, $user);
+        $certify = $this->successfulIntentCertification('UUID-ADMIN-CHECK');
+        $this->mockRealIntentPayload(function () use ($certify) {
+            $this->assertDatabaseCount('payment_confirmations', 0);
+            $this->assertDatabaseMissing('fiscal_document_intents', ['status' => FiscalDocumentIntent::FINALIZED]);
+
+            return $certify();
+        });
+
+        $payload = $this->salePayload($product, 1, 100, 'invoice', [
+            'name' => 'Consumidor Final', 'doc_type' => 'CF', 'doc_number' => 'CF',
+            'country' => 'GT', 'consumidor_final' => true,
+        ]);
+        $this->actingAs($user)->from(route('sales.create'))->post(route('sales.store'), $payload)->assertSessionHasNoErrors();
+        $intent = FiscalDocumentIntent::query()->where('business_id', $business->id)->sole();
+        $this->assertSame(FiscalDocumentIntent::FINALIZED, $intent->status);
+        $sale = Sale::query()->findOrFail($intent->finalized_sale_id);
+        $this->assertDatabaseCount('payment_confirmations', 1);
+        $this->assertDatabaseHas('payment_confirmations', [
+            'operation_type' => 'sale', 'operation_id' => $sale->id, 'component_id' => $sale->payments()->sole()->id,
+            'payment_method' => 'cash', 'amount' => 100,
+        ]);
+    }
+
     public function test_direct_fel_sale_preserves_a_decimal_quantity_in_the_payload_snapshot_sale_and_stock(): void
     {
         [$business, $user] = $this->tenant(country: 'GT', modules: ['pos', 'cash_register', 'fel_gt'], allowInvoices: true);

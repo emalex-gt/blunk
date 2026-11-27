@@ -1552,6 +1552,8 @@ class SaleController extends Controller
             : ($sale->electronicDocument?->response_payload ?? []);
 
         return Inertia::render('Sales/Show', [
+            'paymentConfirmations' => app(\App\Services\PaymentConfirmationService::class)
+                ->documentLinks('sale', $sale->business_id, $sale->branch_id, [$sale->id])[$sale->id] ?? [],
             'sale' => [
                 'id' => $sale->id,
                 'business_number' => $sale->business_number,
