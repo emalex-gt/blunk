@@ -249,6 +249,9 @@ Route::middleware('auth')->group(function () {
             Route::post('/credits/payments', [AccountReceivableController::class, 'storePayment'])
                 ->middleware('permission:credits.payments.create')
                 ->name('credits.payments.store');
+            Route::post('/credits/accounts/{customer}/adjustments', [AccountReceivableController::class, 'storeBalanceAdjustment'])
+                ->middleware('permission:credits.balance.adjust')
+                ->name('credits.accounts.adjustments.store');
             Route::post('/credits/payments/{payment}/cancel', [AccountReceivableController::class, 'cancelPayment'])
                 ->middleware('permission:credits.payments.cancel')
                 ->name('credits.payments.cancel');

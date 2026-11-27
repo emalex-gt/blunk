@@ -1,7 +1,7 @@
 import AuthenticatedLayout from '@/Layouts/AuthenticatedLayout';
 import { makeOperationKey } from '@/lib/idempotency';
 import { formatCurrency } from '@/utils/currency';
-import { Head, Link, router, useForm, usePage } from '@inertiajs/react';
+import { Head, Link, router, usePage } from '@inertiajs/react';
 import { FormEvent, useEffect, useRef, useState } from 'react';
 
 type Payment = {
@@ -15,20 +15,15 @@ type Payment = {
     branch: { name: string } | null;
     created_by: { name: string } | null;
 };
-type Customer = { id: number; name: string; doc_number: string | null };
 type PageData = { data: Payment[]; links: { url: string | null; label: string; active: boolean }[] };
 
 export default function Payments({
     payments,
-    customers,
     filters,
-    branch,
     can_view_payments,
 }: {
     payments: PageData;
-    customers: Customer[];
     filters: Record<string, string>;
-    branch: { name: string };
     can_view_payments: boolean;
 }) {
     const page = usePage().props as {
@@ -40,18 +35,8 @@ export default function Payments({
     const permissions = page.auth?.permissions ?? [];
     const [search, setSearch] = useState(filters.customer_search ?? '');
     const [method, setMethod] = useState(filters.payment_method ?? '');
-    const [paymentKey, setPaymentKey] = useState(() => makeOperationKey('credit-payment'));
     const [cancelingPaymentId, setCancelingPaymentId] = useState<number | null>(null);
-    const submitLockedRef = useRef(false);
     const cancelLockedRef = useRef(false);
-    const form = useForm({
-        idempotency_key: paymentKey,
-        customer_id: '',
-        amount: '',
-        payment_method: 'cash',
-        reference: '',
-        notes: '',
-    });
 
     useEffect(() => {
         if (page.flash?.credit_payment_print_url) {
@@ -66,34 +51,6 @@ export default function Payments({
             { ...filters, customer_search: search, payment_method: method },
             { preserveState: true, replace: true },
         );
-    }
-
-    function submitPayment(event: FormEvent) {
-        event.preventDefault();
-
-        if (submitLockedRef.current || form.processing) {
-            return;
-        }
-
-        submitLockedRef.current = true;
-        form.setData('idempotency_key', paymentKey);
-        form.post(route('credits.payments.store'), {
-            onSuccess: () => {
-                const nextKey = makeOperationKey('credit-payment');
-                setPaymentKey(nextKey);
-                form.setData({
-                    idempotency_key: nextKey,
-                    customer_id: '',
-                    amount: '',
-                    payment_method: 'cash',
-                    reference: '',
-                    notes: '',
-                });
-            },
-            onFinish: () => {
-                submitLockedRef.current = false;
-            },
-        });
     }
 
     function cancelPayment(paymentId: number) {
@@ -129,35 +86,6 @@ export default function Payments({
                     </Link>
                 </div>
 
-                {permissions.includes('credits.payments.create') && (
-                    <form onSubmit={submitPayment} className="grid gap-3 rounded-xl border border-orange-100 bg-white p-4 shadow-sm md:grid-cols-3">
-                        <h3 className="text-base font-semibold text-slate-900 md:col-span-3">Registrar abono · {branch.name}</h3>
-                        <select value={form.data.customer_id} onChange={(event) => form.setData('customer_id', event.target.value)} className="rounded-lg border-slate-300 text-sm">
-                            <option value="">Seleccionar cliente</option>
-                            {customers.map((customer) => (
-                                <option key={customer.id} value={customer.id}>
-                                    {customer.name} · {customer.doc_number}
-                                </option>
-                            ))}
-                        </select>
-                        <input type="number" min="0.01" step="0.01" value={form.data.amount} onChange={(event) => form.setData('amount', event.target.value)} placeholder="Monto" className="rounded-lg border-slate-300 text-sm" />
-                        <select value={form.data.payment_method} onChange={(event) => form.setData('payment_method', event.target.value)} className="rounded-lg border-slate-300 text-sm">
-                            <option value="cash">Efectivo</option>
-                            <option value="card">Tarjeta</option>
-                            <option value="bank_transfer">Transferencia bancaria</option>
-                            <option value="deposit">Depósito</option>
-                            <option value="check">Cheque</option>
-                            <option value="other">Otro</option>
-                        </select>
-                        <input value={form.data.reference} onChange={(event) => form.setData('reference', event.target.value)} placeholder="Referencia" className="rounded-lg border-slate-300 text-sm" />
-                        <input value={form.data.notes} onChange={(event) => form.setData('notes', event.target.value)} placeholder="Notas" className="rounded-lg border-slate-300 text-sm" />
-                        <button disabled={form.processing || submitLockedRef.current} className="rounded-lg bg-orange-600 px-4 py-2 text-sm font-semibold text-white disabled:bg-slate-300">
-                            {form.processing ? 'Registrando...' : 'Registrar abono'}
-                        </button>
-                        {Object.values(form.errors).length > 0 && <p className="text-sm font-semibold text-red-600 md:col-span-3">{Object.values(form.errors)[0]}</p>}
-                    </form>
-                )}
-
                 {can_view_payments && (
                     <>
                         <form onSubmit={filter} className="flex flex-wrap gap-3 rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
@@ -166,7 +94,8 @@ export default function Payments({
                                 <option value="">Todos los métodos</option>
                                 <option value="cash">Efectivo</option>
                                 <option value="card">Tarjeta</option>
-                                <option value="bank_transfer">Transferencia</option>
+                                <option value="transfer">Transferencia</option>
+                                <option value="bank_transfer">Transferencia (histórico)</option>
                                 <option value="deposit">Depósito</option>
                                 <option value="check">Cheque</option>
                                 <option value="other">Otro</option>

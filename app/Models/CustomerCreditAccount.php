@@ -38,4 +38,9 @@ class CustomerCreditAccount extends Model
     {
         return $this->hasMany(CustomerCreditPayment::class);
     }
+
+    public function balanceAdjustments(): HasMany
+    {
+        return $this->hasMany(CustomerCreditBalanceAdjustment::class, 'customer_credit_account_id');
+    }
 }

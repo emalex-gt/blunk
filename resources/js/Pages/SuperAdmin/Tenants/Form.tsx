@@ -88,6 +88,7 @@ export default function Form({
         route_delivery_tracking?: 'external' | 'in_app';
         route_cash_custody_policy?: 'collector_custody_until_settlement' | 'immediate_branch_register';
         enable_credit_sales?: boolean;
+        credit_statement_view?: 'standard' | 'notebook';
         enable_credit_reservations?: boolean;
         reserve_stock_on_credit_reservations?: boolean;
         allow_negative_stock?: boolean;
@@ -133,6 +134,7 @@ export default function Form({
         route_delivery_tracking: settings.route_delivery_tracking ?? 'external',
         route_cash_custody_policy: settings.route_cash_custody_policy ?? 'collector_custody_until_settlement',
         enable_credit_sales: settings.enable_credit_sales ?? false,
+        credit_statement_view: settings.credit_statement_view ?? 'standard',
         enable_credit_reservations: settings.enable_credit_reservations ?? false,
         reserve_stock_on_credit_reservations: settings.reserve_stock_on_credit_reservations ?? true,
         allow_negative_stock: settings.allow_negative_stock ?? false,
@@ -439,6 +441,14 @@ export default function Form({
                                 label="Permitir ventas al crédito"
                                 description="Permite finalizar ventas con condición de pago crédito y crear cuentas por cobrar."
                             />
+                            <div className="mt-3">
+                                <Field label="Vista de estado de cuenta" error={errors.credit_statement_view}>
+                                    <select className={inputClass} value={data.credit_statement_view} onChange={(event) => setData('credit_statement_view', event.target.value as 'standard' | 'notebook')}>
+                                        <option value="standard">Estándar</option>
+                                        <option value="notebook">Cuaderno cronológico</option>
+                                    </select>
+                                </Field>
+                            </div>
                             <div className="mt-3">
                                 <Toggle
                                     checked={data.enable_credit_reservations}

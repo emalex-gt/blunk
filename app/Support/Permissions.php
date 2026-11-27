@@ -144,6 +144,7 @@ class Permissions
     public const CREDITS_PAYMENTS_CANCEL = 'credits.payments.cancel';
     public const CREDITS_STATEMENT_VIEW = 'credits.statement.view';
     public const CREDITS_LIMITS_MANAGE = 'credits.limits.manage';
+    public const CREDITS_BALANCE_ADJUST = 'credits.balance.adjust';
 
     public const USERS_VIEW = 'users.view';
     public const USERS_CREATE = 'users.create';
@@ -298,6 +299,7 @@ class Permissions
             self::CREDITS_PAYMENTS_CANCEL => ['name' => 'Anular abonos', 'group' => 'Créditos'],
             self::CREDITS_STATEMENT_VIEW => ['name' => 'Ver estados de cuenta', 'group' => 'Créditos'],
             self::CREDITS_LIMITS_MANAGE => ['name' => 'Gestionar límites de crédito', 'group' => 'Créditos'],
+            self::CREDITS_BALANCE_ADJUST => ['name' => 'Ajustar saldo de crédito', 'group' => 'Créditos'],
             self::USERS_VIEW => ['name' => 'Ver usuarios', 'group' => 'Usuarios'],
             self::USERS_CREATE => ['name' => 'Crear usuarios', 'group' => 'Usuarios'],
             self::USERS_UPDATE => ['name' => 'Editar usuarios', 'group' => 'Usuarios'],
@@ -449,6 +451,7 @@ class Permissions
         $permissionIds = [];
         $summaryPermissionWasCreated = false;
         $inventoryAdjustmentsPermissionWasCreated = false;
+        $creditBalanceAdjustmentPermissionWasCreated = false;
         foreach (self::catalog() as $key => $meta) {
             $permissionPayload = [
                 'name' => $meta['name'],
@@ -472,6 +475,10 @@ class Permissions
 
             if ($key === self::REPORTS_INVENTORY_ADJUSTMENTS_VIEW && $permission->wasRecentlyCreated) {
                 $inventoryAdjustmentsPermissionWasCreated = true;
+            }
+
+            if ($key === self::CREDITS_BALANCE_ADJUST && $permission->wasRecentlyCreated) {
+                $creditBalanceAdjustmentPermissionWasCreated = true;
             }
         }
 
@@ -504,6 +511,12 @@ class Permissions
             if ($inventoryAdjustmentsPermissionWasCreated && ! $role->wasRecentlyCreated && in_array($key, ['owner', 'admin', 'reports'], true)) {
                 $role->permissions()->syncWithoutDetaching([
                     $permissionIds[self::REPORTS_INVENTORY_ADJUSTMENTS_VIEW],
+                ]);
+            }
+
+            if ($creditBalanceAdjustmentPermissionWasCreated && ! $role->wasRecentlyCreated && in_array($key, ['owner', 'admin'], true)) {
+                $role->permissions()->syncWithoutDetaching([
+                    $permissionIds[self::CREDITS_BALANCE_ADJUST],
                 ]);
             }
         }

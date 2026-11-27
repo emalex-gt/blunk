@@ -38,6 +38,7 @@ class TenantSetting extends Model
         'allow_receipts',
         'allow_invoices',
         'enable_credit_sales',
+        'credit_statement_view',
         'enable_credit_reservations',
         'reserve_stock_on_credit_reservations',
         'allow_negative_stock',

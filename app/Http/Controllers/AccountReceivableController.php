@@ -6,6 +6,7 @@ use App\Models\Business;
 use App\Models\Customer;
 use App\Models\CustomerAccountMovement;
 use App\Models\CustomerCreditAccount;
+use App\Models\CustomerCreditBalanceAdjustment;
 use App\Models\CustomerCreditPayment;
 use App\Models\TenantSetting;
 use App\Support\AccountsReceivable;
@@ -17,6 +18,8 @@ use App\Support\Permissions;
 use App\Support\Reports\ReportDateRange;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
+use Illuminate\Support\Carbon;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\Rule;
 use Inertia\Inertia;
 use Inertia\Response;
@@ -90,13 +93,6 @@ class AccountReceivableController extends Controller
                 'customer_search' => $search,
                 'payment_method' => $method,
             ],
-            'customers' => Customer::query()
-                ->where('business_id', $businessId)
-                ->whereHas('creditAccount', fn ($query) => $query->where('current_balance', '>', 0))
-                ->orderBy('name')
-                ->limit(100)
-                ->get(['id', 'name', 'doc_number']),
-            'branch' => $branch->only(['id', 'name']),
             'can_view_payments' => $canViewPayments,
         ]);
     }
@@ -108,16 +104,34 @@ class AccountReceivableController extends Controller
         $businessId = currentBusinessId();
         $branch = BranchInventory::activeBranch($businessId);
         $business = Business::query()->find($businessId);
-        $range = ReportDateRange::monthToDate($request, $business);
+        $range = $this->statementRange($request, $business);
         $account = AccountsReceivable::accountFor($customer, $branch->id);
+        $statementView = TenantSetting::query()
+            ->where('business_id', $businessId)
+            ->value('credit_statement_view') === 'notebook' ? 'notebook' : 'standard';
 
-        $movements = CustomerAccountMovement::query()
+        $movementQuery = CustomerAccountMovement::query()
             ->where('business_id', $businessId)
             ->where('branch_id', $branch->id)
             ->where('customer_id', $customer->id)
+            ->with([
+                'sale:id,business_number,total,credit_balance,payment_status,status,created_at',
+                'sale.items:id,sale_id,product_name,quantity,unit_price,total_before_discount,line_discount_amount,general_discount_amount,total_after_discount',
+                'payment:id,payment_number,payment_method,status,reference',
+                'createdBy:id,name',
+                'branch:id,name',
+            ]);
+
+        $openingBalance = (clone $movementQuery)
+            ->where('created_at', '<', $range->start)
+            ->latest('created_at')
+            ->latest('id')
+            ->value('balance_after') ?? '0.00';
+
+        $movements = $movementQuery
             ->whereBetween('created_at', [$range->start, $range->end])
-            ->with(['sale:id,business_number', 'payment:id,payment_number', 'createdBy:id,name', 'branch:id,name'])
-            ->latest()
+            ->oldest('created_at')
+            ->oldest('id')
             ->paginate(30)
             ->withQueryString();
 
@@ -126,6 +140,8 @@ class AccountReceivableController extends Controller
             'account' => $account,
             'movements' => $movements,
             'filters' => ['date_from' => $range->dateFrom, 'date_to' => $range->dateTo],
+            'opening_balance' => $openingBalance,
+            'statement_view' => $statementView,
             'branch' => $branch->only(['id', 'name']),
         ]);
     }
@@ -138,11 +154,15 @@ class AccountReceivableController extends Controller
         $data = $request->validate([
             'idempotency_key' => ['required', 'string', 'min:8', 'max:120'],
             'customer_id' => ['required', 'integer'],
-            'amount' => ['required', 'numeric', 'gt:0'],
-            'payment_method' => ['required', Rule::in(['cash', 'card', 'bank_transfer', 'deposit', 'check', 'other'])],
+            'amount' => ['required', 'regex:/^\d+(?:\.\d{1,2})?$/', 'gt:0'],
+            'payment_method' => ['required', Rule::in(['cash', 'card', 'transfer', 'bank_transfer', 'deposit', 'check', 'other'])],
             'reference' => ['nullable', 'string', 'max:255'],
             'notes' => ['nullable', 'string', 'max:2000'],
         ]);
+        // `bank_transfer` is retained only for historical payments. New payments use
+        // the common `transfer` identifier used by sales, purchases and reports.
+        $data['payment_method'] = $this->canonicalPaymentMethod($data['payment_method']);
+
         $customer = Customer::query()
             ->where('business_id', $businessId)
             ->findOrFail($data['customer_id']);
@@ -176,6 +196,88 @@ class AccountReceivableController extends Controller
         return back()
             ->with('success', 'Abono registrado correctamente.')
             ->with('credit_payment_print_url', route('credits.payments.print', $idempotencyResult->resultId));
+    }
+
+    public function storeBalanceAdjustment(Request $request, Customer $customer): RedirectResponse
+    {
+        $this->ensureAvailable($request, Permissions::CREDITS_BALANCE_ADJUST);
+        $this->ensureCustomer($customer);
+        $businessId = currentBusinessId();
+        $branch = BranchInventory::activeBranch($businessId);
+        $data = $request->validate([
+            'idempotency_key' => ['required', 'string', 'min:8', 'max:120'],
+            'direction' => ['required', Rule::in(['debit', 'credit'])],
+            'amount' => ['required', 'regex:/^\d+(?:\.\d{1,2})?$/', 'gt:0'],
+            'reason' => ['required', 'string', 'min:3', 'max:2000'],
+        ]);
+
+        app(IdempotencyService::class)->run(
+            $businessId,
+            $branch->id,
+            $request->user()->id,
+            'credit_balance_adjustment',
+            $data['idempotency_key'],
+            [
+                'business_id' => $businessId,
+                'branch_id' => $branch->id,
+                'customer_id' => $customer->id,
+                'direction' => $data['direction'],
+                'amount' => $this->moneyAmount($data['amount']),
+                'reason' => $data['reason'],
+            ],
+            function () use ($customer, $branch, $data, $request) {
+                return DB::transaction(function () use ($customer, $branch, $data, $request) {
+                    $account = AccountsReceivable::accountFor($customer, $branch->id, true);
+                    $amount = $this->moneyAmount($data['amount']);
+                    $current = (string) $account->current_balance;
+                    $nextBalance = $data['direction'] === 'debit'
+                        ? bcadd($current, $amount, 2)
+                        : bcsub($current, $amount, 2);
+
+                    if (bccomp($nextBalance, '0', 2) < 0) {
+                        throw \Illuminate\Validation\ValidationException::withMessages([
+                            'amount' => 'El ajuste no puede dejar un saldo de crédito negativo.',
+                        ]);
+                    }
+
+                    $adjustment = CustomerCreditBalanceAdjustment::query()->create([
+                        'business_id' => $customer->business_id,
+                        'branch_id' => $branch->id,
+                        'customer_id' => $customer->id,
+                        'customer_credit_account_id' => $account->id,
+                        'idempotency_key' => $data['idempotency_key'],
+                        'direction' => $data['direction'],
+                        'amount' => $amount,
+                        'reason' => $data['reason'],
+                        'created_by' => $request->user()->id,
+                    ]);
+
+                    $account->update(['current_balance' => $nextBalance]);
+                    CustomerAccountMovement::query()->create([
+                        'business_id' => $customer->business_id,
+                        'branch_id' => $branch->id,
+                        'customer_id' => $customer->id,
+                        'customer_credit_account_id' => $account->id,
+                        'type' => 'manual_adjustment',
+                        'direction' => $data['direction'],
+                        'description' => 'Ajuste manual de saldo',
+                        'amount' => $amount,
+                        'balance_after' => $nextBalance,
+                        'notes' => $data['reason'],
+                        'metadata' => ['adjustment_id' => $adjustment->id],
+                        'created_by' => $request->user()->id,
+                    ]);
+
+                    return [
+                        'result_id' => $adjustment->id,
+                        'response_payload' => ['adjustment_id' => $adjustment->id],
+                    ];
+                });
+            },
+            'credit_balance_adjustment',
+        );
+
+        return back()->with('success', 'Ajuste de saldo registrado. No se modificaron facturas ni asignaciones existentes.');
     }
 
     public function cancelPayment(Request $request, CustomerCreditPayment $payment): RedirectResponse
@@ -278,6 +380,35 @@ class AccountReceivableController extends Controller
             'payment_method' => $data['payment_method'] ?? null,
             'reference' => $data['reference'] ?? null,
             'notes' => $data['notes'] ?? null,
+        ];
+    }
+
+    private function canonicalPaymentMethod(string $method): string
+    {
+        return $method === 'bank_transfer' ? 'transfer' : $method;
+    }
+
+    private function moneyAmount(string|int|float $amount): string
+    {
+        return bcadd((string) $amount, '0', 2);
+    }
+
+    private function statementRange(Request $request, ?Business $business): object
+    {
+        $timezone = tenantTimezone($business);
+        $today = now($timezone);
+        $from = Carbon::parse((string) $request->query('date_from', $today->copy()->startOfMonth()->toDateString()), $timezone)->startOfDay();
+        $to = Carbon::parse((string) $request->query('date_to', $today->toDateString()), $timezone)->endOfDay();
+
+        if ($to->lt($from)) {
+            [$from, $to] = [$to->copy()->startOfDay(), $from->copy()->endOfDay()];
+        }
+
+        return (object) [
+            'start' => $from->utc(),
+            'end' => $to->utc(),
+            'dateFrom' => $from->toDateString(),
+            'dateTo' => $to->toDateString(),
         ];
     }
 }
