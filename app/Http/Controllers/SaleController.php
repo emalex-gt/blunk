@@ -1068,6 +1068,10 @@ class SaleController extends Controller
             }
 
             if (! $usesResilientFiscalIntent) {
+            // Persist the decision at finalization time. A later product setting
+            // change must never alter whether this historical sale needs review.
+            app(\App\Services\ManualBillingControlService::class)->capture($sale);
+
             foreach ($data['payments'] ?? [] as $payment) {
                 $details = $this->paymentDetails($payment['method'], $payment['details'] ?? []);
 

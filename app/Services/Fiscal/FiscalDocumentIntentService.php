@@ -426,6 +426,10 @@ class FiscalDocumentIntentService
                 $this->applyCommercialEffects($intent, $sale, $payload);
             }
 
+            // The control is idempotent per sale and captures the product flags
+            // only when commercial effects are finalized.
+            app(\App\Services\ManualBillingControlService::class)->capture($sale->refresh());
+
             $this->attachCertificationToSale($intent, $sale);
             $intent->update(['status' => FiscalDocumentIntent::FINALIZED, 'finalized_at' => now(), 'last_finalization_error' => null]);
 
