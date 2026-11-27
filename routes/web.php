@@ -193,6 +193,7 @@ Route::middleware('auth')->group(function () {
             ->name('sales.trace.timing');
         Route::post('/sales', [SaleController::class, 'store'])->middleware(['module:pos', 'permission:pos.sell'])->name('sales.store');
         Route::get('/manual-billing-controls', [ManualBillingControlController::class, 'index'])->middleware(['module:pos', 'permission:manual_billing.view'])->name('manual-billing.index');
+        Route::get('/manual-billing-controls/inventory', [ManualBillingControlController::class, 'inventory'])->middleware(['module:pos', 'permission:manual_billing.view'])->name('manual-billing.inventory');
         Route::post('/manual-billing-controls/{control}', [ManualBillingControlController::class, 'resolve'])->middleware(['module:pos'])->name('manual-billing.resolve');
         Route::get('/quotations', [QuotationController::class, 'index'])->middleware(['module:pos', 'permission:quotations.view'])->name('quotations.index');
         Route::post('/quotations', [QuotationController::class, 'store'])->middleware(['module:pos', 'permission:quotations.create'])->name('quotations.store');
