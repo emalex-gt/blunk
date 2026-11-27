@@ -12,6 +12,7 @@ use App\Models\TenantSetting;
 use App\Support\AccountsReceivable;
 use App\Support\BranchInventory;
 use App\Support\BusinessLogo;
+use App\Support\CheckoutPaymentMethods;
 use App\Support\Credits;
 use App\Support\IdempotencyService;
 use App\Support\Permissions;
@@ -151,11 +152,13 @@ class AccountReceivableController extends Controller
         $this->ensureAvailable($request, Permissions::CREDITS_PAYMENTS_CREATE);
         $businessId = currentBusinessId();
         $branch = BranchInventory::activeBranch($businessId);
+        $country = (string) Business::query()->whereKey($businessId)->value('country');
+        $paymentMethods = [...CheckoutPaymentMethods::codesForCountry($country), 'bank_transfer', 'other'];
         $data = $request->validate([
             'idempotency_key' => ['required', 'string', 'min:8', 'max:120'],
             'customer_id' => ['required', 'integer'],
             'amount' => ['required', 'regex:/^\d+(?:\.\d{1,2})?$/', 'gt:0'],
-            'payment_method' => ['required', Rule::in(['cash', 'card', 'transfer', 'bank_transfer', 'deposit', 'check', 'other'])],
+            'payment_method' => ['required', Rule::in($paymentMethods)],
             'reference' => ['nullable', 'string', 'max:255'],
             'notes' => ['nullable', 'string', 'max:2000'],
         ]);
@@ -367,6 +370,12 @@ class AccountReceivableController extends Controller
             'business' => $business,
             'branch' => $payment->branch,
             'payment' => $payment,
+            'paymentMethodLabel' => match ($payment->payment_method) {
+                'bank_transfer' => 'Transferencia bancaria',
+                'other' => 'Otro',
+                default => collect(CheckoutPaymentMethods::forCountry((string) $business->country))
+                    ->firstWhere('id', $payment->payment_method)['label'] ?? $payment->payment_method,
+            },
             'movement' => $movement,
             'logoUrl' => BusinessLogo::forPrint($business, $payment->branch),
             'previousBalance' => round((float) $movement->balance_after + (float) $payment->amount, 2),

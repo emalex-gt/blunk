@@ -262,7 +262,7 @@ class AccountsReceivable
                 'created_by' => $user->id,
             ]);
 
-            if ($payment->cashRegisterSession) {
+            if ($payment->payment_method === 'cash' && $payment->cashRegisterSession) {
                 CashRegister::recordMovement(
                     $payment->cashRegisterSession,
                     'credit_payment_cash_cancel',
