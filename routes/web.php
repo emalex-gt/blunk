@@ -203,7 +203,9 @@ Route::middleware('auth')->group(function () {
             ->name('sales.trace.timing');
         Route::post('/sales', [SaleController::class, 'store'])->middleware(['module:pos', 'permission:pos.sell'])->name('sales.store');
         Route::get('/manual-billing-controls', [ManualBillingControlController::class, 'index'])->middleware(['module:pos', 'permission:manual_billing.view'])->name('manual-billing.index');
+        Route::get('/manual-billing-controls/export', [ManualBillingControlController::class, 'export'])->middleware(['module:pos', 'permission:manual_billing.view'])->name('manual-billing.export');
         Route::get('/manual-billing-controls/inventory', [ManualBillingControlController::class, 'inventory'])->middleware(['module:pos', 'permission:manual_billing.view'])->name('manual-billing.inventory');
+        Route::get('/manual-billing-controls/inventory/export', [ManualBillingControlController::class, 'exportInventory'])->middleware(['module:pos', 'permission:manual_billing.view'])->name('manual-billing.inventory.export');
         Route::post('/manual-billing-controls/bulk', [ManualBillingControlController::class, 'bulkResolve'])->middleware(['module:pos'])->name('manual-billing.bulk');
         Route::post('/manual-billing-controls/adjustments', [ManualBillingControlController::class, 'adjust'])->middleware(['module:pos','permission:manual_billing.adjust'])->name('manual-billing.adjust');
         Route::post('/manual-billing-controls/adjustments/{adjustment}/reverse', [ManualBillingControlController::class, 'reverseAdjustment'])->middleware(['module:pos','permission:manual_billing.adjust'])->name('manual-billing.adjustments.reverse');
@@ -257,6 +259,9 @@ Route::middleware('auth')->group(function () {
             Route::get('/credits/accounts/{customer}/statement', [AccountReceivableController::class, 'statement'])
                 ->middleware('permission:credits.statement.view')
                 ->name('credits.accounts.statement');
+            Route::get('/credits/accounts/{customer}/statement/csv', [AccountReceivableController::class, 'statementCsv'])
+                ->middleware('permission:credits.statement.view')
+                ->name('credits.accounts.statement.csv');
             Route::patch('/credits/accounts/{customer}', [AccountReceivableController::class, 'updateAccount'])
                 ->middleware('permission:credits.limits.manage')
                 ->name('credits.accounts.update');

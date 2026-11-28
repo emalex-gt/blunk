@@ -12,16 +12,20 @@ use App\Models\CustomerCreditBalanceAdjustment;
 use App\Models\CustomerCreditPayment;
 use App\Models\TenantModule;
 use App\Models\ManualBillingAdjustment;
+use App\Models\ManualBillingControl;
 use App\Models\Product;
 use App\Models\ProductBranchStock;
 use App\Models\Sale;
 use App\Models\TenantSetting;
 use App\Models\User;
 use App\Services\ManualBillingControlService;
+use App\Services\BranchAccessService;
 use App\Support\AccountsReceivable;
 use App\Support\BranchInventory;
 use App\Support\CheckoutPaymentMethods;
 use App\Support\Permissions;
+use Illuminate\Database\QueryException;
+use Illuminate\Support\Facades\DB;
 use Inertia\Testing\AssertableInertia as Assert;
 use PHPUnit\Framework\Attributes\DataProvider;
 use Illuminate\Foundation\Testing\RefreshDatabase;
@@ -350,7 +354,7 @@ class CreditManualControlNewTest extends TestCase
         $this->assertSame('pending', $control->refresh()->status);
         $this->assertNull($control->resolved_at);
         $this->post(route('manual-billing.resolve', $control), ['status' => 'not_invoiced', 'reason' => 'No requiere factura'])->assertSessionHasNoErrors();
-        $this->post(route('manual-billing.resolve', $control), ['status' => 'confirmed'])->assertSessionHasNoErrors();
+        $this->post(route('manual-billing.resolve', $control), ['status' => 'confirmed'])->assertSessionHasErrors('control');
         $this->assertSame('not_invoiced', $control->refresh()->status);
         $this->assertSame('No requiere factura', $control->reason);
         $this->assertSame($user->id, $control->resolved_by);
@@ -362,6 +366,9 @@ class CreditManualControlNewTest extends TestCase
         [$sale, $product] = $this->manualSale($business, $branch, $customer);
         app(ManualBillingControlService::class)->capture($sale);
         $stock = ProductBranchStock::query()->create(['business_id' => $business->id, 'branch_id' => $branch->id, 'product_id' => $product->id, 'stock' => 7]);
+        $this->get(route('manual-billing.inventory'))->assertOk()->assertInertia(fn (Assert $page) => $page
+            ->component('ManualBilling/Inventory')->where('rows.0.stock_control', '8.0000'));
+
         $payload = ['product_id' => $product->id, 'quantity' => '3', 'reason' => 'Regularización extraordinaria', 'idempotency_key' => 'manual-adjustment-01'];
         for ($i = 0; $i < 2; $i++) {
             $this->post(route('manual-billing.adjust'), $payload)->assertRedirect()->assertSessionHasNoErrors();
@@ -369,12 +376,19 @@ class CreditManualControlNewTest extends TestCase
         $adjustment = ManualBillingAdjustment::query()->sole();
         $this->assertEquals(3, $adjustment->quantity);
         $this->assertSame($user->id, $adjustment->created_by);
+        $this->get(route('manual-billing.inventory'))->assertOk()->assertInertia(fn (Assert $page) => $page
+            ->component('ManualBilling/Inventory')->where('rows.0.adjustments_net', '3.0000')
+            ->where('rows.0.stock_control', '11.0000')->where('rows.0.physical_stock', '7.0000'));
         for ($i = 0; $i < 2; $i++) {
             $this->post(route('manual-billing.adjustments.reverse', $adjustment), ['reason' => 'Corrección extraordinaria', 'idempotency_key' => 'manual-compensation-01'])
                 ->assertRedirect()->assertSessionHasNoErrors();
         }
         $compensation = ManualBillingAdjustment::query()->where('reversal_of_id', $adjustment->id)->sole();
         $this->assertEquals(-3, $compensation->quantity);
+        $this->post(route('manual-billing.adjustments.reverse', $adjustment), ['reason' => 'Segundo intento', 'idempotency_key' => 'manual-compensation-02'])
+            ->assertSessionHasErrors('adjustment');
+        $this->post(route('manual-billing.adjustments.reverse', $adjustment), ['reason' => 'Motivo cambiado', 'idempotency_key' => 'manual-compensation-01'])
+            ->assertSessionHasErrors('idempotency_key');
         $this->assertDatabaseCount('manual_billing_adjustments', 2);
         $this->assertEquals(0, ManualBillingAdjustment::query()->sum('quantity'));
         $this->assertSame('7.0000', $stock->refresh()->stock);
@@ -383,6 +397,111 @@ class CreditManualControlNewTest extends TestCase
         $this->get(route('manual-billing.inventory'))->assertOk()->assertInertia(fn (Assert $page) => $page
             ->component('ManualBilling/Inventory')->has('rows', 1)
             ->where('rows.0.physical_stock', '7.0000')->where('rows.0.stock_control', '8.0000'));
+
+        try {
+            DB::transaction(fn () => ManualBillingAdjustment::query()->create([
+                'business_id' => $business->id, 'branch_id' => $branch->id, 'product_id' => $product->id,
+                'quantity' => '-3', 'reason' => 'Inserción duplicada de prueba',
+                'idempotency_key' => 'manual-compensation-direct', 'reversal_of_id' => $adjustment->id,
+            ]));
+            $this->fail('PostgreSQL permitió dos compensaciones del mismo ajuste.');
+        } catch (QueryException $exception) {
+            $this->assertSame('23505', $exception->errorInfo[0]);
+            $this->assertStringContainsString('manual_billing_adjustments_single_reversal', $exception->getMessage());
+        }
+    }
+
+    public function test_virtual_adjustment_requires_a_nonzero_amount_and_matching_payload_and_can_stand_alone(): void
+    {
+        [$business, $branch, $user] = $this->context(true);
+        $product = Product::query()->create(['business_id' => $business->id, 'name' => '=Ajuste aislado', 'sale_price' => 10]);
+        $payload = ['product_id' => $product->id, 'quantity' => '-1.2500', 'reason' => 'Regularización', 'idempotency_key' => 'standalone-adjustment'];
+        foreach (['0', '-0', '00.0000', '0.0', '-000.0000', '+0.00'] as $zero) {
+            $this->post(route('manual-billing.adjust'), array_replace($payload, ['quantity' => $zero]))->assertSessionHasErrors('quantity');
+        }
+        $this->assertDatabaseCount('manual_billing_adjustments', 0);
+        $this->post(route('manual-billing.adjust'), $payload)->assertSessionHasNoErrors();
+        $this->post(route('manual-billing.adjust'), array_replace($payload, ['quantity' => '-1.25']))->assertSessionHasNoErrors();
+        $this->post(route('manual-billing.adjust'), array_replace($payload, ['quantity' => '-1.50']))->assertSessionHasErrors('idempotency_key');
+        $adjustment = ManualBillingAdjustment::query()->sole();
+        $this->post(route('manual-billing.adjustments.reverse', $adjustment), ['reason' => 'Conflicto de clave', 'idempotency_key' => $payload['idempotency_key']])
+            ->assertSessionHasErrors('idempotency_key');
+        $this->get(route('manual-billing.inventory'))->assertInertia(fn (Assert $page) => $page->has('rows', 1)
+            ->where('rows.0.product.id', $product->id)->where('rows.0.physical_stock', '0.0000')
+            ->where('rows.0.stock_control', '-1.2500'));
+        $this->assertDatabaseCount('manual_billing_controls', 0);
+        $this->assertDatabaseCount('manual_billing_adjustments', 1);
+        $csv = $this->get(route('manual-billing.inventory.export'))->assertDownload('inventario-control.csv')->streamedContent();
+        $this->assertStringContainsString("\"'=Ajuste aislado\",0.0000,0.0000,-1.2500,-1.2500", $csv);
+
+        $otherBranch = Branch::query()->create(['business_id' => $business->id, 'name' => 'Privada', 'code' => 'PRIV', 'is_active' => true]);
+        TenantModule::query()->create(['business_id' => $business->id, 'module' => 'branches', 'is_enabled' => true]);
+        $business->tenantSetting()->firstOrFail()->update(['use_branches' => true]);
+        app(BranchAccessService::class)->replaceAccess($user, false, [$otherBranch->id], $otherBranch->id);
+        $this->actingAs($user->fresh())->post(route('manual-billing.adjustments.reverse', $adjustment), [
+            'reason' => 'Sucursal no autorizada', 'idempotency_key' => 'outside-adjustment-branch',
+        ])->assertForbidden();
+        $this->assertDatabaseCount('manual_billing_adjustments', 1);
+    }
+
+    public function test_manual_billing_bulk_checks_the_reason_before_resolving_any_control(): void
+    {
+        [$business, $branch, , $customer] = $this->context(true);
+        [$first] = $this->manualSale($business, $branch, $customer);
+        [$second] = $this->manualSale($business, $branch, $customer);
+        $service = app(ManualBillingControlService::class);
+        $firstControl = $service->capture($first);
+        $secondControl = $service->capture($second);
+        $this->post(route('manual-billing.bulk'), [
+            'ids' => [$firstControl->id, $secondControl->id], 'status' => 'not_invoiced', 'reason' => ' ',
+        ])->assertSessionHasErrors('reason');
+        $this->assertSame('pending', $firstControl->refresh()->status);
+        $this->assertSame('pending', $secondControl->refresh()->status);
+        $this->post(route('manual-billing.resolve', $firstControl), ['status' => 'confirmed'])->assertSessionHasNoErrors();
+        $this->post(route('manual-billing.bulk'), [
+            'ids' => [$firstControl->id, $secondControl->id], 'status' => 'not_invoiced', 'reason' => 'Regularización',
+        ])->assertSessionHas('success', '1 controles actualizados.')->assertSessionHas('warning');
+        $this->assertSame('confirmed', $firstControl->refresh()->status);
+        $this->assertSame('not_invoiced', $secondControl->refresh()->status);
+    }
+
+    public function test_manual_billing_csv_exports_the_full_filtered_branch_and_escapes_text(): void
+    {
+        [$business, $branch] = $this->context(true);
+        $otherBranch = Branch::query()->create(['business_id' => $business->id, 'name' => 'Otra', 'code' => 'OTRA', 'is_active' => true]);
+        $formula = " =HYPERLINK(\"https://example.test\",\"Cliente\")\nsegunda línea";
+        for ($i = 1; $i <= 29; $i++) {
+            $sale = Sale::query()->create([
+                'business_id' => $business->id, 'branch_id' => $i === 29 ? $otherBranch->id : $branch->id,
+                'business_number' => $i, 'customer_name' => $i === 1 ? $formula : "Cliente {$i}",
+                'payment_method' => 'cash', 'document_type' => 'receipt', 'status' => 'completed', 'total' => 10,
+            ]);
+            ManualBillingControl::query()->create([
+                'business_id' => $business->id, 'branch_id' => $sale->branch_id, 'sale_id' => $sale->id,
+                'snapshot' => [], 'status' => $i === 28 ? 'confirmed' : 'pending',
+            ]);
+        }
+
+        $this->get(route('manual-billing.index'))->assertInertia(fn (Assert $page) => $page->has('controls.data', 25));
+        $content = $this->get(route('manual-billing.export', ['status' => 'pending', 'page' => 2]))
+            ->assertOk()->assertDownload('controles-facturacion.csv')->streamedContent();
+        $stream = fopen('php://temp', 'w+');
+        fwrite($stream, $content);
+        rewind($stream);
+        $rows = [];
+        while (($row = fgetcsv($stream, escape: '')) !== false) {
+            $rows[] = $row;
+        }
+        fclose($stream);
+
+        $this->assertCount(28, $rows);
+        $this->assertSame(['Venta', 'Cliente', 'Estado'], $rows[0]);
+        $this->assertSame(['V-1', "'".$formula, 'pending'], $rows[27]);
+        $this->assertStringNotContainsString('Cliente 28', $content);
+        $this->assertStringNotContainsString('Cliente 29', $content);
+
+        $unprivileged = User::factory()->create(['business_id' => $business->id, 'is_active' => true]);
+        $this->actingAs($unprivileged)->get(route('manual-billing.export'))->assertForbidden();
     }
 
     private function chargedSale(Business $business, Branch $branch, Customer $customer, User $user): Sale

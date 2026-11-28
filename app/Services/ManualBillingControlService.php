@@ -5,6 +5,8 @@ namespace App\Services;
 use App\Models\ManualBillingControl;
 use App\Models\Sale;
 use App\Models\TenantSetting;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Validation\ValidationException;
 
 class ManualBillingControlService
 {
@@ -24,11 +26,35 @@ class ManualBillingControlService
 
     public function resolve(ManualBillingControl $control, string $status, ?string $reason, int $userId): ManualBillingControl
     {
-        if (! in_array($status, ['confirmed', 'not_invoiced'], true)) throw new \InvalidArgumentException('Estado de control inválido.');
-        if ($control->status !== 'pending') return $control;
-        if ($status === 'not_invoiced' && blank($reason)) throw \Illuminate\Validation\ValidationException::withMessages(['reason' => 'Debes indicar el motivo.']);
-        $control->update(['status' => $status, 'reason' => $reason, 'resolved_by' => $userId, 'resolved_at' => now()]);
-        return $control->refresh();
+        if (! in_array($status, ['confirmed', 'not_invoiced'], true)) {
+            throw new \InvalidArgumentException('Estado de control inválido.');
+        }
+        if ($status === 'not_invoiced' && blank($reason)) {
+            throw ValidationException::withMessages(['reason' => 'Debes indicar el motivo.']);
+        }
+
+        return DB::transaction(function () use ($control, $status, $reason, $userId) {
+            // El anulador comercial ya bloquea la venta antes del control.
+            $sale = Sale::query()->where('business_id', $control->business_id)
+                ->where('branch_id', $control->branch_id)->lockForUpdate()->findOrFail($control->sale_id);
+            $current = ManualBillingControl::query()->where('business_id', $control->business_id)
+                ->where('branch_id', $control->branch_id)->where('sale_id', $sale->id)
+                ->lockForUpdate()->findOrFail($control->id);
+
+            if ($sale->status === 'cancelled' || $current->status === 'cancelled') {
+                throw ValidationException::withMessages(['control' => 'La venta está anulada.']);
+            }
+            if ($current->status === $status && $current->reason === $reason) {
+                return $current;
+            }
+            if ($current->status !== 'pending') {
+                throw ValidationException::withMessages(['control' => 'El control ya tiene otra resolución.']);
+            }
+
+            $current->update(['status' => $status, 'reason' => $reason, 'resolved_by' => $userId, 'resolved_at' => now()]);
+
+            return $current;
+        });
     }
 
     public function cancel(Sale $sale): void
