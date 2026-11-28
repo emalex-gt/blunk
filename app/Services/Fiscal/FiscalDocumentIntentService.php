@@ -56,11 +56,17 @@ class FiscalDocumentIntentService
     {
         try {
             return DB::transaction(function () use ($sale, $operationPayload, $idempotencyKey, $userId) {
+                Credits::lockInventoryConfiguration(
+                    (int) $sale->business_id,
+                    creditMutation: CreditReservationFiscalHoldService::lineIds($operationPayload) !== [],
+                );
+
                 $sale->loadMissing(['business', 'branch', 'customer', 'items.product']);
+                // POS already owns its idempotency claim and product locks. An
+                // existing intent can be read without waiting on its finalizer.
                 $existing = FiscalDocumentIntent::query()
                     ->where('business_id', $sale->business_id)
                     ->where('idempotency_key', $idempotencyKey)
-                    ->lockForUpdate()
                     ->first();
 
                 if ($existing) {
@@ -136,10 +142,10 @@ class FiscalDocumentIntentService
     {
         return DB::transaction(function () use ($sale, $operationPayload, $idempotencyKey, $userId) {
             $sale->loadMissing(['business', 'branch', 'customer', 'items.product']);
+            // The caller holds the pre-sale. Finalization takes the intent first.
             $existing = FiscalDocumentIntent::query()
                 ->where('business_id', $sale->business_id)
                 ->where('idempotency_key', $idempotencyKey)
-                ->lockForUpdate()
                 ->first();
 
             if ($existing) {
@@ -181,11 +187,11 @@ class FiscalDocumentIntentService
     {
         return DB::transaction(function () use ($sale, $idempotencyKey, $userId, $operationType) {
             $sale = Sale::query()->with(['business', 'branch', 'customer', 'items.product'])->lockForUpdate()->findOrFail($sale->id);
+            // The sale already serializes intent creation for this operation.
             $existing = FiscalDocumentIntent::query()
                 ->where('business_id', $sale->business_id)
                 ->where('finalized_sale_id', $sale->id)
                 ->where('operation_type', $operationType)
-                ->lockForUpdate()
                 ->first();
             if ($existing) {
                 return $existing;
@@ -375,7 +381,11 @@ class FiscalDocumentIntentService
 
     public function finalize(FiscalDocumentIntent $intent, bool $allowCommercialFinalization = false, ?string $traceId = null): FiscalDocumentIntent
     {
-        return DB::transaction(function () use ($intent, $allowCommercialFinalization, $traceId) {
+        $businessId = $this->intentBusinessId($intent);
+
+        return DB::transaction(function () use ($intent, $businessId, $allowCommercialFinalization, $traceId) {
+            $this->lockInventoryConfiguration($businessId, (int) $intent->id);
+
             $finalizationStarted = microtime(true);
             $intent = FiscalDocumentIntent::query()->lockForUpdate()->findOrFail($intent->id);
             if ($intent->status === FiscalDocumentIntent::FINALIZED) {
@@ -462,7 +472,11 @@ class FiscalDocumentIntentService
      */
     public function acceptProvisionalCommercialFinalization(FiscalDocumentIntent $intent, int $acceptedBy): FiscalDocumentIntent
     {
-        return DB::transaction(function () use ($intent, $acceptedBy) {
+        $businessId = $this->intentBusinessId($intent);
+
+        return DB::transaction(function () use ($intent, $businessId, $acceptedBy) {
+            $this->lockInventoryConfiguration($businessId, (int) $intent->id);
+
             $intent = FiscalDocumentIntent::query()->lockForUpdate()->findOrFail($intent->id);
             if ($intent->status === FiscalDocumentIntent::FINALIZED
                 && $intent->provisional_accepted_at
@@ -507,6 +521,24 @@ class FiscalDocumentIntentService
             $intent,
             (bool) data_get($intent->operation_payload, 'commercial_finalization_authorized', false),
         );
+    }
+
+    private function intentBusinessId(FiscalDocumentIntent $intent): int
+    {
+        return (int) ($intent->getAttributes()['business_id']
+            ?? FiscalDocumentIntent::query()->findOrFail($intent->id, ['business_id'])->business_id);
+    }
+
+    private function lockInventoryConfiguration(int $businessId, int $intentId): void
+    {
+        Credits::lockInventoryConfiguration($businessId);
+        // Read the immutable payload before taking any intention or sale row lock.
+        $intent = FiscalDocumentIntent::query()->where('business_id', $businessId)
+            ->findOrFail($intentId, ['operation_type', 'operation_payload']);
+
+        if (CreditReservationFiscalHoldService::canWriteAllocations($intent->operation_type, $intent->operation_payload)) {
+            Credits::lockReservationMutation($businessId);
+        }
     }
 
     private function finalizeSafely(FiscalDocumentIntent $intent, bool $allowCommercialFinalization = false, ?string $traceId = null): FiscalDocumentIntent
@@ -810,7 +842,8 @@ class FiscalDocumentIntentService
                 ->where('operation_fingerprint', $fingerprint)
                 ->orWhereNull('operation_fingerprint'))
             ->whereIn('status', [FiscalDocumentIntent::PENDING, FiscalDocumentIntent::UNKNOWN, FiscalDocumentIntent::CERTIFIED, FiscalDocumentIntent::RETRYABLE])
-            ->lockForUpdate()
+            // Checkout has already locked the products. Finalization locks the
+            // intent before products. The active-fingerprint index protects insertion.
             ->get()
             ->first(function (FiscalDocumentIntent $intent) use ($fingerprint): bool {
                 $existingFingerprint = $intent->operation_fingerprint;
@@ -898,6 +931,24 @@ class FiscalDocumentIntentService
                 'created_by' => $intent->created_by,
             ]);
         }
+    }
+
+    /** @return list<array{product_id: int, quantity: string, credit_line_id: ?int, credit_quantity: string}> */
+    public function stockItemsWithCreditAssociations(FiscalDocumentIntent $intent): array
+    {
+        $payload = $intent->operation_payload;
+        $items = collect($payload['items'] ?? [])->values()->map(fn (array $item) => new SaleItem([
+            'product_id' => $item['product_id'] ?? null,
+            'quantity' => $item['quantity'] ?? null,
+        ]));
+        $associations = $this->creditLineAssociationsForItems($payload, $items);
+
+        return $items->map(fn (SaleItem $item, int $index): array => [
+            'product_id' => (int) $item->product_id,
+            'quantity' => ProductQuantityPolicy::canonical($item->quantity),
+            'credit_line_id' => $associations[$index]['credit_line_id'],
+            'credit_quantity' => ProductQuantityPolicy::canonical($associations[$index]['quantity']),
+        ])->all();
     }
 
     /**

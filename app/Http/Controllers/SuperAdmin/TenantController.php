@@ -203,51 +203,56 @@ class TenantController extends Controller
     {
         $data = $this->validated($request, $business);
 
-        DB::transaction(function () use ($request, $business, $data) {
-            $business->update($data['tenant']);
+        $cloudinary = app(CloudinaryUploader::class);
+        $removeLogo = $request->boolean('remove_logo');
+        $logo = $request->hasFile('logo')
+            ? $cloudinary->uploadImage($request->file('logo'), "businesses/{$business->id}/tenant", 'tenant_logo')
+            : null;
 
-            $cloudinary = app(CloudinaryUploader::class);
+        try {
+            $previousLogo = DB::transaction(function () use ($business, $data, $logo, $removeLogo): ?string {
+                $business = Business::query()->lockForUpdate()->findOrFail($business->id);
+                $previouslyReserved = Credits::reserveStockOnCreditReservations($business->id);
+                $willReserve = in_array('credits', $data['modules'], true)
+                    && $data['settings']['enable_credit_reservations']
+                    && $data['settings']['reserve_stock_on_credit_reservations'];
 
-            if ($request->boolean('remove_logo')) {
-                $cloudinary->destroy($business->logo_public_id);
-                $business->update([
-                    'logo_url' => null,
-                    'logo_public_id' => null,
-                ]);
+                if ($willReserve && ! $previouslyReserved) {
+                    Credits::restoreReservationStock($business->id, $data['settings']['allow_negative_stock']);
+                } elseif (! $willReserve) {
+                    if ($previouslyReserved) {
+                        Credits::assertReservationStockCanBeReleased($business->id);
+                    }
+
+                    Credits::releaseReservationStock($business->id);
+                }
+
+                $attributes = $data['tenant'];
+                $previousLogo = null;
+                if ($logo !== null || $removeLogo) {
+                    $previousLogo = $business->logo_public_id;
+                    $attributes['logo_url'] = $logo['secure_url'] ?? null;
+                    $attributes['logo_public_id'] = $logo['public_id'] ?? null;
+                }
+
+                $business->update($attributes);
+                TenantSetting::updateOrCreate(['business_id' => $business->id], $data['settings']);
+                $this->syncModules($business, $data['modules']);
+                $this->syncFelSettings($business, $data['fel'], $data['fel_phrases']);
+
+                return $previousLogo;
+            });
+        } catch (\Throwable $exception) {
+            if ($logo !== null) {
+                $cloudinary->destroy($logo['public_id']);
             }
 
-            if ($request->hasFile('logo')) {
-                $oldPublicId = $business->logo_public_id;
-                $logo = $cloudinary->uploadImage(
-                    $request->file('logo'),
-                    "businesses/{$business->id}/tenant",
-                    'tenant_logo',
-                );
+            throw $exception;
+        }
 
-                $cloudinary->destroy($oldPublicId);
-                $business->update([
-                    'logo_url' => $logo['secure_url'],
-                    'logo_public_id' => $logo['public_id'],
-                ]);
-            }
-
-            $previousCreditReservationsEnabled = $business->tenantSetting?->enable_credit_reservations ?? false;
-            $previousReserveStockOnCreditReservations = $business->tenantSetting?->reserve_stock_on_credit_reservations ?? true;
-
-            TenantSetting::updateOrCreate(
-                ['business_id' => $business->id],
-                $data['settings'],
-            );
-
-            if ($previousReserveStockOnCreditReservations
-                && ($previousCreditReservationsEnabled || $data['settings']['enable_credit_reservations'])
-                && (! $data['settings']['enable_credit_reservations'] || ! $data['settings']['reserve_stock_on_credit_reservations'])) {
-                Credits::releaseReservationStock($business->id);
-            }
-
-            $this->syncModules($business, $data['modules']);
-            $this->syncFelSettings($business, $data['fel'], $data['fel_phrases']);
-        });
+        if ($previousLogo !== null && $previousLogo !== ($logo['public_id'] ?? null)) {
+            DB::afterCommit(fn () => $cloudinary->destroy($previousLogo));
+        }
 
         return redirect()->route('super-admin.tenants.index');
     }

@@ -20,6 +20,7 @@ use App\Models\TenantSetting;
 use App\Models\TenantFelSetting;
 use App\Models\User;
 use App\Support\BranchInventory;
+use App\Support\Credits;
 use App\Support\CustomerIdentity;
 use App\Support\GuatemalaCustomerIdentityPolicy;
 use App\Support\GuatemalaNitCustomerResolver;
@@ -960,6 +961,7 @@ class RouteController extends Controller
                 ];
             },
             'pre_sale',
+            beforeClaim: fn () => Credits::lockInventoryConfiguration((int) $preSale->business_id),
         );
 
         return redirect()
@@ -1265,6 +1267,8 @@ class RouteController extends Controller
         app(RouteCashOperationGuard::class)->requireOpen(currentBusinessId(), (int) $visit->branch_id);
 
         $draft = DB::transaction(function () use ($request, $visit, $data, $reservations) {
+            Credits::lockInventoryConfiguration((int) $visit->business_id);
+
             $workDay = RouteWorkDay::query()
                 ->where('business_id', currentBusinessId())
                 ->whereKey($visit->route_work_day_id)
@@ -1553,6 +1557,7 @@ class RouteController extends Controller
                 ];
             },
             'pre_sale',
+            beforeClaim: fn () => Credits::lockInventoryConfiguration((int) $visit->business_id),
         );
 
         return back()->with('success', ! empty($data['collect_now'])

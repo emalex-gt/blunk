@@ -2,13 +2,21 @@
 
 namespace App\Support;
 
+use App\Models\Branch;
+use App\Models\Business;
 use App\Models\CreditReceipt;
 use App\Models\CreditReceiptLine;
 use App\Models\CreditReceiptLineInvoice;
+use App\Models\FiscalDocumentIntent;
+use App\Models\Product;
 use App\Models\Sale;
 use App\Models\StockReservation;
 use App\Models\TenantSetting;
+use App\Services\Credits\CreditReservationFiscalHoldService;
 use App\Support\Inventory\ProductQuantityPolicy;
+use Illuminate\Database\Eloquent\Builder;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Validation\ValidationException;
 
 class Credits
 {
@@ -34,13 +42,7 @@ class Credits
     {
         $businessId ??= currentBusinessId();
 
-        if (! $businessId || ! module_enabled('credits', $businessId)) {
-            return false;
-        }
-
-        return (bool) TenantSetting::query()
-            ->where('business_id', $businessId)
-            ->value('enable_credit_reservations');
+        return $businessId && self::enabledReservationSettings($businessId)->exists();
     }
 
     public static function reserveStockOnCreditReservations(?int $businessId = null): bool
@@ -51,15 +53,121 @@ class Credits
             return true;
         }
 
-        if (! self::reservationsEnabled($businessId)) {
-            return false;
+        $settings = self::enabledReservationSettings($businessId)->first(['reserve_stock_on_credit_reservations']);
+
+        return $settings !== null && ($settings->reserve_stock_on_credit_reservations ?? true);
+    }
+
+    private static function enabledReservationSettings(int $businessId): Builder
+    {
+        // The request-level module cache can predate a concurrent settings update.
+        return TenantSetting::query()
+            ->where('business_id', $businessId)
+            ->where('enable_credit_reservations', true)
+            ->whereExists(fn ($modules) => $modules->from('tenant_modules')
+                ->whereColumn('tenant_modules.business_id', 'tenant_settings.business_id')
+                ->where('module', 'credits')
+                ->where('is_enabled', true));
+    }
+
+    /** Acquire before inventory locks and consistent reads in a stock transaction. */
+    public static function lockInventoryConfiguration(int $businessId, bool $creditMutation = false): void
+    {
+        // SuperAdmin takes the exclusive business lock. Independent stock writes
+        // can share it. Credit writers also serialize receipt/line mutations.
+        Business::query()->whereKey($businessId)->sharedLock()->firstOrFail(['id']);
+
+        if ($creditMutation) {
+            self::lockReservationMutation($businessId);
+        }
+    }
+
+    /** The caller already holds the shared business lock. */
+    public static function lockReservationMutation(int $businessId): void
+    {
+        TenantSetting::query()->where('business_id', $businessId)->lockForUpdate()->first(['id']);
+    }
+
+    /** Match completed allocations and any linked fiscal finalization that can still create them. */
+    public static function lockSaleInventoryConfiguration(int $businessId, int $saleId): void
+    {
+        self::lockInventoryConfiguration($businessId);
+
+        // Read the intent first. If it becomes finalized between these reads,
+        // its committed allocations are visible to the second read.
+        $intent = FiscalDocumentIntent::query()->where('business_id', $businessId)
+            ->where('finalized_sale_id', $saleId)->first(['operation_type', 'operation_payload', 'status']);
+        $canAllocate = $intent?->isUnresolved()
+            && CreditReservationFiscalHoldService::canWriteAllocations($intent->operation_type, $intent->operation_payload);
+
+        if ($canAllocate || CreditReceiptLineInvoice::query()->where('business_id', $businessId)
+            ->where('sale_id', $saleId)->whereNull('reversed_at')->exists()) {
+            self::lockReservationMutation($businessId);
+        }
+    }
+
+    /** The caller owns the settings transaction and the exclusive business lock. */
+    public static function restoreReservationStock(int $businessId, bool $allowNegativeStock): void
+    {
+        app(CreditReservationFiscalHoldService::class)->moveOverlappingStockToCreditReservations($businessId);
+        $lines = CreditReceiptLine::query()->openForStockReservation($businessId);
+
+        if (! $allowNegativeStock) {
+            $requests = (clone $lines)
+                ->selectRaw('branch_id, product_id, SUM(qty_pending) as requested')
+                ->groupBy('branch_id', 'product_id')
+                ->orderBy('branch_id')
+                ->orderBy('product_id')
+                ->get();
+            $productNames = Product::query()->where('business_id', $businessId)
+                ->whereIn('id', $requests->pluck('product_id')->unique())->pluck('name', 'id');
+            $branchNames = Branch::query()->where('business_id', $businessId)
+                ->whereIn('id', $requests->pluck('branch_id')->unique())->pluck('name', 'id');
+            $deficits = [];
+
+            foreach ($requests->groupBy('branch_id') as $branchId => $branchRequests) {
+                $stock = StockAvailability::getBreakdownForProducts($businessId, (int) $branchId, $branchRequests->pluck('product_id')->all());
+
+                foreach ($branchRequests as $request) {
+                    $productId = $request->product_id;
+                    $breakdown = $stock->get($productId);
+                    $available = ProductQuantityPolicy::subtract($breakdown['physical_stock'], ProductQuantityPolicy::add(
+                        $breakdown['reserved_pre_sales'], $breakdown['reserved_other'],
+                    ));
+                    $missing = bcsub((string) $request->requested, $available, ProductQuantityPolicy::SCALE);
+
+                    if (ProductQuantityPolicy::compare($missing, '0') > 0) {
+                        $deficits[] = "{$branchNames[$branchId]} · {$productNames[$productId]} (#{$productId}): faltan {$missing} unidades.";
+                    }
+                }
+            }
+
+            if ($deficits !== []) {
+                throw ValidationException::withMessages([
+                    'reserve_stock_on_credit_reservations' => 'Stock insuficiente para reservar las cantidades pendientes. '.implode(' ', $deficits),
+                ]);
+            }
         }
 
-        $value = TenantSetting::query()
-            ->where('business_id', $businessId)
-            ->value('reserve_stock_on_credit_reservations');
+        $lines->whereColumn('qty_reserved', '<>', 'qty_pending')->update(['qty_reserved' => DB::raw('qty_pending')]);
+    }
 
-        return $value === null ? true : (bool) $value;
+    /** An active FEL intent may rely on stock held by its credit reservation. */
+    public static function assertReservationStockCanBeReleased(int $businessId): void
+    {
+        $linesByBranch = CreditReceiptLine::query()->openForStockReservation($businessId)
+            ->where('qty_reserved', '>', 0)
+            ->get(['id', 'branch_id'])
+            ->groupBy('branch_id');
+
+        foreach ($linesByBranch as $branchId => $lines) {
+            app(CreditReservationFiscalHoldService::class)->assertAvailable(
+                $businessId,
+                (int) $branchId,
+                $lines->map(fn (CreditReceiptLine $line): array => ['credit_line_id' => $line->id])->all(),
+                errorKey: 'reserve_stock_on_credit_reservations',
+            );
+        }
     }
 
     public static function releaseReservationStock(int $businessId): void
@@ -140,11 +248,12 @@ class Credits
     }
 
     /**
-     * The caller owns the database transaction and Sale lock. Reversal rows
-     * remain as audit evidence, and the marker makes retries idempotent.
+     * The caller owns the transaction and the configuration and Sale locks.
+     * Reversal rows remain as audit evidence. The marker makes retries idempotent.
      */
     public static function restoreSaleReservationInvoices(Sale $sale): void
     {
+        $reserveStock = self::reserveStockOnCreditReservations($sale->business_id);
         $invoices = CreditReceiptLineInvoice::query()
             ->where('business_id', $sale->business_id)
             ->where('sale_id', $sale->id)
@@ -177,10 +286,10 @@ class Credits
             );
             $line->update([
                 'qty_invoiced' => $restoredInvoiced,
-                'qty_reserved' => ProductQuantityPolicy::minimum(
+                'qty_reserved' => $reserveStock ? ProductQuantityPolicy::minimum(
                     $restoredPending,
                     bcadd((string) $line->qty_reserved, (string) $invoice->quantity, ProductQuantityPolicy::SCALE),
-                ),
+                ) : '0',
             ]);
             $line = self::refreshLine($line->refresh());
             self::refreshReceipt($line->receipt);

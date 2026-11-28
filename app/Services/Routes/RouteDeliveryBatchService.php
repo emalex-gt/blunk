@@ -16,6 +16,7 @@ use App\Models\TenantSetting;
 use App\Models\User;
 use App\Support\BranchInventory;
 use App\Support\CashRegister;
+use App\Support\Credits;
 use App\Support\IdempotencyResult;
 use App\Support\IdempotencyService;
 use Illuminate\Support\Facades\DB;
@@ -257,6 +258,7 @@ class RouteDeliveryBatchService
                 });
             },
             'route_delivery_batch',
+            beforeClaim: fn () => Credits::lockInventoryConfiguration($businessId),
         );
     }
 

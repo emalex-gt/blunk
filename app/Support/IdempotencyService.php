@@ -140,11 +140,15 @@ class IdempotencyService
         array $requestPayload,
         Closure $operation,
         string $resultType,
+        ?Closure $beforeClaim = null,
     ): IdempotencyResult {
         $requestHash = self::requestHash($requestPayload);
 
         try {
-            return DB::transaction(function () use ($businessId, $branchId, $userId, $operationType, $idempotencyKey, $requestHash, $operation, $resultType) {
+            return DB::transaction(function () use ($businessId, $branchId, $userId, $operationType, $idempotencyKey, $requestHash, $operation, $resultType, $beforeClaim) {
+                // Acquire any operation-wide locks before the claim takes its foreign-key locks.
+                $beforeClaim?->__invoke();
+
                 $inserted = DB::table('operation_idempotency_keys')->insertOrIgnore([
                     'business_id' => $businessId,
                     'branch_id' => $branchId,

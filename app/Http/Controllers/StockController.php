@@ -5,6 +5,7 @@ namespace App\Http\Controllers;
 use App\Models\Product;
 use App\Models\StockMovement;
 use App\Support\BranchInventory;
+use App\Support\Credits;
 use App\Support\IdempotencyService;
 use App\Support\Inventory\ProductQuantityPolicy;
 use App\Support\Inventory\StockPolicy;
@@ -184,6 +185,7 @@ class StockController extends Controller
                 ];
             },
             'stock_adjustment',
+            beforeClaim: fn () => Credits::lockInventoryConfiguration($businessId),
         );
         $result = $idempotencyResult->responsePayload;
 
@@ -248,6 +250,7 @@ class StockController extends Controller
                 return ['result_id' => (int) $data['product_id']];
             },
             'stock_adjustment',
+            beforeClaim: fn () => Credits::lockInventoryConfiguration($businessId),
         );
 
         return back()->with('success', 'Stock actualizado.');
@@ -330,6 +333,7 @@ class StockController extends Controller
                 return ['result_id' => $product->id];
             },
             'stock_adjustment',
+            beforeClaim: fn () => Credits::lockInventoryConfiguration($businessId),
         );
 
         return back()->with('success', 'Stock actualizado');

@@ -2,6 +2,7 @@
 
 namespace App\Models;
 
+use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\HasMany;
@@ -41,6 +42,22 @@ class CreditReceiptLine extends Model
         'line_total' => 'decimal:2',
         'pending_total' => 'decimal:2',
     ];
+
+    public function scopeOpenForStockReservation(Builder $query, int $businessId): Builder
+    {
+        return $query->where('credit_receipt_lines.business_id', $businessId)
+            ->whereIn('credit_receipt_lines.status', ['pending', 'partially_invoiced'])
+            ->where('credit_receipt_lines.qty_pending', '>', 0)
+            ->whereHas('receipt', fn (Builder $receipt) => $receipt
+                ->where('credit_receipts.business_id', $businessId)
+                ->whereColumn('credit_receipts.branch_id', 'credit_receipt_lines.branch_id')
+                ->whereIn('credit_receipts.status', ['pending', 'partially_invoiced'])
+                ->whereNull('credit_receipts.cancelled_at'))
+            ->whereHas('product', fn (Builder $product) => $product->where('products.business_id', $businessId))
+            ->whereExists(fn ($branch) => $branch->from('branches')
+                ->whereColumn('branches.id', 'credit_receipt_lines.branch_id')
+                ->where('branches.business_id', $businessId));
+    }
 
     public function receipt(): BelongsTo
     {

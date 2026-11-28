@@ -428,6 +428,7 @@ export default function Form({
                         ))}
                     </div>
                     <InputError message={formErrors.modules} className="mt-2" />
+                    <InputError message={errors.reserve_stock_on_credit_reservations} className="mt-2" />
 
                     {data.modules.includes('credits') && (
                         <div className="mt-6 rounded-xl border border-orange-100 bg-orange-50/60 p-4">

@@ -201,10 +201,12 @@ class StockReservationService
             return;
         }
 
+        // Match sales and inventory movements: product rows precede branch stock rows.
         Product::query()
             ->where('business_id', $businessId)
             ->whereIn('id', $productIds)
             ->orderBy('id')
+            ->lockForUpdate()
             ->get(['id', 'business_id', 'stock'])
             ->each(function (Product $product) use ($branchId) {
                 ProductBranchStock::query()->firstOrCreate(

@@ -12,6 +12,7 @@ use App\Models\ProductPrice;
 use App\Models\StockReservation;
 use App\Models\StockMovement;
 use App\Support\BranchInventory;
+use App\Support\Credits;
 use App\Support\IdempotencyService;
 use App\Support\Inventory\ProductQuantityPolicy;
 use App\Support\PriceLists;
@@ -289,6 +290,8 @@ class ProductController extends Controller
         $useProductImages = tenantSetting('use_product_images', true);
 
         DB::transaction(function () use ($request, $product, $useProductImages) {
+            Credits::lockInventoryConfiguration((int) $product->business_id);
+
             $data = $this->validatedProduct($request, $product);
             $prices = $data['prices'] ?? [];
             $categoryName = $data['category_name'] ?? null;

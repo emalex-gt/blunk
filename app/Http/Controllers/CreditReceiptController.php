@@ -8,7 +8,9 @@ use App\Models\CreditCustomerTransfer;
 use App\Models\CreditReceipt;
 use App\Models\CreditReceiptLine;
 use App\Models\Customer;
+use App\Models\OperationIdempotencyKey;
 use App\Models\Product;
+use App\Models\Sale;
 use App\Services\BranchAccessService;
 use App\Support\BranchInventory;
 use App\Support\BusinessCounter;
@@ -25,7 +27,9 @@ use App\Support\OperationDrafts;
 use App\Support\Permissions;
 use App\Support\StockAvailability;
 use App\Services\Credits\CreditReservationAllocation;
+use App\Services\Credits\CreditReservationFiscalHoldService;
 use App\Services\Credits\CreditReservationInvoiceReadService;
+use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
@@ -37,63 +41,142 @@ use Inertia\Response;
 
 class CreditReceiptController extends Controller
 {
+    private const OPEN_STATUSES = ['pending', 'partially_invoiced'];
+
     public function index(Request $request): Response
     {
         $this->ensureCreditsAvailable($request, Permissions::CREDITS_VIEW);
         $businessId = currentBusinessId();
         $search = trim((string) $request->query('search', ''));
+        $status = $this->historyStatus($request);
+        $statuses = $this->receiptStatuses($status);
+        $matchingStatus = $statuses === [] ? '1 = 1' : 'credit_receipts.status IN ('.implode(', ', array_fill(0, count($statuses), '?')).')';
 
-        $customers = CreditReceipt::query()
-            ->selectRaw('customer_id, customer_name, customer_doc_number, SUM(pending_total) as pending_total, COUNT(*) as receipts_count, MAX(updated_at) as last_movement_at')
-            ->where('business_id', $businessId)
-            ->when(BranchInventory::branchesEnabled($businessId), fn ($query) => $query->where('branch_id', BranchInventory::activeBranch($businessId)->id))
-            ->whereIn('status', ['pending', 'partially_invoiced'])
-            ->when($search !== '', fn ($query) => $query->where(function ($query) use ($search) {
-                $query->where('customer_name', 'like', "%{$search}%")
-                    ->orWhere('customer_doc_number', 'like', "%{$search}%");
-            }))
-            ->groupBy('customer_id', 'customer_name', 'customer_doc_number')
+        $customers = $this->branchReceipts($businessId)
+            ->join('customers', function ($join) {
+                $join->on('customers.id', '=', 'credit_receipts.customer_id')
+                    ->on('customers.business_id', '=', 'credit_receipts.business_id');
+            })
+            ->when($status === 'pending', fn ($query) => $query->whereIn('credit_receipts.status', self::OPEN_STATUSES))
+            ->selectRaw('credit_receipts.customer_id, customers.name as customer_name, customers.doc_number as customer_doc_number')
+            ->selectRaw('SUM(CASE WHEN credit_receipts.status IN (?, ?) THEN credit_receipts.pending_total ELSE 0 END) as pending_total', self::OPEN_STATUSES)
+            ->selectRaw("SUM(CASE WHEN {$matchingStatus} THEN 1 ELSE 0 END) as receipts_count", $statuses)
+            ->selectRaw("MAX(CASE WHEN {$matchingStatus} THEN credit_receipts.updated_at END) as last_movement_at", $statuses)
+            ->groupBy('credit_receipts.customer_id', 'customers.name', 'customers.doc_number')
+            ->when($statuses !== [], fn ($query) => $query->havingRaw("SUM(CASE WHEN {$matchingStatus} THEN 1 ELSE 0 END) > 0", $statuses))
+            ->when($search !== '', fn ($query) => $query->havingRaw(
+                'MAX(CASE WHEN customers.name LIKE ? OR customers.doc_number LIKE ? OR credit_receipts.customer_name LIKE ? OR credit_receipts.customer_doc_number LIKE ? THEN 1 ELSE 0 END) = 1',
+                array_fill(0, 4, "%{$search}%"),
+            ))
             ->orderByDesc('last_movement_at')
-            ->get();
+            ->orderBy('credit_receipts.customer_id')
+            ->simplePaginate(25)
+            ->appends(['search' => $search, 'status' => $status]);
 
         return Inertia::render('Credits/Index', [
             'customers' => $customers,
             'search' => $search,
+            'status' => $status,
         ]);
     }
 
-    public function customer(Customer $customer): Response
+    public function customer(Request $request, Customer $customer): Response
     {
-        $this->ensureCreditsAvailable(request(), Permissions::CREDITS_VIEW);
+        $this->ensureCreditsAvailable($request, Permissions::CREDITS_VIEW);
         abort_unless((int) $customer->business_id === (int) currentBusinessId(), 403);
 
-        $receipts = CreditReceipt::query()
-            ->where('business_id', currentBusinessId())
-            ->where('customer_id', $customer->id)
-            ->when(BranchInventory::branchesEnabled(currentBusinessId()), fn ($query) => $query->where('branch_id', BranchInventory::activeBranch(currentBusinessId())->id))
-            ->whereIn('status', ['pending', 'partially_invoiced'])
-            ->with('lines')
+        $businessId = currentBusinessId();
+        $status = $this->historyStatus($request);
+        $statuses = $this->receiptStatuses($status);
+        $customerReceipts = $this->branchReceipts($businessId)->where('customer_id', $customer->id);
+        $pendingReceipts = (clone $customerReceipts)->whereIn('status', self::OPEN_STATUSES);
+        $receipts = (clone $customerReceipts)
+            ->when($statuses !== [], fn ($query) => $query->whereIn('status', $statuses))
             ->latest()
-            ->get();
+            ->orderByDesc('id')
+            ->simplePaginate(25, ['id', 'receipt_number', 'created_at', 'total', 'pending_total', 'status'])
+            ->appends(['status' => $status]);
+
+        $pendingLines = CreditReceiptLine::query()
+            ->where('business_id', $businessId)
+            ->whereIn('credit_receipt_id', (clone $pendingReceipts)->select('id'))
+            ->whereIn('status', self::OPEN_STATUSES)
+            ->where('qty_pending', '>', 0)
+            ->orderByDesc('credit_receipt_id')
+            ->orderBy('id')
+            ->get(['id', 'credit_receipt_id', 'product_name', 'qty_pending', 'unit_price', 'pending_total']);
 
         return Inertia::render('Credits/Customer', [
             'customer' => $customer,
             'receipts' => $receipts,
-            'pending_total' => round((float) $receipts->sum('pending_total'), 2),
-            'pending_lines' => $receipts->flatMap->lines
-                ->where('qty_pending', '>', 0)
-                ->values(),
+            'status' => $status,
+            'pending_total' => round((float) $pendingReceipts->sum('pending_total'), 2),
+            'pending_lines' => $pendingLines,
+            'can_print' => Permissions::userHas($request->user(), Permissions::CREDITS_PRINT),
         ]);
     }
 
-    public function show(CreditReceipt $creditReceipt): Response
+    public function show(Request $request, CreditReceipt $creditReceipt): Response
     {
-        $this->ensureCreditsAvailable(request(), Permissions::CREDITS_VIEW);
+        $this->ensureCreditsAvailable($request, Permissions::CREDITS_VIEW);
         $this->authorizeReceipt($creditReceipt);
+        $businessId = currentBusinessId();
+        $relatedSales = null;
+
+        if (module_enabled('pos', $businessId) && Permissions::userHas($request->user(), Permissions::SALES_VIEW)) {
+            $relatedSales = Sale::query()
+                ->join('credit_receipt_line_invoice as allocation', 'allocation.sale_id', '=', 'sales.id')
+                ->join('credit_receipt_lines as receipt_line', 'receipt_line.id', '=', 'allocation.credit_receipt_line_id')
+                ->where('sales.business_id', $businessId)
+                ->where('allocation.business_id', $businessId)
+                ->where('receipt_line.business_id', $businessId)
+                ->where('receipt_line.credit_receipt_id', $creditReceipt->id)
+                ->when(BranchInventory::branchesEnabled($businessId), function ($query) use ($request, $businessId) {
+                    $branchIds = app(BranchAccessService::class)->authorizedBranches($request->user(), $businessId)->pluck('id');
+                    $query->where(fn ($query) => $query->whereNull('sales.branch_id')->orWhereIn('sales.branch_id', $branchIds));
+                })
+                ->select('sales.id', 'sales.business_number', 'sales.document_type', 'sales.status')
+                ->selectRaw('MIN(CASE WHEN allocation.reversed_at IS NULL THEN 0 ELSE 1 END) as reversed')
+                ->groupBy('sales.id', 'sales.business_number', 'sales.document_type', 'sales.status')
+                ->orderByDesc('sales.id')
+                ->simplePaginate(20)
+                ->through(fn (Sale $sale) => [
+                    'id' => $sale->id,
+                    'display_number' => format_sale_number($sale),
+                    'document_type' => $sale->document_type,
+                    'reversed' => (bool) $sale->reversed || $sale->status === 'cancelled',
+                ]);
+        }
 
         return Inertia::render('Credits/Show', [
-            'receipt' => $creditReceipt->load(['customer', 'branch', 'lines.product']),
+            'receipt' => $creditReceipt->load('lines'),
+            'related_sales' => $relatedSales,
+            'can_print' => Permissions::userHas($request->user(), Permissions::CREDITS_PRINT),
         ]);
+    }
+
+    private function branchReceipts(int $businessId): Builder
+    {
+        return CreditReceipt::query()
+            ->where('credit_receipts.business_id', $businessId)
+            ->when(BranchInventory::branchesEnabled($businessId), fn ($query) => $query
+                ->where('credit_receipts.branch_id', BranchInventory::activeBranch($businessId)->id));
+    }
+
+    private function historyStatus(Request $request): string
+    {
+        $status = $request->query('status', 'pending');
+
+        return in_array($status, ['pending', 'invoiced', 'cancelled', 'all'], true) ? $status : 'pending';
+    }
+
+    private function receiptStatuses(string $status): array
+    {
+        return match ($status) {
+            'pending' => self::OPEN_STATUSES,
+            'all' => [],
+            default => [$status],
+        };
     }
 
     public function store(Request $request): RedirectResponse
@@ -161,6 +244,8 @@ class CreditReceiptController extends Controller
             $this->creditReceiptIdempotencyPayload($data, $businessId, $activeBranch->id, $request->user()->id),
             function () use ($request, $businessId, $data, $docType, $docNumber, $activeBranch) {
                 $receipt = DB::transaction(function () use ($request, $businessId, $data, $docType, $docNumber, $activeBranch) {
+            abort_unless(Credits::reservationsEnabled($businessId), 403, 'Las reservas de crédito no están habilitadas para este negocio.');
+
             $branch = $activeBranch;
             $customer = $this->resolveCustomer($data['customer']);
             $customerDetails = $this->effectiveCustomerDetails($data['customer'], $customer);
@@ -286,6 +371,7 @@ class CreditReceiptController extends Controller
                 ];
             },
             'credit_receipt',
+            beforeClaim: fn () => Credits::lockInventoryConfiguration($businessId, creditMutation: true),
         );
         $receipt = CreditReceipt::query()->findOrFail($idempotencyResult->resultId);
 
@@ -329,6 +415,7 @@ class CreditReceiptController extends Controller
     {
         $this->ensureCreditsAvailable($request, Permissions::CREDITS_CANCEL_LINES);
         abort_unless((int) $line->business_id === (int) currentBusinessId(), 403);
+        $this->authorizeReceipt($line->receipt);
 
         $data = $request->validate([
             'reason' => ['required', 'string', 'max:1000'],
@@ -356,11 +443,17 @@ class CreditReceiptController extends Controller
                 ->lockForUpdate()
                 ->findOrFail($line->id);
 
-            if (bccomp((string) $line->qty_pending, '0', ProductQuantityPolicy::SCALE) <= 0) {
+            if (bccomp((string) $line->qty_pending, '0', ProductQuantityPolicy::SCALE) <= 0
+                || ! in_array($line->status, self::OPEN_STATUSES, true)
+                || ! in_array($line->receipt->status, self::OPEN_STATUSES, true)) {
                 throw ValidationException::withMessages([
                     'line' => 'Esta línea de crédito ya no está pendiente.',
                 ]);
             }
+
+            app(CreditReservationFiscalHoldService::class)->assertAvailable((int) $line->business_id, (int) $line->branch_id, [
+                ['credit_line_id' => $line->id],
+            ], errorKey: 'line');
 
             $line->update([
                 'qty_cancelled' => bcadd((string) $line->qty_cancelled, (string) $line->qty_pending, ProductQuantityPolicy::SCALE),
@@ -376,6 +469,7 @@ class CreditReceiptController extends Controller
                 ];
             },
             'credit_receipt_line',
+            beforeClaim: fn () => Credits::lockInventoryConfiguration((int) $line->business_id, creditMutation: true),
         );
 
         return back()->with('success', 'Línea de crédito cancelada.');
@@ -390,10 +484,18 @@ class CreditReceiptController extends Controller
             'line_ids.*' => ['integer', 'exists:credit_receipt_lines,id'],
         ]);
 
+        $businessId = currentBusinessId();
+        $branchId = BranchInventory::activeBranch($businessId)->id;
         $count = CreditReceiptLine::query()
-            ->where('business_id', currentBusinessId())
+            ->where('business_id', $businessId)
+            ->where('branch_id', $branchId)
             ->whereIn('id', $data['line_ids'])
             ->where('qty_pending', '>', 0)
+            ->whereIn('status', self::OPEN_STATUSES)
+            ->whereHas('receipt', fn ($query) => $query
+                ->where('business_id', $businessId)
+                ->where('branch_id', $branchId)
+                ->whereIn('status', self::OPEN_STATUSES))
             ->count();
 
         if ($count !== count(array_unique($data['line_ids']))) {
@@ -500,33 +602,73 @@ class CreditReceiptController extends Controller
             'reason' => ['required', 'string', 'max:1000'],
         ]);
 
-        $business = Business::query()->findOrFail(currentBusinessId());
+        $businessId = currentBusinessId();
+        $branchId = BranchInventory::activeBranch($businessId)->id;
+        $userId = $request->user()->id;
+        $operationType = 'credit_customer_transfer';
+        $idempotencyKey = $data['idempotency_key'];
+        $idempotency = app(IdempotencyService::class);
+        $payload = [
+            'business_id' => $businessId,
+            'branch_id' => $branchId,
+            'user_id' => $userId,
+            'operation_type' => $operationType,
+            'from_customer_id' => $customer->id,
+            'to_customer_doc_number' => GuatemalaNitCustomerResolver::normalize($data['to_customer_doc_number']),
+            'reason' => $data['reason'],
+        ];
+
+        $hasPending = $this->branchReceipts($businessId)
+            ->where('customer_id', $customer->id)
+            ->whereIn('status', self::OPEN_STATUSES)
+            ->whereHas('lines', fn ($query) => $query->where('business_id', $businessId)
+                ->whereIn('status', self::OPEN_STATUSES)
+                ->where('qty_pending', '>', 0))
+            ->exists();
+
+        if (! $hasPending) {
+            $destinationId = OperationIdempotencyKey::query()
+                ->where('business_id', $businessId)
+                ->where('branch_id', $branchId)
+                ->where('user_id', $userId)
+                ->where('operation_type', $operationType)
+                ->where('idempotency_key', $idempotencyKey)
+                ->where('status', IdempotencyService::STATUS_COMPLETED)
+                ->value('result_id');
+
+            if ($destinationId !== null && $idempotency->replayCompleted(
+                $businessId,
+                $branchId,
+                $userId,
+                $operationType,
+                $idempotencyKey,
+                $payload + ['to_customer_id' => (int) $destinationId],
+            )) {
+                return redirect()->route('credits.customers.show', $destinationId)->with('success', 'Deuda transferida.');
+            }
+
+            throw ValidationException::withMessages([
+                'customer' => 'No hay reservas pendientes para transferir.',
+            ]);
+        }
+
+        $business = Business::query()->findOrFail($businessId);
         $resolved = GuatemalaNitCustomerResolver::resolve($business, $data['to_customer_doc_number'], allowCache: false);
         /** @var Customer $to */
         $to = $resolved['customer'];
 
-        app(IdempotencyService::class)->run(
-            currentBusinessId(),
-            BranchInventory::activeBranch(currentBusinessId())->id,
-            $request->user()->id,
-            'credit_customer_transfer',
-            $data['idempotency_key'],
-            [
-                'business_id' => currentBusinessId(),
-                'branch_id' => BranchInventory::activeBranch(currentBusinessId())->id,
-                'user_id' => $request->user()->id,
-                'operation_type' => 'credit_customer_transfer',
-                'from_customer_id' => $customer->id,
-                'to_customer_id' => $to->id,
-                'to_customer_doc_number' => GuatemalaNitCustomerResolver::normalize($data['to_customer_doc_number']),
-                'reason' => $data['reason'],
-            ],
+        $idempotency->run(
+            $businessId,
+            $branchId,
+            $userId,
+            $operationType,
+            $idempotencyKey,
+            $payload + ['to_customer_id' => $to->id],
             function () use ($request, $customer, $to, $data, $resolved) {
                 DB::transaction(function () use ($request, $customer, $to, $data, $resolved) {
-            $receipts = CreditReceipt::query()
-                ->where('business_id', currentBusinessId())
+            $receipts = $this->branchReceipts(currentBusinessId())
                 ->where('customer_id', $customer->id)
-                ->whereIn('status', ['pending', 'partially_invoiced'])
+                ->whereIn('status', self::OPEN_STATUSES)
                 ->lockForUpdate()
                 ->get();
 
@@ -539,9 +681,10 @@ class CreditReceiptController extends Controller
             $pendingLines = CreditReceiptLine::query()
                 ->where('business_id', currentBusinessId())
                 ->whereIn('credit_receipt_id', $receipts->pluck('id'))
+                ->whereIn('status', self::OPEN_STATUSES)
                 ->where('qty_pending', '>', 0)
                 ->lockForUpdate()
-                ->get(['id']);
+                ->get(['id', 'branch_id', 'credit_receipt_id']);
 
             if ($pendingLines->isEmpty()) {
                 throw ValidationException::withMessages([
@@ -549,6 +692,17 @@ class CreditReceiptController extends Controller
                 ]);
             }
 
+            foreach ($pendingLines->groupBy('branch_id') as $branchId => $lines) {
+                app(CreditReservationFiscalHoldService::class)->assertAvailable(
+                    currentBusinessId(),
+                    (int) $branchId,
+                    $lines->map(fn (CreditReceiptLine $line): array => ['credit_line_id' => $line->id])->all(),
+                    errorKey: 'customer',
+                );
+            }
+
+            $pendingReceiptIds = $pendingLines->pluck('credit_receipt_id')->unique();
+            $receipts = $receipts->whereIn('id', $pendingReceiptIds)->values();
             CreditReceipt::query()
                 ->whereKey($receipts->pluck('id'))
                 ->update([
@@ -586,6 +740,7 @@ class CreditReceiptController extends Controller
                 ];
             },
             'credit_customer_transfer',
+            beforeClaim: fn () => Credits::lockInventoryConfiguration(currentBusinessId(), creditMutation: true),
         );
 
         return redirect()->route('credits.customers.show', $to)->with('success', 'Deuda transferida.');
@@ -781,6 +936,7 @@ class CreditReceiptController extends Controller
         return round((float) CreditReceipt::query()
             ->where('business_id', $receipt->business_id)
             ->where('customer_id', $receipt->customer_id)
+            ->when(BranchInventory::branchesEnabled($receipt->business_id), fn ($query) => $query->where('branch_id', $receipt->branch_id))
             ->where('id', '!=', $receipt->id)
             ->sum('pending_total'), 2);
     }

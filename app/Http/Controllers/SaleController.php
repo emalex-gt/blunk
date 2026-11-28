@@ -661,6 +661,10 @@ class SaleController extends Controller
 
             $creditReservationPlanByLine = collect();
             if ($hasCreditReservationLine) {
+                if (! Credits::reservationsEnabled($businessId)) {
+                    throw ValidationException::withMessages(['items' => 'Las reservas de crédito no están habilitadas para este negocio.']);
+                }
+
                 try {
                     $creditReservationPlan = app(CreditReservationInvoicePlanService::class)->prepare(
                         $businessId,
@@ -1258,6 +1262,7 @@ class SaleController extends Controller
             });
                 },
                 'sale',
+                beforeClaim: fn () => Credits::lockInventoryConfiguration($business->id, creditMutation: $hasCreditReservationLine),
             );
         } catch (ValidationException $exception) {
             if ($pendingFelReconciliation) {
@@ -1919,6 +1924,7 @@ class SaleController extends Controller
                 ];
             },
             'sale',
+            beforeClaim: fn () => Credits::lockSaleInventoryConfiguration($businessId, (int) $sale->id),
         );
 
         return redirect()->route('sales.show', $sale)->with('success', 'Venta anulada correctamente.');
@@ -4031,6 +4037,7 @@ class SaleController extends Controller
                 ];
             },
             'sale',
+            beforeClaim: fn () => Credits::lockSaleInventoryConfiguration($businessId, (int) $sale->id),
         );
     }
 

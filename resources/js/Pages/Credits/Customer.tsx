@@ -1,3 +1,4 @@
+import { ReceiptHistoryPage, ReceiptHistoryPagination, ReceiptHistoryStatus, ReceiptStatusFilter, receiptStatusLabel } from '@/Components/CreditReceiptHistory';
 import AuthenticatedLayout from '@/Layouts/AuthenticatedLayout';
 import { makeOperationKey } from '@/lib/idempotency';
 import { formatCurrency } from '@/utils/currency';
@@ -24,7 +25,6 @@ type CreditLine = {
     qty_pending: number | string;
     unit_price: string | number;
     pending_total: string | number;
-    status: string;
 };
 
 type CreditReceipt = {
@@ -34,7 +34,6 @@ type CreditReceipt = {
     total: string | number;
     pending_total: string | number;
     status: string;
-    lines: CreditLine[];
 };
 
 export default function CustomerCredit({
@@ -42,11 +41,15 @@ export default function CustomerCredit({
     receipts,
     pending_total,
     pending_lines,
+    status,
+    can_print,
 }: {
     customer: Customer;
-    receipts: CreditReceipt[];
+    receipts: ReceiptHistoryPage<CreditReceipt>;
     pending_total: number;
     pending_lines: CreditLine[];
+    status: ReceiptHistoryStatus;
+    can_print: boolean;
 }) {
     const page = usePage().props as {
         business?: { country?: string } | null;
@@ -64,17 +67,18 @@ export default function CustomerCredit({
     const [resolvedTransferCustomer, setResolvedTransferCustomer] = useState<ResolvedTransferCustomer | null>(null);
     const [transferLookupLoading, setTransferLookupLoading] = useState(false);
     const [transferLookupError, setTransferLookupError] = useState('');
+    const selectedPending = pending_lines.filter((line) => selected.includes(line.id)).map((line) => line.id);
 
     function toggleLine(id: number, checked: boolean) {
         setSelected((items) => checked ? Array.from(new Set([...items, id])) : items.filter((item) => item !== id));
     }
 
     function invoiceSelection() {
-        if (selected.length === 0) {
+        if (selectedPending.length === 0) {
             return;
         }
 
-        router.post(route('credits.invoice-selection'), { line_ids: selected });
+        router.post(route('credits.invoice-selection'), { line_ids: selectedPending });
     }
 
     function cancelLine(line: CreditLine) {
@@ -156,8 +160,16 @@ export default function CustomerCredit({
                     </section>
 
                     <section className="rounded-xl border border-slate-200 bg-white p-5 shadow-sm">
-                        <div className="mb-4 flex items-center justify-between">
-                            <h2 className="text-lg font-semibold text-slate-950">Recibos pendientes</h2>
+                        <div className="mb-4 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+                            <h2 className="text-lg font-semibold text-slate-950">Recibos de reserva</h2>
+                            <ReceiptStatusFilter
+                                status={status}
+                                onChange={(nextStatus) => router.get(
+                                    route('credits.customers.show', customer.id),
+                                    { status: nextStatus },
+                                    { preserveState: true, preserveScroll: true },
+                                )}
+                            />
                         </div>
                         <div className="overflow-x-auto">
                             <table className="min-w-full divide-y divide-slate-200 text-sm">
@@ -165,61 +177,76 @@ export default function CustomerCredit({
                                     <tr>
                                         <th className="px-4 py-3">Recibo</th>
                                         <th className="px-4 py-3">Fecha</th>
-                                        <th className="px-4 py-3 text-right">Total</th>
+                                        <th className="px-4 py-3 text-right">Total original</th>
                                         <th className="px-4 py-3 text-right">Pendiente</th>
                                         <th className="px-4 py-3">Estado</th>
                                         <th className="px-4 py-3"></th>
                                     </tr>
                                 </thead>
                                 <tbody className="divide-y divide-slate-100">
-                                    {receipts.map((receipt) => (
+                                    {receipts.data.map((receipt) => (
                                         <tr key={receipt.id}>
                                             <td className="px-4 py-3 font-semibold">CR-{receipt.receipt_number}</td>
                                             <td className="px-4 py-3">{new Date(receipt.created_at).toLocaleString()}</td>
                                             <td className="px-4 py-3 text-right">{formatCurrency(Number(receipt.total), country)}</td>
                                             <td className="px-4 py-3 text-right font-semibold">{formatCurrency(Number(receipt.pending_total), country)}</td>
-                                            <td className="px-4 py-3">{receipt.status}</td>
+                                            <td className="px-4 py-3">{receiptStatusLabel(receipt.status)}</td>
                                             <td className="px-4 py-3 text-right">
-                                                <Link href={route('credits.receipts.print', receipt.id)} className="font-semibold text-orange-600">
-                                                    Imprimir
-                                                </Link>
+                                                <div className="flex flex-wrap justify-end gap-3">
+                                                    <Link href={route('credits.receipts.show', receipt.id)} className="font-semibold text-orange-600">
+                                                        Ver detalle
+                                                    </Link>
+                                                    {can_print && (
+                                                        <a href={route('credits.receipts.print', receipt.id)} target="_blank" rel="noopener noreferrer" className="font-semibold text-orange-600">
+                                                            Imprimir
+                                                        </a>
+                                                    )}
+                                                </div>
                                             </td>
                                         </tr>
                                     ))}
+                                    {receipts.data.length === 0 && (
+                                        <tr>
+                                            <td colSpan={6} className="px-4 py-8 text-center text-slate-500">
+                                                No hay recibos para este estado.
+                                            </td>
+                                        </tr>
+                                    )}
                                 </tbody>
                             </table>
                         </div>
+                        <ReceiptHistoryPagination page={receipts} />
                     </section>
 
-                    <section className="rounded-xl border border-slate-200 bg-white p-5 shadow-sm">
+                    <section hidden={pending_lines.length === 0} className="rounded-xl border border-slate-200 bg-white p-5 shadow-sm">
                         <div className="mb-4 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
                             <h2 className="text-lg font-semibold text-slate-950">Productos pendientes</h2>
-                            <div className="flex flex-wrap gap-2">
-                                <button
-                                    type="button"
-                                    onClick={() => setSelected(pending_lines.map((line) => line.id))}
-                                    className="rounded-lg border border-slate-300 px-3 py-2 text-sm font-semibold text-slate-700"
-                                >
-                                    Seleccionar todo
-                                </button>
-                                <button
-                                    type="button"
-                                    onClick={() => setSelected([])}
-                                    className="rounded-lg border border-slate-300 px-3 py-2 text-sm font-semibold text-slate-700"
-                                >
-                                    Limpiar selección
-                                </button>
-                                {canInvoice && (
+                            {canInvoice && (
+                                <div className="flex flex-wrap gap-2">
+                                    <button
+                                        type="button"
+                                        onClick={() => setSelected(pending_lines.map((line) => line.id))}
+                                        className="rounded-lg border border-slate-300 px-3 py-2 text-sm font-semibold text-slate-700"
+                                    >
+                                        Seleccionar todo
+                                    </button>
+                                    <button
+                                        type="button"
+                                        onClick={() => setSelected([])}
+                                        className="rounded-lg border border-slate-300 px-3 py-2 text-sm font-semibold text-slate-700"
+                                    >
+                                        Limpiar selección
+                                    </button>
                                     <button
                                         type="button"
                                         onClick={invoiceSelection}
-                                        disabled={selected.length === 0}
+                                        disabled={selectedPending.length === 0}
                                         className="rounded-lg bg-orange-600 px-3 py-2 text-sm font-semibold text-white disabled:bg-slate-300"
                                     >
                                         Facturar selección
                                     </button>
-                                )}
-                            </div>
+                                </div>
+                            )}
                         </div>
                         <div className="overflow-x-auto">
                             <table className="min-w-full divide-y divide-slate-200 text-sm">
@@ -237,11 +264,14 @@ export default function CustomerCredit({
                                     {pending_lines.map((line) => (
                                         <tr key={line.id}>
                                             <td className="px-4 py-3">
-                                                <input
-                                                    type="checkbox"
-                                                    checked={selected.includes(line.id)}
-                                                    onChange={(event) => toggleLine(line.id, event.target.checked)}
-                                                />
+                                                {canInvoice && (
+                                                    <input
+                                                        type="checkbox"
+                                                        aria-label={`Seleccionar ${line.product_name}`}
+                                                        checked={selected.includes(line.id)}
+                                                        onChange={(event) => toggleLine(line.id, event.target.checked)}
+                                                    />
+                                                )}
                                             </td>
                                             <td className="px-4 py-3">{line.product_name}</td>
                                             <td className="px-4 py-3 text-right">{line.qty_pending}</td>
@@ -265,7 +295,7 @@ export default function CustomerCredit({
                         </div>
                     </section>
 
-                    {canTransfer && (
+                    {canTransfer && pending_lines.length > 0 && (
                         <section className="rounded-xl border border-slate-200 bg-white p-5 shadow-sm">
                             <h2 className="text-lg font-semibold text-slate-950">Asignar deuda a otro NIT</h2>
                             <div className="mt-4 grid gap-3 md:grid-cols-[220px_1fr_1fr_auto]">

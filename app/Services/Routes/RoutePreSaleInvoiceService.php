@@ -528,6 +528,7 @@ class RoutePreSaleInvoiceService
                     });
                 },
                 'sale',
+                beforeClaim: fn () => Credits::lockInventoryConfiguration((int) $preSale->business_id),
             );
 
             if (! $usesResilientFiscalIntent) {

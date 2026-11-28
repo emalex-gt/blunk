@@ -12,6 +12,7 @@ use App\Support\AccountsReceivable;
 use App\Support\BranchInventory;
 use App\Support\CashRegister;
 use App\Support\CashRegisterClosingCorrections;
+use App\Support\Credits;
 use Illuminate\Support\Facades\DB;
 
 /**
@@ -30,6 +31,8 @@ class FelCancellationFinalizer
     {
         try {
             return DB::transaction(function () use ($request, $actor, $businessId) {
+                Credits::lockSaleInventoryConfiguration($businessId, (int) $request->sale_id);
+
                 $lockedRequest = FelCancellationRequest::query()
                     ->with('electronicDocument')
                     ->where('business_id', $businessId)

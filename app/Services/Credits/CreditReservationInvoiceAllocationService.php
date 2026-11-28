@@ -90,8 +90,8 @@ final class CreditReservationInvoiceAllocationService
 
     /**
      * Reverses only active snapshot allocations for an already locked ordinary
-     * sale. Rows remain immutable audit evidence; repeated cancellation work is
-     * therefore a no-op once reversed_at is set.
+     * sale under the inventory configuration lock. Rows remain as audit
+     * evidence. Once reversed_at is set, retries leave the allocation intact.
      */
     public function reverseSale(Sale $sale): void
     {
@@ -107,6 +107,8 @@ final class CreditReservationInvoiceAllocationService
         if ($lineIds->isEmpty()) {
             return;
         }
+
+        $reserveStock = Credits::reserveStockOnCreditReservations($sale->business_id);
 
         /** @var Collection<int, CreditReceiptLine> $lines */
         $lines = CreditReceiptLine::query()
@@ -145,10 +147,10 @@ final class CreditReservationInvoiceAllocationService
             );
             $line->update([
                 'qty_invoiced' => $invoiced,
-                'qty_reserved' => ProductQuantityPolicy::minimum(
+                'qty_reserved' => $reserveStock ? ProductQuantityPolicy::minimum(
                     $pending,
                     bcadd((string) $line->qty_reserved, (string) $allocation->quantity, ProductQuantityPolicy::SCALE),
-                ),
+                ) : '0',
             ]);
             $allocation->update(['reversed_at' => now()]);
         }

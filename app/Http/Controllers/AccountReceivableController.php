@@ -9,6 +9,7 @@ use App\Models\CustomerCreditAccount;
 use App\Models\CustomerCreditBalanceAdjustment;
 use App\Models\CustomerCreditPayment;
 use App\Models\TenantSetting;
+use App\Services\BranchAccessService;
 use App\Support\AccountsReceivable;
 use App\Support\BranchInventory;
 use App\Support\BusinessLogo;
@@ -33,26 +34,50 @@ class AccountReceivableController extends Controller
         $businessId = currentBusinessId();
         $search = trim((string) $request->query('customer_search', ''));
         $status = (string) $request->query('status', 'all');
+        $balanceStatus = $request->query('balance_status');
+        $balanceStatus = in_array($balanceStatus, ['pending', 'zero', 'all'], true) ? $balanceStatus : 'pending';
         $minBalance = $request->filled('min_balance') ? (float) $request->query('min_balance') : null;
+        // The account balance is tenant-wide. Only movement metadata is branch-scoped.
+        $branchIds = BranchInventory::branchesEnabled($businessId)
+            ? app(BranchAccessService::class)->authorizedBranches($request->user(), $businessId)->pluck('id')
+            : [BranchInventory::defaultBranch($businessId)->id];
+        $latestMovement = CustomerAccountMovement::query()
+            ->where('business_id', $businessId)
+            ->whereColumn('customer_id', 'customer_credit_accounts.customer_id')
+            ->whereColumn('customer_credit_account_id', 'customer_credit_accounts.id')
+            ->latest('created_at')->latest('id')->limit(1);
+        $visibleMovement = (clone $latestMovement)->whereIn('branch_id', $branchIds);
+        $latestMovementId = (clone $latestMovement)->select('id');
 
         $accounts = CustomerCreditAccount::query()
             ->where('business_id', $businessId)
-            ->where('current_balance', '>', 0)
+            ->when($balanceStatus === 'pending', fn ($query) => $query->where('current_balance', '>', 0))
+            ->when($balanceStatus === 'zero', fn ($query) => $query->where('current_balance', 0))
             ->with('customer:id,business_id,name,doc_type,doc_number')
-            ->withMax('movements', 'created_at')
+            ->addSelect([
+                'movements_max_created_at' => (clone $visibleMovement)->select('created_at'),
+                'visible_zero_balance_reason' => (clone $visibleMovement)->selectRaw("
+                    CASE
+                        WHEN id <> ({$latestMovementId->toSql()}) OR balance_after <> 0 THEN 'undetermined'
+                        WHEN type = 'payment' THEN 'settled'
+                        WHEN type = 'cancellation' AND sale_id IS NOT NULL AND direction = 'credit' THEN 'cancelled'
+                        ELSE 'undetermined'
+                    END
+                ", $latestMovementId->getBindings()),
+            ])
             ->when($search !== '', fn ($query) => $query->whereHas('customer', fn ($customer) => $customer
-                ->where('name', 'like', "%{$search}%")
-                ->orWhere('doc_number', 'like', "%{$search}%")))
+                ->where(fn ($match) => $match->where('name', 'like', "%{$search}%")->orWhere('doc_number', 'like', "%{$search}%"))))
             ->when($minBalance !== null, fn ($query) => $query->where('current_balance', '>=', $minBalance))
             ->when($status === 'blocked', fn ($query) => $query->where('is_blocked', true))
             ->when($status === 'active', fn ($query) => $query->where('is_blocked', false))
             ->orderByDesc('current_balance')
+            ->orderBy('id')
             ->paginate(25)
             ->withQueryString();
 
         return Inertia::render('Credits/Accounts', [
             'accounts' => $accounts,
-            'filters' => compact('search', 'status', 'minBalance'),
+            'filters' => compact('search', 'status', 'balanceStatus', 'minBalance'),
         ]);
     }
 

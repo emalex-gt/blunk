@@ -72,10 +72,9 @@ class StockAvailability
 
         $reservedCreditReservations = Credits::reserveStockOnCreditReservations($businessId)
             ? CreditReceiptLine::query()
-                ->where('business_id', $businessId)
+                ->openForStockReservation($businessId)
                 ->where('branch_id', $branchId)
                 ->whereIn('product_id', $productIds)
-                ->whereIn('status', ['pending', 'partially_invoiced'])
                 ->where('qty_reserved', '>', 0)
                 ->groupBy('product_id')
                 ->selectRaw('product_id, COALESCE(SUM(LEAST(qty_reserved, qty_pending)), 0) as reserved')
@@ -255,15 +254,13 @@ class StockAvailability
             return [];
         }
 
-        return DB::table('credit_receipt_lines')
+        return CreditReceiptLine::query()->openForStockReservation($businessId)->toBase()
             ->join('credit_receipts', function ($join) {
                 $join->on('credit_receipts.id', '=', 'credit_receipt_lines.credit_receipt_id')
                     ->whereColumn('credit_receipts.business_id', 'credit_receipt_lines.business_id');
             })
-            ->where('credit_receipt_lines.business_id', $businessId)
             ->where('credit_receipt_lines.branch_id', $branchId)
             ->where('credit_receipt_lines.product_id', $productId)
-            ->whereIn('credit_receipt_lines.status', ['pending', 'partially_invoiced'])
             ->where('credit_receipt_lines.qty_reserved', '>', 0)
             ->orderBy('credit_receipt_lines.created_at')
             ->limit(100)

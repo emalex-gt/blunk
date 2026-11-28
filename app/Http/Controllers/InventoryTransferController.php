@@ -9,6 +9,7 @@ use App\Models\Product;
 use App\Models\StockMovement;
 use App\Services\BranchAccessService;
 use App\Support\BranchInventory;
+use App\Support\Credits;
 use App\Support\DocumentCompanyHeader;
 use App\Support\Exports\TableExporter;
 use App\Support\IdempotencyService;
@@ -250,6 +251,7 @@ class InventoryTransferController extends Controller
                 ];
             },
             'inventory_transfer',
+            beforeClaim: fn () => Credits::lockInventoryConfiguration($businessId),
         );
 
         if (! $idempotencyResult->replayed) {
@@ -281,6 +283,8 @@ class InventoryTransferController extends Controller
         $data = $request->validate(['reason' => ['required', 'string', 'max:2000']], ['reason.required' => 'Debes indicar el motivo de la anulación.']);
 
         DB::transaction(function () use ($transfer, $request, $data) {
+            Credits::lockInventoryConfiguration((int) $transfer->business_id);
+
             $lockedTransfer = InventoryTransfer::query()
                 ->where('business_id', currentBusinessId())
                 ->with('lines')

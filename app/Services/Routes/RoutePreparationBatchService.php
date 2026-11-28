@@ -10,6 +10,7 @@ use App\Models\RouteWorkDay;
 use App\Models\TenantSetting;
 use App\Models\User;
 use App\Support\BranchInventory;
+use App\Support\Credits;
 use App\Support\IdempotencyResult;
 use App\Support\IdempotencyService;
 use Illuminate\Support\Facades\DB;
@@ -166,6 +167,7 @@ class RoutePreparationBatchService
                 });
             },
             'route_preparation_batch',
+            beforeClaim: fn () => Credits::lockInventoryConfiguration($businessId),
         );
     }
 

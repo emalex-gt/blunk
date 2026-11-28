@@ -12,6 +12,7 @@ use App\Services\BranchAccessService;
 use App\Support\CashRegister;
 use App\Support\BranchInventory;
 use App\Support\BusinessCounter;
+use App\Support\Credits;
 use App\Support\DocumentCompanyHeader;
 use App\Support\Exports\TableExporter;
 use App\Support\IdempotencyService;
@@ -364,6 +365,7 @@ class PurchaseController extends Controller
                 ];
             },
             'purchase',
+            beforeClaim: fn () => Credits::lockInventoryConfiguration($businessId),
         );
 
         if (! $idempotencyResult->replayed) {
@@ -408,6 +410,8 @@ class PurchaseController extends Controller
         ], ['reason.required' => 'Debes indicar el motivo de la anulación.']);
 
         DB::transaction(function () use ($purchase, $request, $data) {
+            Credits::lockInventoryConfiguration((int) $purchase->business_id);
+
             $lockedPurchase = Purchase::query()
                 ->where('business_id', currentBusinessId())
                 ->with('items')
