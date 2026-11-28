@@ -1,7 +1,7 @@
 import AuthenticatedLayout from '@/Layouts/AuthenticatedLayout';
 import { Head, Link, router, usePage } from '@inertiajs/react';
 import { FormEvent, useState } from 'react';
-import { direction, Method, RecordRow, statuses, types } from './Shared';
+import { direction, financialStatuses, Method, RecordRow, statuses, types } from './Shared';
 
 type Props = {
     records: { data: RecordRow[]; links: { url: string | null; label: string; active: boolean }[] };
@@ -67,6 +67,7 @@ export default function Index({ records, filters, branches, methods, summary, co
             {message && <p role="status" className="rounded bg-green-50 p-3">{message}</p>}
             {errors.length > 0 && <p role="alert" className="text-red-700">{errors.join(' ')}</p>}
             {canConfirm && <button onClick={bulk} disabled={!inside.length || busy} className="rounded bg-orange-600 px-3 py-2 text-white disabled:opacity-50">Confirmar selección ({inside.length})</button>}
+            {inside.some(record => record.financial_status === 'pending_application') && <p className="text-sm text-slate-700">Los cheques pendientes seleccionados se aplicarán al confirmar.</p>}
             <div className="overflow-x-auto rounded-xl bg-white">
                 <table className="w-full text-left text-sm"><thead><tr>{['', 'Operación', 'Sucursal', 'Método', 'Importe', 'Estado', 'Referencia', 'Registro'].map((label, index) => <th key={index} className="p-3">{label}</th>)}</tr></thead>
                     <tbody>{records.data.map(record => <tr key={record.id} className="border-t">
@@ -74,7 +75,7 @@ export default function Index({ records, filters, branches, methods, summary, co
                         <td className="p-3"><Link className="text-orange-800 underline" href={route('payment-confirmations.show', record.id)}>{types[record.operation_type]} {record.document_number}</Link></td>
                         <td className="p-3">{branches.find(branch => branch.id === record.branch_id)?.name}</td>
                         <td className="p-3">{methodOptions[record.payment_method] ?? record.payment_method}</td>
-                        <td className="p-3">{record.amount} {record.currency}</td><td className="p-3">{statuses[record.status]}</td>
+                        <td className="p-3">{record.amount} {record.currency}</td><td className="p-3">{statuses[record.status]}{record.financial_status && <div className="text-xs text-slate-600">{financialStatuses[record.financial_status]}</div>}</td>
                         <td className="p-3">{record.reference ?? '—'}</td><td className="p-3">{record.registered_at ? new Date(record.registered_at).toLocaleString() : record.registered_on ?? '—'}</td>
                     </tr>)}</tbody>
                 </table>

@@ -70,6 +70,8 @@ class AccountReceivableController extends Controller
         $range = ReportDateRange::monthToDate($request, $business);
         $search = trim((string) $request->query('customer_search', ''));
         $method = trim((string) $request->query('payment_method', ''));
+        $status = $request->query('status', '');
+        $status = in_array($status, ['completed', CustomerCreditPayment::PENDING_APPLICATION, 'rejected', 'cancelled'], true) ? $status : '';
         $canViewPayments = Permissions::userHas($request->user(), Permissions::CREDITS_PAYMENTS_VIEW);
 
         $payments = CustomerCreditPayment::query()
@@ -82,6 +84,7 @@ class AccountReceivableController extends Controller
                 ->where('name', 'like', "%{$search}%")
                 ->orWhere('doc_number', 'like', "%{$search}%")))
             ->when($method !== '', fn ($query) => $query->where('payment_method', $method))
+            ->when($status !== '', fn ($query) => $query->where('status', $status))
             ->latest()
             ->paginate(25)
             ->withQueryString();
@@ -95,6 +98,7 @@ class AccountReceivableController extends Controller
                 'date_to' => $range->dateTo,
                 'customer_search' => $search,
                 'payment_method' => $method,
+                'status' => $status,
             ],
             'can_view_payments' => $canViewPayments,
         ]);
@@ -137,13 +141,20 @@ class AccountReceivableController extends Controller
             ->oldest('id')
             ->paginate(30)
             ->withQueryString();
+        $pendingChecks = CustomerCreditPayment::query()->where('business_id', $businessId)
+            ->where('branch_id', $branch->id)->where('customer_id', $customer->id)
+            ->where('status', CustomerCreditPayment::PENDING_APPLICATION)
+            ->latest()->latest('id')->simplePaginate(15, ['id', 'payment_number', 'amount', 'reference', 'created_at'], 'pending_page')
+            ->withQueryString();
 
         return Inertia::render('Credits/Statement', [
             'customer' => $customer->only(['id', 'name', 'doc_type', 'doc_number', 'address']),
             'account' => $account,
             'movements' => $movements,
+            'pendingChecks' => $pendingChecks,
             'paymentConfirmations' => app(\App\Services\PaymentConfirmationService::class)
-                ->documentLinks('customer_payment', $businessId, $branch->id, $movements->getCollection()->pluck('payment_id')->filter()->all()),
+                ->documentLinks('customer_payment', $businessId, $branch->id,
+                    $movements->getCollection()->pluck('payment_id')->filter()->merge($pendingChecks->getCollection()->modelKeys())->all()),
             'saleConfirmations' => app(\App\Services\PaymentConfirmationService::class)
                 ->documentLinks('sale', $businessId, $branch->id, $movements->getCollection()->pluck('sale_id')->filter()->all()),
             'filters' => ['date_from' => $range->dateFrom, 'date_to' => $range->dateTo],
@@ -313,6 +324,8 @@ class AccountReceivableController extends Controller
         abort_unless((int) $payment->branch_id === (int) BranchInventory::activeBranch(currentBusinessId())->id, 403);
         $data = $request->validate([
             'idempotency_key' => ['required', 'string', 'min:8', 'max:120'],
+            'reason' => ['nullable', 'string', 'max:2000'],
+            'pending_only' => ['sometimes', 'boolean'],
         ]);
         app(IdempotencyService::class)->run(
             (int) $payment->business_id,
@@ -326,9 +339,12 @@ class AccountReceivableController extends Controller
                 'user_id' => $request->user()->id,
                 'operation_type' => 'credit_payment_cancel',
                 'payment_id' => $payment->id,
+                ...array_intersect_key($data, array_flip(['reason', 'pending_only'])),
             ],
             fn () => [
-                'result_id' => tap($payment, fn ($payment) => AccountsReceivable::cancelPayment($payment, $request->user()))->id,
+                'result_id' => tap($payment, fn ($payment) => AccountsReceivable::cancelPayment(
+                    $payment, $request->user(), $data['reason'] ?? null, $data['pending_only'] ?? false,
+                ))->id,
                 'response_payload' => ['payment_id' => $payment->id],
             ],
             'credit_payment',
@@ -365,7 +381,8 @@ class AccountReceivableController extends Controller
         $payment->load(['customer', 'branch', 'createdBy']);
         $business = Business::query()->findOrFail($payment->business_id);
         $settings = TenantSetting::query()->where('business_id', $business->id)->first();
-        $movement = CustomerAccountMovement::query()
+        $unapplied = $payment->deferred_application && $payment->applied_at === null;
+        $movement = $unapplied ? null : CustomerAccountMovement::query()
             ->where('business_id', $business->id)
             ->where('payment_id', $payment->id)
             ->where('type', 'payment')
@@ -384,8 +401,9 @@ class AccountReceivableController extends Controller
             },
             'movement' => $movement,
             'logoUrl' => BusinessLogo::forPrint($business, $payment->branch),
-            'previousBalance' => round((float) $movement->balance_after + (float) $payment->amount, 2),
-            'newBalance' => (float) $movement->balance_after,
+            'previousBalance' => $movement ? round((float) $movement->balance_after + (float) $payment->amount, 2) : null,
+            'newBalance' => $movement?->balance_after,
+            'unapplied' => $unapplied,
         ]);
     }
 

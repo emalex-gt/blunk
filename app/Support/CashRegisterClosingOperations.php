@@ -10,6 +10,7 @@ use App\Models\SalePayment;
 use App\Models\SaleRefund;
 use Carbon\CarbonInterface;
 use Illuminate\Support\Collection;
+use Illuminate\Support\Facades\DB;
 
 /**
  * Commercial payment activity shown alongside a cash-register closing.
@@ -190,10 +191,11 @@ class CashRegisterClosingOperations
     private static function creditPayments(CashRegisterSession $session, CarbonInterface $from, CarbonInterface $to): Collection
     {
         return CustomerCreditPayment::query()
+            ->wasApplied()
             ->where('business_id', $session->business_id)->where('branch_id', $session->branch_id)
             ->where(function ($query) use ($session, $from, $to) {
                 $query->where('cash_register_session_id', $session->id)
-                    ->orWhereBetween('created_at', [$from, $to])
+                    ->orWhereBetween(DB::raw('COALESCE(applied_at, created_at)'), [$from, $to])
                     ->orWhereBetween('cancelled_at', [$from, $to]);
             })
             ->with('customer:id,name')->get()
@@ -201,7 +203,7 @@ class CashRegisterClosingOperations
                 $rows = [];
                 if (in_array($payment->status, ['completed', 'cancelled'], true)) {
                     $rows[] = ['id' => 'credit-payment-'.$payment->id, 'kind' => 'credit_payment', 'label' => 'Abono de cliente', 'method' => $payment->payment_method,
-                        'signed_amount' => (float) $payment->amount, 'amount' => (float) $payment->amount, 'occurred_at' => $payment->created_at,
+                        'signed_amount' => (float) $payment->amount, 'amount' => (float) $payment->amount, 'occurred_at' => $payment->financial_date,
                         'cash_register_session_id' => $payment->cash_register_session_id, 'reference' => 'Abono #'.$payment->payment_number, 'party' => $payment->customer?->name, 'attribution' => null];
                 }
 

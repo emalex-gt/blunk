@@ -56,7 +56,8 @@ class AppServiceProvider extends ServiceProvider
 
         CustomerCreditPayment::updated(function (CustomerCreditPayment $payment) {
             if ($payment->wasChanged('status') && $payment->status === 'cancelled') {
-                app(PaymentConfirmationService::class)->cancel('customer_payment', $payment->business_id, $payment->id, actor: $payment->cancelled_by);
+                app(PaymentConfirmationService::class)->cancel('customer_payment', $payment->business_id, $payment->id,
+                    actor: $payment->cancelled_by, reason: $payment->cancellation_reason);
             }
         });
     }

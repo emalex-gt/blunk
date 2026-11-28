@@ -13,6 +13,7 @@ use Carbon\CarbonImmutable;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Http\Request;
 use Illuminate\Validation\Rule;
+use Illuminate\Validation\ValidationException;
 use Inertia\Inertia;
 
 class PaymentConfirmationController extends Controller
@@ -47,7 +48,8 @@ class PaymentConfirmationController extends Controller
         }
 
         return Inertia::render('PaymentConfirmations/Index', [
-            'records' => $query->latest('registered_at')->latest('id')->paginate(30)->withQueryString()
+            'records' => $query->with('customerPayment:id,business_id,branch_id,status,deferred_application,applied_at')
+                ->latest('registered_at')->latest('id')->paginate(30)->withQueryString()
                 ->through(fn ($record) => $this->row($record)),
             'filters' => $filters,
             'branches' => $branches,
@@ -59,7 +61,8 @@ class PaymentConfirmationController extends Controller
 
     public function show(Request $request, int $confirmation)
     {
-        $record = $this->scope($request)->with('history.actor:id,name')->findOrFail($confirmation);
+        $record = $this->scope($request)->with(['history.actor:id,name', 'customerPayment:id,business_id,branch_id,status,deferred_application,applied_at'])
+            ->findOrFail($confirmation);
 
         return Inertia::render('PaymentConfirmations/Show', [
             'record' => $this->row($record),
@@ -74,16 +77,17 @@ class PaymentConfirmationController extends Controller
     public function update(Request $request, PaymentConfirmationService $service, int $confirmation)
     {
         $data = $request->validate([
-            'action' => ['required', Rule::in(['confirm', 'observe', 'reopen', 'reverse'])],
+            'action' => ['required', Rule::in(['confirm', 'observe', 'reopen', 'reverse', 'reject'])],
             'version' => ['required', 'integer', 'min:0'],
-            'reason' => ['required_if:action,observe,reopen,reverse', 'nullable', 'string', 'max:2000'],
+            'reason' => ['required_if:action,observe,reopen,reverse,reject', 'nullable', 'string', 'max:2000'],
         ]);
         $permission = match ($data['action']) {
-            'confirm' => 'confirm',
-            'reverse' => 'reverse',
-            default => 'observe',
+            'confirm' => 'payment_confirmations.confirm',
+            'reverse' => 'payment_confirmations.reverse',
+            'reject' => Permissions::CREDITS_PAYMENTS_CANCEL,
+            default => 'payment_confirmations.observe',
         };
-        abort_unless(Permissions::userHas($request->user(), "payment_confirmations.$permission"), 403);
+        abort_unless(Permissions::userHas($request->user(), $permission), 403);
         $scope = $this->scope($request);
         abort_unless((clone $scope)->whereKey($confirmation)->exists(), 404);
         $result = $service->transition($scope, $confirmation, $data['action'], $data['version'], $request->user()->id, $data['reason'] ?? null);
@@ -101,13 +105,21 @@ class PaymentConfirmationController extends Controller
             'records.*.version' => ['required', 'integer', 'min:0'],
         ]);
         $counts = ['updated' => 0, 'skipped' => 0, 'rejected' => 0];
+        $failures = [];
         $scope = $this->scope($request);
         foreach ($data['records'] as $row) {
-            $result = $service->transition($scope, $row['id'], 'confirm', $row['version'], $request->user()->id, null);
+            try {
+                $result = $service->transition($scope, $row['id'], 'confirm', $row['version'], $request->user()->id, null);
+            } catch (ValidationException $exception) {
+                $result = 'rejected';
+                $failures[] = 'Control #'.$row['id'].' · '.$exception->validator->errors()->first();
+            }
             $counts[$result]++;
         }
 
-        return back()->with('success', sprintf('%d confirmadas, %d omitidas, %d rechazadas.', ...array_values($counts)));
+        $response = back()->with('success', sprintf('%d confirmadas, %d omitidas, %d rechazadas.', ...array_values($counts)));
+
+        return $failures === [] ? $response : $response->withErrors(['confirmation' => implode(' ', $failures)]);
     }
 
     public function export(Request $request)
@@ -141,6 +153,7 @@ class PaymentConfirmationController extends Controller
 
         return Inertia::render('PaymentConfirmations/Settings', [
             'enabled' => (bool) $setting?->payment_confirmations_enabled,
+            'deferCustomerChecks' => (bool) $setting?->defer_customer_check_payments,
             'selected' => $setting?->payment_confirmation_methods ?? (object) [],
             'methods' => $this->methods(),
         ]);
@@ -148,14 +161,22 @@ class PaymentConfirmationController extends Controller
 
     public function saveSettings(Request $request)
     {
-        $rules = ['enabled' => ['required', 'boolean'], 'methods' => ['present', 'array:'.implode(',', PaymentConfirmationService::TYPES)]];
-        foreach ($this->methods() as $type => $options) {
+        $catalog = $this->methods();
+        $rules = [
+            'enabled' => ['required', 'boolean'], 'methods' => ['present', 'array:'.implode(',', PaymentConfirmationService::TYPES)],
+            'defer_customer_check_payments' => ['sometimes', 'boolean'],
+        ];
+        foreach (array_keys($catalog) as $type) {
             $rules["methods.$type"] = ['sometimes', 'array'];
             $rules["methods.$type.*"] = ['required', 'string'];
         }
         $data = $request->validate($rules);
+        if (($data['defer_customer_check_payments'] ?? false)
+            && ! in_array('check', array_column($catalog['customer_payment'], 'id'), true)) {
+            throw ValidationException::withMessages(['defer_customer_check_payments' => 'El catálogo de abonos de esta empresa no admite cheques.']);
+        }
         $methods = [];
-        foreach ($this->methods() as $type => $options) {
+        foreach ($catalog as $type => $options) {
             $selected = array_unique(array_map(PaymentConfirmationService::canonicalMethod(...), $data['methods'][$type] ?? []));
             if (array_diff($selected, array_column($options, 'id'))) {
                 throw \Illuminate\Validation\ValidationException::withMessages(["methods.$type" => 'Método de pago inválido para esta operación.']);
@@ -163,9 +184,13 @@ class PaymentConfirmationController extends Controller
             $methods[$type] = array_values($selected);
         }
 
-        TenantSetting::query()->updateOrCreate(['business_id' => currentBusinessId()], [
+        $attributes = [
             'payment_confirmations_enabled' => $data['enabled'], 'payment_confirmation_methods' => $methods,
-        ]);
+        ];
+        if (array_key_exists('defer_customer_check_payments', $data)) {
+            $attributes['defer_customer_check_payments'] = $data['defer_customer_check_payments'];
+        }
+        TenantSetting::query()->updateOrCreate(['business_id' => currentBusinessId()], $attributes);
 
         return back()->with('success', 'Configuración guardada para operaciones nuevas.');
     }
@@ -245,8 +270,13 @@ class PaymentConfirmationController extends Controller
             'customer_payment' => ['credits.statement.view', 'credits.accounts.statement'],
         };
         $original = $record->operation_type === 'customer_payment' ? $record->customer_id : $record->operation_id;
+        $payment = $record->operation_type === 'customer_payment' ? $record->customerPayment : null;
+        $deferred = $payment?->deferred_application && (int) $payment->business_id === (int) $record->business_id
+            && (int) $payment->branch_id === (int) $record->branch_id;
 
         return $record->attributesToArray() + [
+            'financial_status' => $deferred ? $payment->status : null,
+            'applied_at' => $deferred ? $payment->applied_at : null,
             'original_url' => $original && Permissions::userHas(auth()->user(), $permission) ? route($route, $original) : null,
         ];
     }

@@ -233,16 +233,16 @@ final class FinanceOverviewMetricQuery implements DashboardMetricQuery
             ->when($context->branchIdForScopedMetric(), fn ($query, int $branchId) => $query->where('branch_id', $branchId))
             ->where('status', 'completed')
             ->with('customer:id,name')
-            ->latest()
+            ->orderByRaw('COALESCE(applied_at, created_at) DESC')
             ->limit(5)
-            ->get(['id', 'business_id', 'customer_id', 'payment_number', 'amount', 'payment_method', 'created_at'])
+            ->get(['id', 'business_id', 'customer_id', 'payment_number', 'amount', 'payment_method', 'created_at', 'applied_at'])
             ->map(fn (CustomerCreditPayment $payment) => [
                 'id' => $payment->id,
                 'payment_number' => $payment->payment_number,
                 'customer_name' => $payment->customer?->name ?? 'Cliente',
                 'amount' => (float) $payment->amount,
                 'payment_method' => $this->paymentMethodLabel($this->paymentMethodKey((string) $payment->payment_method)),
-                'created_at' => $payment->created_at?->timezone($context->timezone)->format('Y-m-d H:i'),
+                'created_at' => $payment->financial_date?->timezone($context->timezone)->format('Y-m-d H:i'),
             ])
             ->all();
     }
@@ -350,7 +350,7 @@ final class FinanceOverviewMetricQuery implements DashboardMetricQuery
             ->where('business_id', $context->business->id)
             ->when($context->branchIdForScopedMetric(), fn ($query, int $branchId) => $query->where('branch_id', $branchId))
             ->where('status', 'completed')
-            ->whereBetween('created_at', [$period->start, $period->end]);
+            ->whereBetween(DB::raw('COALESCE(applied_at, created_at)'), [$period->start, $period->end]);
     }
 
     private function previousComparableMonth(DashboardContext $context): DashboardPeriod

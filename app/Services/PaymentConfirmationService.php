@@ -9,6 +9,7 @@ use App\Models\Purchase;
 use App\Models\Sale;
 use App\Models\SalePayment;
 use App\Models\TenantSetting;
+use App\Support\AccountsReceivable;
 use App\Support\CheckoutPaymentMethods;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Support\Facades\DB;
@@ -83,7 +84,7 @@ class PaymentConfirmationService
 
     public function creditPayment(CustomerCreditPayment $payment): void
     {
-        if ($payment->status !== 'completed') {
+        if (! in_array($payment->status, ['completed', CustomerCreditPayment::PENDING_APPLICATION], true)) {
             return;
         }
 
@@ -92,10 +93,10 @@ class PaymentConfirmationService
             'document_number' => (string) $payment->payment_number,
             'reference' => $payment->reference,
             'registered_by' => $payment->created_by,
-        ]);
+        ], required: $payment->deferred_application && $payment->status === CustomerCreditPayment::PENDING_APPLICATION);
     }
 
-    private function capture(string $type, Sale|Purchase|CustomerCreditPayment $source, string $method, string $amount, array $attributes): void
+    private function capture(string $type, Sale|Purchase|CustomerCreditPayment $source, string $method, string $amount, array $attributes, bool $required = false): void
     {
         if (! $source->branch_id || bccomp($amount, '0', 5) <= 0 || $method === 'credit') {
             return;
@@ -103,13 +104,13 @@ class PaymentConfirmationService
 
         $setting = TenantSetting::query()->where('business_id', $source->business_id)->first();
         $method = self::canonicalMethod($method);
-        if (! $setting?->payment_confirmations_enabled
-            || ! in_array($method, $setting->payment_confirmation_methods[$type] ?? [], true)) {
+        if (! $required && (! $setting?->payment_confirmations_enabled
+            || ! in_array($method, $setting->payment_confirmation_methods[$type] ?? [], true))) {
             return;
         }
 
         $business = Business::query()->findOrFail($source->business_id);
-        if (! in_array($method, array_column(self::methods((string) $business->country, $type), 'id'), true)) {
+        if (! $required && ! in_array($method, array_column(self::methods((string) $business->country, $type), 'id'), true)) {
             return;
         }
 
@@ -128,19 +129,28 @@ class PaymentConfirmationService
         ]);
     }
 
-    public function cancel(string $type, int $business, int $operation, ?int $component = null, ?int $actor = null): void
+    public function cancel(string $type, int $business, int $operation, ?int $component = null, ?int $actor = null, ?string $reason = null): void
     {
-        DB::transaction(function () use ($type, $business, $operation, $component, $actor) {
+        DB::transaction(function () use ($type, $business, $operation, $component, $actor, $reason) {
             PaymentConfirmation::query()->where('business_id', $business)->where('operation_type', $type)
                 ->where('operation_id', $operation)->when($component !== null, fn ($q) => $q->where('component_id', $component))
                 ->where('status', '!=', 'cancelled')->orderBy('id')->lockForUpdate()->get()
-                ->each(fn ($record) => $this->apply($record, 'cancelled', $actor, null));
+                ->each(fn ($record) => $this->apply($record, 'cancelled', $actor, $reason));
         });
     }
 
     public function transition(Builder $scope, int $id, string $action, int $version, int $actor, ?string $reason): string
     {
         return DB::transaction(function () use ($scope, $id, $action, $version, $actor, $reason) {
+            // Match financial cancellation: payment → confirmation → account.
+            $candidate = (clone $scope)->find($id);
+            if (! $candidate) {
+                return 'rejected';
+            }
+            $payment = $candidate->operation_type === 'customer_payment'
+                ? CustomerCreditPayment::query()->where('business_id', $candidate->business_id)
+                    ->where('branch_id', $candidate->branch_id)->lockForUpdate()->find($candidate->operation_id)
+                : null;
             $record = (clone $scope)->lockForUpdate()->find($id);
             if (! $record) {
                 return 'rejected';
@@ -150,18 +160,34 @@ class PaymentConfirmationService
                 'confirm' => 'confirmed',
                 'observe' => 'observed',
                 'reopen', 'reverse' => 'pending',
+                'reject' => 'cancelled',
             };
             if ($record->status === $target) {
-                return 'skipped';
+                return $action !== 'reject' || $payment?->status === 'rejected' ? 'skipped' : 'rejected';
             }
             $allowed = match ($action) {
                 'confirm' => ['pending', 'observed'],
                 'observe' => ['pending'],
                 'reopen' => ['observed'],
                 'reverse' => ['confirmed'],
+                'reject' => ['pending', 'observed'],
             };
             if ($record->version !== $version || ! in_array($record->status, $allowed, true)) {
                 return 'rejected';
+            }
+
+            if ($action === 'reject') {
+                if (! $payment?->deferred_application || $payment->status !== CustomerCreditPayment::PENDING_APPLICATION || blank($reason)) {
+                    return 'rejected';
+                }
+                $payment->update([
+                    'status' => 'rejected', 'cancelled_at' => now(), 'cancelled_by' => $actor, 'cancellation_reason' => $reason,
+                ]);
+            } elseif ($action === 'confirm' && $payment?->deferred_application) {
+                if (! in_array($payment->status, [CustomerCreditPayment::PENDING_APPLICATION, 'completed'], true)) {
+                    return 'rejected';
+                }
+                AccountsReceivable::applyDeferredPayment($payment, $actor);
             }
 
             $this->apply($record, $target, $actor, $reason);

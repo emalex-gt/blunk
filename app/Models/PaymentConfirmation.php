@@ -4,6 +4,7 @@ namespace App\Models;
 
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\HasMany;
+use Illuminate\Database\Eloquent\Relations\BelongsTo;
 
 class PaymentConfirmation extends Model
 {
@@ -19,5 +20,10 @@ class PaymentConfirmation extends Model
     public function history(): HasMany
     {
         return $this->hasMany(PaymentConfirmationEvent::class)->orderBy('version');
+    }
+
+    public function customerPayment(): BelongsTo
+    {
+        return $this->belongsTo(CustomerCreditPayment::class, 'operation_id');
     }
 }

@@ -9,6 +9,7 @@ use App\Models\CustomerCreditPayment;
 use App\Models\CustomerCreditPaymentAllocation;
 use App\Models\FiscalDocumentIntent;
 use App\Models\Sale;
+use App\Models\TenantSetting;
 use App\Models\User;
 use Illuminate\Database\QueryException;
 use Illuminate\Support\Facades\DB;
@@ -138,20 +139,20 @@ class AccountsReceivable
             $account = self::accountFor($customer, $branchId, true);
             $amount = round($amount, 2);
 
-            if ($amount <= 0 || $amount > (float) $account->current_balance) {
-                throw ValidationException::withMessages([
-                    'amount' => 'El abono no puede ser mayor al saldo pendiente.',
-                ]);
-            }
+            self::assertPaymentAmount($account, $amount);
+            $deferred = $method === 'check' && (bool) TenantSetting::query()
+                ->where('business_id', $customer->business_id)->value('defer_customer_check_payments');
 
-            $cashSession = $method === 'cash'
-                ? CashRegister::requireOpenSession(
+            $cashSession = match (true) {
+                $deferred => null,
+                $method === 'cash' => CashRegister::requireOpenSession(
                     (int) $customer->business_id,
                     'Debes tener una caja abierta para registrar abonos en efectivo.',
                     true,
                     $branchId,
-                )
-                : CashRegister::currentOpenSession((int) $customer->business_id, true, $branchId);
+                ),
+                default => CashRegister::currentOpenSession((int) $customer->business_id, true, $branchId),
+            };
 
             $payment = CustomerCreditPayment::query()->create([
                 'business_id' => $customer->business_id,
@@ -165,59 +166,106 @@ class AccountsReceivable
                 'cash_register_session_id' => $cashSession?->id,
                 'reference' => $reference,
                 'notes' => $notes,
-                'status' => 'completed',
+                'status' => $deferred ? CustomerCreditPayment::PENDING_APPLICATION : 'completed',
+                'deferred_application' => $deferred,
                 'created_by' => $user->id,
             ]);
 
-            $nextBalance = round((float) $account->current_balance - $amount, 2);
-            $account->update(['current_balance' => $nextBalance]);
-
-            CustomerAccountMovement::query()->create([
-                'business_id' => $customer->business_id,
-                'branch_id' => $branchId,
-                'customer_id' => $customer->id,
-                'customer_credit_account_id' => $account->id,
-                'payment_id' => $payment->id,
-                'type' => 'payment',
-                'direction' => 'credit',
-                'description' => 'Abono '.self::formatPaymentNumber($payment),
-                'amount' => $amount,
-                'balance_after' => $nextBalance,
-                'payment_method' => $method,
-                'reference' => $reference,
-                'notes' => $notes,
-                'created_by' => $user->id,
-            ]);
-
-            self::allocatePayment($payment, $amount);
-
-            if ($cashSession && $method === 'cash') {
-                CashRegister::recordMovement(
-                    $cashSession,
-                    'credit_payment_cash',
-                    $amount,
-                    'customer_credit_payment',
-                    $payment->id,
-                    'Abono de cliente '.$customer->name.' '.self::formatPaymentNumber($payment),
-                    $user->id,
-                );
+            if (! $deferred) {
+                self::postPayment($payment, $account, $user->id);
             }
 
             return $payment->refresh();
         });
     }
 
-    public static function cancelPayment(CustomerCreditPayment $payment, User $user): CustomerCreditPayment
+    /** The caller holds the payment lock and owns the confirmation transaction. */
+    public static function applyDeferredPayment(CustomerCreditPayment $payment, int $actor): void
     {
-        return DB::transaction(function () use ($payment, $user) {
+        if (! $payment->deferred_application || $payment->status !== CustomerCreditPayment::PENDING_APPLICATION) {
+            return;
+        }
+        if ($payment->payment_method !== 'check') {
+            throw ValidationException::withMessages(['payment' => 'Solo se pueden aplicar cheques diferidos.']);
+        }
+
+        $account = CustomerCreditAccount::query()->where('business_id', $payment->business_id)
+            ->where('customer_id', $payment->customer_id)->lockForUpdate()->findOrFail($payment->customer_credit_account_id);
+        self::assertPaymentAmount($account, (float) $payment->amount);
+        $movement = self::postPayment($payment, $account, $actor);
+        $payment->update(['status' => 'completed', 'applied_at' => $movement->created_at, 'applied_by' => $actor]);
+    }
+
+    private static function assertPaymentAmount(CustomerCreditAccount $account, float $amount): void
+    {
+        if ($amount <= 0 || $amount > (float) $account->current_balance) {
+            throw ValidationException::withMessages(['amount' => 'El abono no puede ser mayor al saldo pendiente.']);
+        }
+    }
+
+    private static function postPayment(CustomerCreditPayment $payment, CustomerCreditAccount $account, int $actor): CustomerAccountMovement
+    {
+        $amount = (float) $payment->amount;
+        $nextBalance = round((float) $account->current_balance - $amount, 2);
+        $account->update(['current_balance' => $nextBalance]);
+
+        $movement = CustomerAccountMovement::query()->create([
+            'business_id' => $payment->business_id,
+            'branch_id' => $payment->branch_id,
+            'customer_id' => $payment->customer_id,
+            'customer_credit_account_id' => $account->id,
+            'payment_id' => $payment->id,
+            'type' => 'payment',
+            'direction' => 'credit',
+            'description' => 'Abono '.self::formatPaymentNumber($payment),
+            'amount' => $amount,
+            'balance_after' => $nextBalance,
+            'payment_method' => $payment->payment_method,
+            'reference' => $payment->reference,
+            'notes' => $payment->notes,
+            'created_by' => $actor,
+        ]);
+
+        self::allocatePayment($payment, $amount);
+
+        if ($payment->payment_method === 'cash' && $payment->cashRegisterSession) {
+            CashRegister::recordMovement(
+                $payment->cashRegisterSession,
+                'credit_payment_cash',
+                $amount,
+                'customer_credit_payment',
+                $payment->id,
+                'Abono de cliente '.$payment->customer->name.' '.self::formatPaymentNumber($payment),
+                $actor,
+            );
+        }
+
+        return $movement;
+    }
+
+    public static function cancelPayment(CustomerCreditPayment $payment, User $user, ?string $reason = null, bool $pendingOnly = false): CustomerCreditPayment
+    {
+        return DB::transaction(function () use ($payment, $user, $reason, $pendingOnly) {
             $payment = CustomerCreditPayment::query()
                 ->where('business_id', currentBusinessId())
                 ->lockForUpdate()
                 ->with(['allocations', 'cashRegisterSession'])
                 ->findOrFail($payment->id);
 
-            if ($payment->status !== 'completed') {
-                throw ValidationException::withMessages(['payment' => 'Este abono ya fue anulado.']);
+            if ($payment->status === CustomerCreditPayment::PENDING_APPLICATION) {
+                if (blank($reason)) {
+                    throw ValidationException::withMessages(['reason' => 'Indica el motivo de anulación del cheque pendiente.']);
+                }
+                $payment->update([
+                    'status' => 'cancelled', 'cancelled_by' => $user->id, 'cancelled_at' => now(),
+                    'cancellation_reason' => $reason,
+                ]);
+
+                return $payment;
+            }
+
+            if ($pendingOnly || $payment->status !== 'completed') {
+                throw ValidationException::withMessages(['payment' => 'El abono ya no está disponible para esta anulación.']);
             }
 
             if ($payment->cashRegisterSession && $payment->cashRegisterSession->status !== 'open') {

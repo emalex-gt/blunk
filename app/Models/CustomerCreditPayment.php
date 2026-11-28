@@ -3,11 +3,14 @@
 namespace App\Models;
 
 use Illuminate\Database\Eloquent\Model;
+use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\HasMany;
 
 class CustomerCreditPayment extends Model
 {
+    public const PENDING_APPLICATION = 'pending_application';
+
     protected $fillable = [
         'business_id',
         'branch_id',
@@ -24,6 +27,10 @@ class CustomerCreditPayment extends Model
         'created_by',
         'cancelled_by',
         'cancelled_at',
+        'deferred_application',
+        'applied_at',
+        'applied_by',
+        'cancellation_reason',
     ];
 
     protected $casts = [
@@ -31,7 +38,20 @@ class CustomerCreditPayment extends Model
         'amount' => 'decimal:2',
         'paid_from_cash_register' => 'boolean',
         'cancelled_at' => 'datetime',
+        'deferred_application' => 'boolean',
+        'applied_at' => 'datetime',
     ];
+
+    public function scopeWasApplied(Builder $query): Builder
+    {
+        return $query->whereIn('status', ['completed', 'cancelled'])->where(fn ($query) => $query
+            ->where('deferred_application', false)->orWhereNotNull('applied_at'));
+    }
+
+    public function getFinancialDateAttribute(): ?\Illuminate\Support\Carbon
+    {
+        return $this->applied_at ?? $this->created_at;
+    }
 
     public function customer(): BelongsTo
     {

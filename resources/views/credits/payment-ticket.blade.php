@@ -27,10 +27,15 @@
     @if($payment->reference)<div><strong>Referencia:</strong> {{ $payment->reference }}</div>@endif
     <div class="line"></div>
     <table>
+        @if($unapplied)
+        <tr><td><strong>{{ $payment->status === 'pending_application' ? 'Pendiente de aplicación' : 'Cheque no aplicado' }}</strong></td><td class="right">{{ formatMoney($payment->amount, $business->country) }}</td></tr>
+        @else
         <tr><td>Saldo anterior</td><td class="right">{{ formatMoney($previousBalance, $business->country) }}</td></tr>
         <tr><td><strong>Abono recibido</strong></td><td class="right"><strong>{{ formatMoney($payment->amount, $business->country) }}</strong></td></tr>
         <tr><td>Nuevo saldo</td><td class="right">{{ formatMoney($newBalance, $business->country) }}</td></tr>
+        @endif
     </table>
+    @if($unapplied && $payment->cancellation_reason)<div>Motivo: {{ $payment->cancellation_reason }}</div>@endif
     <div class="line"></div>
     <div class="center muted">Registrado por {{ $payment->createdBy?->name ?: '-' }}</div>
     </main>
