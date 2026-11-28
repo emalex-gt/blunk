@@ -41,6 +41,7 @@ class CashRegisterClosingOperations
             ->merge(self::creditPayments($session, $from, $to))
             ->merge(self::purchases($session, $from, $to))
             ->merge(self::purchaseCancellations($session))
+            ->merge(self::supplierPaymentCash($session))
             ->merge(self::refunds($session, $from, $to))
             ->merge(self::expenses($session));
 
@@ -91,6 +92,7 @@ class CashRegisterClosingOperations
                         : 'prior_period_corrections'),
                 'credit_payment', 'credit_payment_cancellation' => 'credit_payments',
                 'purchase', 'purchase_cancellation' => 'purchases',
+                'supplier_payment', 'supplier_payment_cancel' => 'supplier_payments',
                 'expense', 'expense_cancel' => 'expenses',
             };
             $summary[$method][$bucket] = round($summary[$method][$bucket] + $operation['signed_amount'], 2);
@@ -98,7 +100,7 @@ class CashRegisterClosingOperations
         }
 
         $validMethods = ['all', 'cash', 'card', 'check', 'transfer', 'deposit', 'other'];
-        $validOperations = ['all', 'sale', 'sale_cancellation', 'refund', 'credit_payment', 'credit_payment_cancellation', 'purchase', 'purchase_cancellation', 'expense', 'expense_cancel'];
+        $validOperations = ['all', 'sale', 'sale_cancellation', 'refund', 'credit_payment', 'credit_payment_cancellation', 'purchase', 'purchase_cancellation', 'supplier_payment', 'supplier_payment_cancel', 'expense', 'expense_cancel'];
         $methodFilter = in_array($methodFilter, $validMethods, true) ? $methodFilter : 'all';
         $operationFilter = in_array($operationFilter, $validOperations, true) ? $operationFilter : 'all';
 
@@ -257,6 +259,22 @@ class CashRegisterClosingOperations
             ]);
     }
 
+    /** Los abonos de proveedor solo participan cuando tienen un asiento de caja. */
+    private static function supplierPaymentCash(CashRegisterSession $session): Collection
+    {
+        return CashMovement::query()->where('business_id', $session->business_id)
+            ->where('branch_id', $session->branch_id)->where('cash_register_session_id', $session->id)
+            ->where('reference_type', 'supplier_payment')->whereIn('type', ['supplier_payment', 'supplier_payment_cancel'])
+            ->get()->map(fn (CashMovement $movement) => [
+                'id' => 'supplier-cash-'.$movement->id,
+                'kind' => $movement->type,
+                'label' => $movement->type === 'supplier_payment' ? 'Abono a proveedor desde caja' : 'Anulación de abono a proveedor',
+                'method' => 'cash', 'signed_amount' => (float) $movement->amount, 'amount' => abs((float) $movement->amount),
+                'occurred_at' => $movement->created_at, 'cash_register_session_id' => $session->id,
+                'reference' => $movement->description, 'party' => null, 'attribution' => null,
+            ]);
+    }
+
     /** Gastos reales y anulaciones: eventos firmados del libro físico de caja. */
     private static function expenses(CashRegisterSession $session): Collection
     {
@@ -306,7 +324,7 @@ class CashRegisterClosingOperations
     private static function emptySummary(): array
     {
         return collect(['cash', 'card', 'check', 'transfer', 'deposit', 'other'])->mapWithKeys(fn ($method) => [$method => [
-            'sales' => 0.0, 'same_turn_cancellations' => 0.0, 'prior_period_corrections' => 0.0, 'historical_unattributed' => 0.0, 'credit_payments' => 0.0, 'purchases' => 0.0, 'purchases_outside_cash' => 0.0, 'expenses' => 0.0, 'net' => 0.0,
+            'sales' => 0.0, 'same_turn_cancellations' => 0.0, 'prior_period_corrections' => 0.0, 'historical_unattributed' => 0.0, 'credit_payments' => 0.0, 'purchases' => 0.0, 'purchases_outside_cash' => 0.0, 'supplier_payments' => 0.0, 'expenses' => 0.0, 'net' => 0.0,
         ]])->all();
     }
 

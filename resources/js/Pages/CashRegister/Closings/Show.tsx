@@ -55,6 +55,8 @@ type Session = {
         cash_sale_cancellations: number;
         expenses: number;
         expense_cancellations: number;
+        cash_supplier_payments?: number;
+        cash_supplier_payment_cancellations?: number;
         cash_purchases: number;
     };
     payment_operations: PaymentOperations;
@@ -136,6 +138,8 @@ export default function Show({ session }: { session: Session }) {
                             {priorCorrectionCents > 0 && <Detail label="Correcciones de cierres anteriores" value={formatCurrency(-priorCorrectionCents / 100, country)} />}
                             {unclassifiedCents > 0 && <Detail label="Anulaciones/reembolsos sin origen seguro" value={formatCurrency(-unclassifiedCents / 100, country)} />}
                             <Detail label="Abonos netos en efectivo" value={formatCurrency(session.summary.credit_payments - session.summary.credit_payment_cancellations, country)} />
+                            {Boolean(session.summary.cash_supplier_payments || session.summary.cash_supplier_payment_cancellations) &&
+                                <Detail label="Abonos netos a proveedores desde caja" value={formatCurrency((session.summary.cash_supplier_payments ?? 0) - (session.summary.cash_supplier_payment_cancellations ?? 0), country)} />}
                             <Detail label="Gastos netos" value={formatCurrency(session.summary.expenses - session.summary.expense_cancellations, country)} />
                             <Detail label="Compras desde caja" value={formatCurrency(session.summary.cash_purchases, country)} />
                         </div>

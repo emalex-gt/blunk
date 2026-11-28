@@ -36,7 +36,15 @@ type Purchase = {
     items: PurchaseItem[];
 };
 
-export default function Show({ purchase, canCancel, paymentConfirmations }: { purchase: Purchase; canCancel: boolean; paymentConfirmations?: ConfirmationRows }) {
+const payableStatuses: Record<string, string> = { pending: 'Pendiente', partial: 'Parcial', paid: 'Pagada', cancelled: 'Anulada' };
+
+export default function Show({ purchase, canCancel, paymentConfirmations, payable, payableUrl }: {
+    purchase: Purchase;
+    canCancel: boolean;
+    paymentConfirmations?: ConfirmationRows;
+    payable?: { status: string; outstanding: string; due_date: string | null } | null;
+    payableUrl?: string | null;
+}) {
     const business = usePage().props.business as { country?: string | null } | null;
     const country = business?.country ?? 'GT';
     const purchaseNumber = `C-${purchase.business_number ?? purchase.id}`;
@@ -99,6 +107,11 @@ export default function Show({ purchase, canCancel, paymentConfirmations }: { pu
                             <Summary label="Transporte" value={formatCurrency(purchase.transport_cost ?? 0, country, 2)} />
                             <Summary label="Total compra" value={formatCurrency(purchase.total, country, 5)} />
                         </div>
+                        {payable && <div className="mt-5 flex flex-wrap gap-4 rounded-2xl border border-slate-200 p-4 text-sm">
+                            <span>{payableStatuses[payable.status] ?? payable.status} · Saldo {formatCurrency(payable.outstanding, country, 5)}</span>
+                            {payable.due_date && <span>Vencimiento {payable.due_date.slice(0, 10)}</span>}
+                            {payableUrl && <Link className="font-semibold text-orange-800 underline" href={payableUrl}>Estado de cuenta del proveedor</Link>}
+                        </div>}
                         {purchase.paid_from_cash && (
                             <div className="mt-5 rounded-2xl border border-orange-100 bg-orange-50 p-4 text-sm font-semibold text-orange-700">
                                 Compra pagada desde caja

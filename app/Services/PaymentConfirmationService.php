@@ -8,6 +8,7 @@ use App\Models\PaymentConfirmation;
 use App\Models\Purchase;
 use App\Models\Sale;
 use App\Models\SalePayment;
+use App\Models\SupplierPayment;
 use App\Models\TenantSetting;
 use App\Support\AccountsReceivable;
 use App\Support\CheckoutPaymentMethods;
@@ -16,7 +17,7 @@ use Illuminate\Support\Facades\DB;
 
 class PaymentConfirmationService
 {
-    public const TYPES = ['sale', 'purchase', 'customer_payment'];
+    public const TYPES = ['sale', 'purchase', 'customer_payment', 'supplier_payment'];
 
     public const PERMISSIONS = [
         'payment_confirmations.view' => 'Consultar confirmaciones de pagos',
@@ -96,7 +97,23 @@ class PaymentConfirmationService
         ], required: $payment->deferred_application && $payment->status === CustomerCreditPayment::PENDING_APPLICATION);
     }
 
-    private function capture(string $type, Sale|Purchase|CustomerCreditPayment $source, string $method, string $amount, array $attributes, bool $required = false): void
+    public function supplierPayment(SupplierPayment $payment): void
+    {
+        if ($payment->status !== 'completed' || filled($payment->import_source) || filled($payment->historical_id)) {
+            return;
+        }
+
+        $this->capture('supplier_payment', $payment, $payment->method, $payment->amount, [
+            'supplier_id' => $payment->supplier_id,
+            'document_number' => (string) $payment->payment_number,
+            'reference' => $payment->reference,
+            'notes' => $payment->notes,
+            'registered_at' => $payment->occurred_at,
+            'registered_by' => $payment->created_by,
+        ]);
+    }
+
+    private function capture(string $type, Sale|Purchase|CustomerCreditPayment|SupplierPayment $source, string $method, string $amount, array $attributes, bool $required = false): void
     {
         if (! $source->branch_id || bccomp($amount, '0', 5) <= 0 || $method === 'credit') {
             return;

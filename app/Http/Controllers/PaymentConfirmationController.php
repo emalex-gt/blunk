@@ -7,6 +7,7 @@ use App\Models\PaymentConfirmation;
 use App\Models\TenantSetting;
 use App\Services\BranchAccessService;
 use App\Services\PaymentConfirmationService;
+use App\Services\SupplierPayablesService;
 use App\Support\BranchInventory;
 use App\Support\Permissions;
 use Carbon\CarbonImmutable;
@@ -268,17 +269,25 @@ class PaymentConfirmationController extends Controller
             'sale' => ['sales.view', 'sales.show'],
             'purchase' => ['purchases.view', 'purchases.show'],
             'customer_payment' => ['credits.statement.view', 'credits.accounts.statement'],
+            'supplier_payment' => ['supplier_payables.view', 'supplier-payables.payments.print'],
         };
         $original = $record->operation_type === 'customer_payment' ? $record->customer_id : $record->operation_id;
         $payment = $record->operation_type === 'customer_payment' ? $record->customerPayment : null;
         $deferred = $payment?->deferred_application && (int) $payment->business_id === (int) $record->business_id
             && (int) $payment->branch_id === (int) $record->branch_id;
+        $canOpenOriginal = $original && Permissions::userHas(auth()->user(), $permission)
+            && ($record->operation_type !== 'supplier_payment' || $this->supplierPayablesEnabled($record->business_id));
 
         return $record->attributesToArray() + [
             'financial_status' => $deferred ? $payment->status : null,
             'applied_at' => $deferred ? $payment->applied_at : null,
-            'original_url' => $original && Permissions::userHas(auth()->user(), $permission) ? route($route, $original) : null,
+            'original_url' => $canOpenOriginal ? route($route, $original) : null,
         ];
+    }
+
+    private function supplierPayablesEnabled(int $businessId): bool
+    {
+        return once(fn () => SupplierPayablesService::enabled($businessId));
     }
 
     private function days(array $period): array

@@ -1,6 +1,11 @@
 import { Link } from '@inertiajs/react';
 
-export const types: Record<string, string> = { sale: 'Venta', purchase: 'Compra', customer_payment: 'Abono de cliente' };
+export const types: Record<string, string> = {
+    sale: 'Venta',
+    purchase: 'Compra',
+    customer_payment: 'Abono de cliente',
+    supplier_payment: 'Abono a proveedor',
+};
 export const statuses: Record<string, string> = { pending: 'Pendiente', confirmed: 'Confirmada', observed: 'Observada', cancelled: 'Anulada' };
 export const financialStatuses: Record<string, string> = {
     pending_application: 'Pendiente de aplicación',
@@ -8,7 +13,7 @@ export const financialStatuses: Record<string, string> = {
     rejected: 'Rechazado',
     cancelled: 'Anulado',
 };
-export const direction = (type: string) => type === 'purchase' ? 'Salida' : 'Entrada';
+export const direction = (type: string) => ['purchase', 'supplier_payment'].includes(type) ? 'Salida' : 'Entrada';
 
 export type Method = { id: string; label: string };
 export type RecordRow = {

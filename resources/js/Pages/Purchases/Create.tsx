@@ -76,6 +76,7 @@ type PurchaseDraft = {
     supplier_name: string;
     selected_supplier_id: number | null;
     supplier_invoice_number: string;
+    due_date?: string;
     transport_cost?: string;
     note: string;
     payment_method: string;
@@ -156,6 +157,7 @@ export default function Create({
     branches = [],
     active_branch = null,
     use_product_images = true,
+    supplier_payables_enabled = false,
 }: {
     products: Product[];
     suppliers: Supplier[];
@@ -164,6 +166,7 @@ export default function Create({
     branches?: { id: number; name: string; code: string | null }[];
     active_branch?: { id: number; name: string; code: string | null } | null;
     use_product_images?: boolean;
+    supplier_payables_enabled?: boolean;
 }) {
     const business = usePage().props.business as { id?: number | null; country?: string | null } | null;
     const businessId = (usePage().props.current_business_id as number | null) ?? business?.id ?? null;
@@ -178,6 +181,7 @@ export default function Create({
     const [supplierName, setSupplierName] = useState('');
     const [selectedSupplier, setSelectedSupplier] = useState<Supplier | null>(null);
     const [supplierInvoiceNumber, setSupplierInvoiceNumber] = useState('');
+    const [dueDate, setDueDate] = useState('');
     const [transportCost, setTransportCost] = useState('0.00');
     const [note, setNote] = useState('');
     const [branchId, setBranchId] = useState<number | null>(active_branch?.id ?? null);
@@ -408,6 +412,7 @@ export default function Create({
             supplier_name: supplierName,
             selected_supplier_id: selectedSupplier?.id ?? null,
             supplier_invoice_number: supplierInvoiceNumber,
+            ...(supplier_payables_enabled && paymentMethod === 'credit' && dueDate ? { due_date: dueDate } : {}),
             transport_cost: transportCost,
             note,
             payment_method: paymentMethod,
@@ -444,6 +449,7 @@ export default function Create({
         setCart(restoredItems);
         setSupplierName(draft.supplier_name ?? '');
         setSupplierInvoiceNumber(draft.supplier_invoice_number ?? '');
+        setDueDate(draft.due_date ?? '');
         setTransportCost(draft.transport_cost ?? '0.00');
         if (draft.selected_supplier_id) {
             const supplier = suppliers.find((supplier) => supplier.id === draft.selected_supplier_id)
@@ -490,6 +496,7 @@ export default function Create({
         setSupplierName('');
         setSelectedSupplier(null);
         setSupplierInvoiceNumber('');
+        setDueDate('');
         setTransportCost('0.00');
         setNote('');
         setPaymentMethod('cash');
@@ -691,6 +698,7 @@ export default function Create({
             transport_cost: transportCost.replace(',', '.'),
             payment_method: paymentMethod,
             paid_from_cash: paymentMethod === 'cash' && paidFromCash,
+            ...(supplier_payables_enabled && paymentMethod === 'credit' && dueDate ? { due_date: dueDate } : {}),
             branch_id: branchId,
             draft_id: activeDraftId,
             note,
@@ -789,6 +797,7 @@ export default function Create({
         branchId,
         draftKey,
         draftReady,
+        dueDate,
         note,
         paidFromCash,
         paymentMethod,
@@ -1044,6 +1053,13 @@ export default function Create({
                                                 <option value="other">Otro</option>
                                             </select>
                                         </div>
+                                        {supplier_payables_enabled && paymentMethod === 'credit' && (
+                                            <label className="text-sm font-medium text-slate-700">
+                                                Vencimiento (opcional)
+                                                <input type="date" value={dueDate} onChange={event => setDueDate(event.target.value)}
+                                                    className="mt-1 block h-11 w-full rounded-xl border-slate-200" />
+                                            </label>
+                                        )}
                                         {branches_enabled && branches.length > 0 && (
                                             <div>
                                                 <label className="text-sm font-medium text-slate-700">Sucursal destino</label>

@@ -300,6 +300,7 @@ class HandleInertiaRequests extends Middleware
     {
         return [
             'enable_credit_sales' => false,
+            'supplier_payables_enabled' => false,
             'enable_credit_reservations' => false,
             'reserve_stock_on_credit_reservations' => false,
             'fel_enabled' => false,
@@ -334,6 +335,7 @@ class HandleInertiaRequests extends Middleware
 
         return [
             'enable_credit_sales' => $hasModule('credits') && (bool) ($settings?->enable_credit_sales),
+            'supplier_payables_enabled' => (bool) ($settings?->supplier_payables_enabled),
             'enable_credit_reservations' => $creditReservationsEnabled,
             'reserve_stock_on_credit_reservations' => $creditReservationsEnabled && (bool) ($settings?->reserve_stock_on_credit_reservations ?? true),
             'fel_enabled' => $hasModule('fel_gt') && (bool) ($felSettings?->enabled) && (bool) ($felSettings?->isConfigured()),

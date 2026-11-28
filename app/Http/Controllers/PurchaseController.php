@@ -8,7 +8,9 @@ use App\Models\Product;
 use App\Models\Purchase;
 use App\Models\StockMovement;
 use App\Models\Supplier;
+use App\Models\SupplierPayableCharge;
 use App\Services\BranchAccessService;
+use App\Services\SupplierPayablesService;
 use App\Support\CashRegister;
 use App\Support\BranchInventory;
 use App\Support\BusinessCounter;
@@ -121,6 +123,7 @@ class PurchaseController extends Controller
                 ->limit(30)
                 ->get(['id', 'name', 'phone', 'email', 'address', 'contact_person']),
             'hasOpenCashRegister' => CashRegister::currentOpenSession($businessId) !== null,
+            'supplier_payables_enabled' => SupplierPayablesService::enabled($businessId),
             'branches_enabled' => $branchesEnabled,
             'branches' => $branchesEnabled
                 ? app(BranchAccessService::class)->authorizedBranches($request->user(), $businessId)
@@ -203,6 +206,7 @@ class PurchaseController extends Controller
             'transport_cost' => ['nullable', 'numeric', 'decimal:0,2', 'min:0'],
             'idempotency_key' => ['required', 'string', 'min:8', 'max:120'],
             'payment_method' => ['required', 'string', 'in:cash,card,bank_transfer,deposit,check,credit,other'],
+            'due_date' => ['nullable', 'date_format:Y-m-d'],
             'paid_from_cash' => ['nullable', 'boolean'],
             'branch_id' => ['nullable', 'integer', 'exists:branches,id'],
             'draft_id' => ['nullable', 'integer', 'exists:operation_drafts,id'],
@@ -239,21 +243,31 @@ class PurchaseController extends Controller
                 app(BranchAccessService::class)->assertCanAccessBranch($request->user(), $branch, $businessId);
             }
             $paymentMethod = $data['payment_method'];
+            if ($paymentMethod === 'credit') {
+                SupplierPayablesService::lockConfiguration($businessId);
+            }
+            $bookPayable = $paymentMethod === 'credit' && SupplierPayablesService::enabled($businessId);
+            if (! $bookPayable && filled($data['due_date'] ?? null)) {
+                throw ValidationException::withMessages(['due_date' => 'El vencimiento corresponde a una compra a crédito con cuentas por pagar habilitado.']);
+            }
             $paidFromCash = $paymentMethod === 'cash' && (bool) ($data['paid_from_cash'] ?? false);
-            $cashSession = $paidFromCash
+            $cashSession = $bookPayable ? null : ($paidFromCash
                 ? CashRegister::requireOpenSession(
                     $businessId,
                     'Debes abrir caja antes de pagar compras desde caja.',
                     true,
                     $branch->id,
                 )
-                : CashRegister::currentOpenSession($businessId, true, $branch->id);
+                : CashRegister::currentOpenSession($businessId, true, $branch->id));
             $supplier = $this->resolveSupplier(
                 $businessId,
                 $data['supplier_id'] ?? null,
                 $data['supplier_name'] ?? null,
                 $data['supplier'] ?? null,
             );
+            if ($bookPayable && ! $supplier) {
+                throw ValidationException::withMessages(['supplier_id' => 'Selecciona o registra un proveedor para la compra a crédito.']);
+            }
             $supplierInvoiceNumber = trim((string) ($data['supplier_invoice_number'] ?? ''));
             $purchase = Purchase::create([
                 'business_id' => $businessId,
@@ -341,6 +355,9 @@ class PurchaseController extends Controller
 
             $purchaseTotal = $this->roundDecimal(bcadd($total, $this->decimal($data['transport_cost'] ?? 0, 2), 5), 5);
             $purchase->update(['total' => $purchaseTotal]);
+            if ($bookPayable) {
+                app(SupplierPayablesService::class)->chargePurchase($purchase, $data['due_date'] ?? null);
+            }
             app(\App\Services\PaymentConfirmationService::class)->purchase($purchase);
 
             if ($paidFromCash && $cashSession && bccomp($purchaseTotal, '0', 5) > 0) {
@@ -381,10 +398,18 @@ class PurchaseController extends Controller
     {
         abort_unless($purchase->business_id === currentBusinessId(), 403);
         $this->authorizePurchaseBranch($request, $purchase);
+        $payable = Permissions::userHas($request->user(), 'supplier_payables.view')
+            ? SupplierPayableCharge::query()->where('business_id', $purchase->business_id)
+                ->where('branch_id', $purchase->branch_id)->where('purchase_id', $purchase->id)
+                ->first(['supplier_id', 'status', 'outstanding', 'due_date'])
+            : null;
 
         return Inertia::render('Purchases/Show', [
             'paymentConfirmations' => app(\App\Services\PaymentConfirmationService::class)
                 ->documentLinks('purchase', $purchase->business_id, $purchase->branch_id, [$purchase->id])[$purchase->id] ?? [],
+            'payable' => $payable,
+            'payableUrl' => $payable && SupplierPayablesService::enabled((int) $purchase->business_id)
+                ? route('supplier-payables.statement', $payable->supplier_id) : null,
             'purchase' => $purchase->load([
                 'supplier:id,name',
                 'branch:id,name',
@@ -458,6 +483,8 @@ class PurchaseController extends Controller
                     'user_id' => $request->user()->id,
                 ]);
             }
+
+            app(SupplierPayablesService::class)->cancelPurchase($lockedPurchase, $request->user(), $data['reason']);
 
             $lockedPurchase->update([
                 'status' => 'cancelled',
@@ -585,6 +612,7 @@ class PurchaseController extends Controller
             'supplier' => $data['supplier'] ?? null,
             'supplier_invoice_number' => $data['supplier_invoice_number'] ?? null,
             'payment_method' => $data['payment_method'] ?? null,
+            ...(! empty($data['due_date']) ? ['due_date' => $data['due_date']] : []),
             'paid_from_cash' => (bool) ($data['paid_from_cash'] ?? false),
             'transport_cost' => round((float) ($data['transport_cost'] ?? 0), 2),
             'note' => $data['note'] ?? null,

@@ -79,6 +79,8 @@ type CashSession = {
         expense_cancellations: number;
         cash_purchases: number;
         cash_purchase_cancellations: number;
+        cash_supplier_payments?: number;
+        cash_supplier_payment_cancellations?: number;
         expected_cash: number;
     };
     movements?: Movement[];
@@ -366,6 +368,8 @@ export default function Index({
                                     <Summary label="Abonos netos en efectivo" value={formatCurrency(openSession.summary.credit_payments - openSession.summary.credit_payment_cancellations, country)} />
                                     <Summary label="Gastos netos de caja" value={formatCurrency(openSession.summary.expenses - openSession.summary.expense_cancellations, country)} />
                                     <Summary label="Compras netas desde caja" value={formatCurrency(openSession.summary.cash_purchases - (openSession.summary.cash_purchase_cancellations ?? 0), country)} />
+                                    {Boolean(openSession.summary.cash_supplier_payments || openSession.summary.cash_supplier_payment_cancellations) &&
+                                        <Summary label="Abonos netos a proveedores desde caja" value={formatCurrency((openSession.summary.cash_supplier_payments ?? 0) - (openSession.summary.cash_supplier_payment_cancellations ?? 0), country)} />}
                                     <Summary label="Devoluciones de compras" value={formatCurrency(openSession.summary.cash_purchase_cancellations ?? 0, country)} />
                                 </div>
 
@@ -614,7 +618,7 @@ function PaymentOperationsOverview({ paymentOperations, country, onFiltersChange
                         </label>
                         <label className="text-sm font-medium text-slate-700">Operación
                             <select className="mt-1 block rounded-lg border border-slate-300 px-3 py-2" value={operations.filters.operation} disabled={refreshing} onChange={(e) => onFiltersChange(operations.filters.method, e.target.value)}>
-                                <option value="all">Todas</option><option value="sale">Ventas cobradas</option><option value="sale_cancellation">Anulaciones de ventas</option><option value="refund">Reembolsos</option><option value="credit_payment">Abonos</option><option value="credit_payment_cancellation">Anulaciones de abonos</option><option value="purchase">Compras pagadas</option><option value="purchase_cancellation">Devoluciones de compras</option><option value="expense">Gastos</option><option value="expense_cancel">Anulaciones de gastos</option>
+                                <option value="all">Todas</option><option value="sale">Ventas cobradas</option><option value="sale_cancellation">Anulaciones de ventas</option><option value="refund">Reembolsos</option><option value="credit_payment">Abonos</option><option value="credit_payment_cancellation">Anulaciones de abonos</option><option value="purchase">Compras pagadas</option><option value="purchase_cancellation">Devoluciones de compras</option><option value="supplier_payment">Abonos a proveedores desde caja</option><option value="supplier_payment_cancel">Anulaciones de abonos a proveedores</option><option value="expense">Gastos</option><option value="expense_cancel">Anulaciones de gastos</option>
                             </select>
                         </label>
                         <button type="button" className="rounded-lg border border-slate-300 px-3 py-2 text-sm font-semibold text-slate-700 disabled:opacity-50" disabled={refreshing || (operations.filters.method === 'all' && operations.filters.operation === 'all')} onClick={() => onFiltersChange('all', 'all')}>Limpiar filtros</button>

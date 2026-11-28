@@ -7,10 +7,12 @@ use App\Models\CustomerCreditPayment;
 use App\Models\PaymentConfirmation;
 use App\Models\Purchase;
 use App\Models\Sale;
+use App\Models\SupplierPayment;
 use App\Models\TenantModule;
 use App\Models\TenantSetting;
 use App\Models\User;
 use App\Services\BranchAccessService;
+use App\Services\PaymentConfirmationService;
 use App\Support\AccountsReceivable;
 use App\Support\Permissions;
 use Illuminate\Foundation\Testing\RefreshDatabase;
@@ -132,6 +134,79 @@ class PaymentConfirmationTest extends PaymentConfirmationTestCase
         $this->assertSame('100.00', $sale->refresh()->credit_balance);
         $this->transition($record, 'confirm', 7)->assertSessionHasErrors('confirmation');
         $this->assertSame('cancelled', $record->history()->reorder()->latest('version')->firstOrFail()->to_status);
+    }
+
+    public function test_supplier_check_is_applied_immediately_and_confirmations_remain_administrative(): void
+    {
+        [$business, $branch, $user, $product] = $this->tenant();
+        TenantSetting::query()->where('business_id', $business->id)->update([
+            'supplier_payables_enabled' => true,
+            'defer_customer_check_payments' => true,
+        ]);
+        Permissions::assignDirectPermissions($user, [
+            ...array_keys(PaymentConfirmationService::PERMISSIONS),
+            'supplier_payables.view',
+            'supplier_payables.pay',
+            'supplier_payables.cancel',
+        ]);
+        $this->configure(['supplier_payment' => ['check']]);
+        $this->purchase($product, $branch, 'credit', 'supplier-credit-purchase');
+        $purchase = Purchase::query()->sole();
+        $payload = [
+            'idempotency_key' => 'supplier-payment-check',
+            'amount' => '25.00',
+            'payment_method' => 'check',
+            'reference' => 'CH-101',
+        ];
+
+        for ($attempt = 0; $attempt < 2; $attempt++) {
+            $this->post(route('supplier-payables.payments.store', $purchase->supplier_id), $payload)
+                ->assertRedirect()->assertSessionHasNoErrors();
+        }
+
+        $payment = SupplierPayment::query()->sole();
+        $record = PaymentConfirmation::query()->sole();
+        $this->assertSame('completed', $payment->status);
+        $this->assertDatabaseHas('supplier_payment_allocations', ['supplier_payment_id' => $payment->id, 'amount' => '25.00']);
+        $this->assertDatabaseHas('payment_confirmations', [
+            'id' => $record->id,
+            'operation_type' => 'supplier_payment',
+            'operation_id' => $payment->id,
+            'supplier_id' => $purchase->supplier_id,
+            'branch_id' => $branch->id,
+            'registered_by' => $user->id,
+            'payment_method' => 'check',
+            'reference' => 'CH-101',
+            'amount' => '25.00',
+            'status' => 'pending',
+        ]);
+        $this->get(route('payment-confirmations.show', $record))->assertOk()->assertInertia(fn (Assert $page) => $page
+            ->component('PaymentConfirmations/Show')
+            ->where('record.original_url', route('supplier-payables.payments.print', $payment))
+            ->where('record.financial_status', null));
+
+        $financial = fn () => array_map(fn (string $table) => DB::table($table)->orderBy('id')->get()->toJson(), [
+            'supplier_payable_accounts', 'supplier_payable_charges', 'supplier_payments',
+            'supplier_payment_allocations', 'supplier_payable_movements', 'cash_movements',
+        ]);
+        $before = $financial();
+        $this->transition($record, 'observe', 0, 'Revisar el cheque')->assertSessionHasNoErrors();
+        $this->assertSame($before, $financial());
+        $this->transition($record, 'confirm', 1)->assertSessionHasNoErrors();
+        $this->assertSame($before, $financial());
+        $this->transition($record, 'reverse', 2, 'Corregir revisión')->assertSessionHasNoErrors();
+        $this->assertSame($before, $financial());
+
+        $this->post(route('supplier-payables.payments.cancel', $payment), [
+            'idempotency_key' => 'supplier-payment-cancel', 'reason' => 'Cheque anulado',
+        ])->assertRedirect()->assertSessionHasNoErrors();
+        $this->assertSame('cancelled', $payment->refresh()->status);
+        $this->assertSame('cancelled', $record->refresh()->status);
+        $this->assertSame(['observed', 'confirmed', 'pending', 'cancelled'], $record->history()->pluck('to_status')->all());
+        $this->assertDatabaseHas('payment_confirmation_events', [
+            'payment_confirmation_id' => $record->id, 'to_status' => 'cancelled', 'reason' => 'Cheque anulado',
+        ]);
+        $this->transition($record, 'confirm', 4)->assertSessionHasErrors('confirmation');
     }
 
     public function test_permissions_and_bulk_scope_respect_tenant_and_branch(): void

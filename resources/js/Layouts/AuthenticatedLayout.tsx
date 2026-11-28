@@ -28,6 +28,7 @@ type NavigationBrand = {
 
 type TenantFeatures = {
     enable_credit_sales?: boolean;
+    supplier_payables_enabled?: boolean;
     enable_credit_reservations?: boolean;
     reserve_stock_on_credit_reservations?: boolean;
     fel_enabled?: boolean;
@@ -97,6 +98,8 @@ export default function Authenticated({
         hasModule('branches') && can('inventory.transfers.view') ? { label: 'Traslados', href: route('inventory.transfers.index'), active: route().current('inventory.transfers.*') } : null,
         hasModule('cash_register') && can('cash_register.view') ? { label: 'Caja', href: route('cash-register.index'), active: route().current('cash-register.*') } : null,
         creditSalesEnabled && can('credits.accounts.view') ? { label: 'Cuentas por cobrar', href: route('credits.accounts.index'), active: route().current('credits.accounts.*') } : null,
+        features.supplier_payables_enabled && can('supplier_payables.view') ? { label: 'Cuentas por pagar', href: route('supplier-payables.index'), active: route().current('supplier-payables.*') && !route().current('supplier-payables.settings') } : null,
+        can('supplier_payables.configure') ? { label: 'Configurar cuentas por pagar', href: route('supplier-payables.settings'), active: route().current('supplier-payables.settings') } : null,
         creditSalesEnabled && (can('credits.payments.view') || can('credits.payments.create')) ? { label: 'Abonos', href: route('credits.payments.index'), active: route().current('credits.payments.*') } : null,
         can('payment_confirmations.view') ? { label: 'Confirmaciones de pagos', href: route('payment-confirmations.index'), active: route().current('payment-confirmations.index') || route().current('payment-confirmations.show') } : null,
         can('payment_confirmations.configure') ? { label: 'Configurar confirmaciones', href: route('payment-confirmations.settings'), active: route().current('payment-confirmations.settings') } : null,
@@ -111,6 +114,7 @@ export default function Authenticated({
     ].filter(Boolean) as NavItem[];
 
     const reportItems: NavItem[] = [
+        features.supplier_payables_enabled && can('supplier_payables.reports') ? { label: 'Antigüedad de cuentas por pagar', href: route('supplier-payables.reports.aging'), active: route().current('supplier-payables.reports.*') } : null,
         hasModule('reports') && can('reports.sales.view') ? { label: 'Ventas', href: route('reports.sales'), active: route().current('reports.sales') } : null,
         hasModule('reports') && can('reports.inventory.view') ? { label: 'Inventario', href: route('reports.inventory'), active: route().current('reports.inventory') } : null,
         hasModule('reports') && can('reports.inventory_adjustments.view') ? { label: 'Ajustes de inventario', href: route('reports.inventory-adjustments'), active: route().current('reports.inventory-adjustments*') } : null,

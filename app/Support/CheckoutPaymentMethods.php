@@ -36,10 +36,10 @@ final class CheckoutPaymentMethods
     public static function forOperation(string $country, string $operation): array
     {
         $methods = self::forCountry($country);
-        if ($operation === 'purchase') {
+        if (in_array($operation, ['purchase', 'supplier_payment'], true)) {
             $methods = array_values(array_filter($methods, fn ($method) => $method['id'] !== 'mercadopago'));
         }
-        if (in_array($operation, ['purchase', 'customer_payment'], true)) {
+        if (in_array($operation, ['purchase', 'customer_payment', 'supplier_payment'], true)) {
             $methods[] = ['id' => 'other', 'label' => 'Otro'];
         }
 

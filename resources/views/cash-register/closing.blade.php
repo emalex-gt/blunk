@@ -172,6 +172,9 @@
                     <tr><td>Anulaciones/reembolsos sin origen seguro</td><td class="right negative">-{{ formatMoney($unclassifiedCents / 100, $business?->country) }}</td></tr>
                 @endif
                 <tr><td>Abonos netos en efectivo</td><td class="right">{{ formatMoney($summary['credit_payments'] - $summary['credit_payment_cancellations'], $business?->country) }}</td></tr>
+                @if(!empty($summary['cash_supplier_payments']) || !empty($summary['cash_supplier_payment_cancellations']))
+                    <tr><td>Abonos netos a proveedores desde caja</td><td class="right">{{ formatMoney(($summary['cash_supplier_payments'] ?? 0) - ($summary['cash_supplier_payment_cancellations'] ?? 0), $business?->country) }}</td></tr>
+                @endif
                 <tr><td>Gastos netos</td><td class="right negative">-{{ formatMoney($summary['expenses'] - $summary['expense_cancellations'], $business?->country) }}</td></tr>
                 <tr><td>Compras pagadas de caja</td><td class="right negative">-{{ formatMoney($summary['cash_purchases'], $business?->country) }}</td></tr>
                 @if (($summary['cash_purchase_cancellations'] ?? 0) > 0)

@@ -11,6 +11,7 @@ use App\Http\Controllers\BrandController;
 use App\Http\Controllers\ProductLocationController;
 use App\Http\Controllers\CashRegisterController;
 use App\Http\Controllers\AccountReceivableController;
+use App\Http\Controllers\SupplierPayablesController;
 use App\Http\Controllers\CreditReceiptController;
 use App\Http\Controllers\FiscalDocumentIntentController;
 use App\Http\Controllers\InventoryTransferController;
@@ -251,6 +252,25 @@ Route::middleware('auth')->group(function () {
         Route::get('/customers/{customer}/products/{product}/last-price', [SaleController::class, 'lastCustomerProductPrice'])
             ->middleware(['module:pos', 'permission:sales.view'])
             ->name('customers.products.last-price');
+
+        Route::prefix('supplier-payables')->name('supplier-payables.')->group(function () {
+            Route::get('/settings', [SupplierPayablesController::class, 'settings'])->middleware('permission:supplier_payables.configure')->name('settings');
+            Route::patch('/settings', [SupplierPayablesController::class, 'updateSettings'])->middleware('permission:supplier_payables.configure')->name('settings.update');
+            Route::get('/', [SupplierPayablesController::class, 'index'])->middleware('permission:supplier_payables.view')->name('index');
+            Route::get('/suppliers/{supplier}', [SupplierPayablesController::class, 'statement'])->middleware('permission:supplier_payables.view')->name('statement');
+            Route::get('/suppliers/{supplier}/print', [SupplierPayablesController::class, 'printStatement'])->middleware('permission:supplier_payables.view')->name('statement.print');
+            Route::get('/suppliers/{supplier}/csv', [SupplierPayablesController::class, 'statementCsv'])->middleware('permission:supplier_payables.view,supplier_payables.export')->name('statement.csv');
+            Route::get('/charges/{charge}', [SupplierPayablesController::class, 'purchase'])->middleware('permission:supplier_payables.view')->name('charges.show');
+            Route::get('/payments', [SupplierPayablesController::class, 'payments'])->middleware('permission:supplier_payables.view')->name('payments.index');
+            Route::get('/payments/csv', [SupplierPayablesController::class, 'paymentsCsv'])->middleware('permission:supplier_payables.view,supplier_payables.export')->name('payments.csv');
+            Route::get('/payments/{payment}/print', [SupplierPayablesController::class, 'printPayment'])->middleware('permission:supplier_payables.view')->name('payments.print');
+            Route::post('/suppliers/{supplier}/payments', [SupplierPayablesController::class, 'storePayment'])->middleware('permission:any:supplier_payables.pay|supplier_payables.advance')->name('payments.store');
+            Route::post('/payments/{payment}/cancel', [SupplierPayablesController::class, 'cancelPayment'])->middleware('permission:supplier_payables.cancel')->name('payments.cancel');
+            Route::post('/suppliers/{supplier}/adjustments', [SupplierPayablesController::class, 'storeAdjustment'])->middleware('permission:supplier_payables.adjust')->name('adjustments.store');
+            Route::post('/adjustments/{adjustment}/reverse', [SupplierPayablesController::class, 'reverseAdjustment'])->middleware('permission:supplier_payables.reverse')->name('adjustments.reverse');
+            Route::get('/aging', [SupplierPayablesController::class, 'aging'])->middleware('permission:supplier_payables.reports')->name('reports.aging');
+            Route::get('/aging/csv', [SupplierPayablesController::class, 'agingCsv'])->middleware('permission:supplier_payables.reports,supplier_payables.export')->name('reports.aging.csv');
+        });
 
         Route::middleware('module:credits')->group(function () {
             Route::get('/credits/accounts', [AccountReceivableController::class, 'index'])

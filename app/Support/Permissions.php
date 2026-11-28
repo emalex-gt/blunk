@@ -9,6 +9,18 @@ use Illuminate\Support\Facades\Schema;
 
 class Permissions
 {
+    public const SUPPLIER_PAYABLES = [
+        'supplier_payables.view' => 'Consultar cuentas por pagar',
+        'supplier_payables.pay' => 'Registrar abonos a proveedores',
+        'supplier_payables.cancel' => 'Anular abonos a proveedores',
+        'supplier_payables.advance' => 'Autorizar anticipos a proveedores',
+        'supplier_payables.adjust' => 'Ajustar saldos de proveedores',
+        'supplier_payables.reverse' => 'Revertir ajustes de proveedores',
+        'supplier_payables.reports' => 'Consultar reportes de cuentas por pagar',
+        'supplier_payables.export' => 'Exportar cuentas por pagar',
+        'supplier_payables.configure' => 'Configurar cuentas por pagar',
+    ];
+
     public const POS_VIEW = 'pos.view';
     public const POS_SELL = 'pos.sell';
     public const POS_APPLY_DISCOUNT = 'pos.apply_discount';
@@ -313,6 +325,10 @@ class Permissions
                 fn (string $name) => ['name' => $name, 'group' => 'Control de pagos'],
                 \App\Services\PaymentConfirmationService::PERMISSIONS,
             ),
+            ...array_map(
+                fn (string $name) => ['name' => $name, 'group' => 'Cuentas por pagar'],
+                self::SUPPLIER_PAYABLES,
+            ),
             self::CREDITS_BALANCE_ADJUST_REVERSE => ['name' => 'Revertir ajustes de crédito', 'group' => 'Créditos'],
             self::USERS_VIEW => ['name' => 'Ver usuarios', 'group' => 'Usuarios'],
             self::USERS_CREATE => ['name' => 'Crear usuarios', 'group' => 'Usuarios'],
@@ -341,10 +357,11 @@ class Permissions
             array_keys(self::catalog()),
             fn (string $permission) => ! str_starts_with($permission, 'super_admin.')
                 && ! str_starts_with($permission, 'payment_confirmations.')
+                && ! str_starts_with($permission, 'supplier_payables.')
         ));
 
         return [
-            'super_admin' => array_keys(self::catalog()),
+            'super_admin' => array_values(array_diff(array_keys(self::catalog()), array_keys(self::SUPPLIER_PAYABLES))),
             'owner' => $tenantPermissions,
             'admin' => array_values(array_diff($tenantPermissions, [
                 self::TENANT_SETTINGS_MANAGE,

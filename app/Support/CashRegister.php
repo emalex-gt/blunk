@@ -107,6 +107,8 @@ class CashRegister
             'expense_cancellations' => $sum('expense_cancel'),
             'cash_purchases' => abs($sum('purchase_cash')),
             'cash_purchase_cancellations' => $sum('purchase_cash_cancel'),
+            'cash_supplier_payments' => abs($sum('supplier_payment')),
+            'cash_supplier_payment_cancellations' => $sum('supplier_payment_cancel'),
             'closing_adjustments' => $sum('closing_adjustment'),
             'expected_cash' => round((float) $movements->sum(fn ($movement) => (float) $movement->amount), 2),
         ];

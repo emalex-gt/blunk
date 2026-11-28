@@ -6,6 +6,7 @@ use App\Models\CustomerCreditPayment;
 use App\Models\Purchase;
 use App\Models\Sale;
 use App\Models\SalePayment;
+use App\Models\SupplierPayment;
 use App\Services\PaymentConfirmationService;
 use Illuminate\Support\Facades\Vite;
 use Illuminate\Support\ServiceProvider;
@@ -29,6 +30,7 @@ class AppServiceProvider extends ServiceProvider
 
         SalePayment::created(fn (SalePayment $payment) => app(PaymentConfirmationService::class)->salePayment($payment));
         CustomerCreditPayment::created(fn (CustomerCreditPayment $payment) => app(PaymentConfirmationService::class)->creditPayment($payment));
+        SupplierPayment::created(fn (SupplierPayment $payment) => app(PaymentConfirmationService::class)->supplierPayment($payment));
 
         Sale::updated(function (Sale $sale) {
             if (! $sale->wasChanged('status')) {
@@ -57,6 +59,13 @@ class AppServiceProvider extends ServiceProvider
         CustomerCreditPayment::updated(function (CustomerCreditPayment $payment) {
             if ($payment->wasChanged('status') && $payment->status === 'cancelled') {
                 app(PaymentConfirmationService::class)->cancel('customer_payment', $payment->business_id, $payment->id,
+                    actor: $payment->cancelled_by, reason: $payment->cancellation_reason);
+            }
+        });
+
+        SupplierPayment::updated(function (SupplierPayment $payment) {
+            if ($payment->wasChanged('status') && $payment->status === 'cancelled') {
+                app(PaymentConfirmationService::class)->cancel('supplier_payment', $payment->business_id, $payment->id,
                     actor: $payment->cancelled_by, reason: $payment->cancellation_reason);
             }
         });
