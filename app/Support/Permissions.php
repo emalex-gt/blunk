@@ -351,6 +351,11 @@ class Permissions
         ];
     }
 
+    public static function supplierPayablesOperationalKeys(): array
+    {
+        return array_values(array_diff(array_keys(self::SUPPLIER_PAYABLES), ['supplier_payables.configure']));
+    }
+
     public static function defaultRolePermissions(): array
     {
         $tenantPermissions = array_values(array_filter(
@@ -362,7 +367,7 @@ class Permissions
 
         return [
             'super_admin' => array_values(array_diff(array_keys(self::catalog()), array_keys(self::SUPPLIER_PAYABLES))),
-            'owner' => $tenantPermissions,
+            'owner' => [...$tenantPermissions, ...self::supplierPayablesOperationalKeys()],
             'admin' => array_values(array_diff($tenantPermissions, [
                 self::TENANT_SETTINGS_MANAGE,
                 self::BRANCHES_MANAGE,

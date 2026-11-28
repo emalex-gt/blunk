@@ -91,6 +91,7 @@ export default function Form({
         credit_statement_view?: 'standard' | 'notebook';
         manual_billing_control_enabled?: boolean;
         enable_credit_reservations?: boolean;
+        supplier_payables_enabled?: boolean;
         reserve_stock_on_credit_reservations?: boolean;
         allow_negative_stock?: boolean;
         show_other_branches_stock_in_pos?: boolean;
@@ -138,6 +139,7 @@ export default function Form({
         credit_statement_view: settings.credit_statement_view ?? 'standard',
         manual_billing_control_enabled: settings.manual_billing_control_enabled ?? false,
         enable_credit_reservations: settings.enable_credit_reservations ?? false,
+        supplier_payables_enabled: settings.supplier_payables_enabled ?? false,
         reserve_stock_on_credit_reservations: settings.reserve_stock_on_credit_reservations ?? true,
         allow_negative_stock: settings.allow_negative_stock ?? false,
         show_other_branches_stock_in_pos: settings.show_other_branches_stock_in_pos ?? false,
@@ -429,6 +431,16 @@ export default function Form({
                     </div>
                     <InputError message={formErrors.modules} className="mt-2" />
                     <InputError message={errors.reserve_stock_on_credit_reservations} className="mt-2" />
+
+                    <div className="mt-6">
+                        <Toggle
+                            checked={data.supplier_payables_enabled}
+                            onChange={(checked) => setData('supplier_payables_enabled', checked)}
+                            label="Habilitar cuentas por pagar a proveedores"
+                            description="Las nuevas compras a crédito generan deuda al finalizarse."
+                        />
+                        <InputError message={errors.supplier_payables_enabled} className="mt-2" />
+                    </div>
 
                     {data.modules.includes('credits') && (
                         <div className="mt-6 rounded-xl border border-orange-100 bg-orange-50/60 p-4">

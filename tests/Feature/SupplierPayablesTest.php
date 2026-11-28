@@ -34,11 +34,33 @@ class SupplierPayablesTest extends SupplierPayablesTestCase
         [$business, $branch, $owner, $product] = $this->tenant();
         $supplier = $this->supplier($business);
         $this->assertFalse((bool) $business->tenantSetting()->firstOrFail()->supplier_payables_enabled);
-        $this->patch(route('supplier-payables.settings.update'), ['enabled' => true])->assertForbidden();
+        $settingsUrl = route('super-admin.tenants.update', $business);
+        $settings = [
+            'name' => $business->name, 'country' => 'GT', 'is_active' => true,
+            'max_users' => 10, 'receipt_format' => 'ticket', 'allow_receipts' => true,
+            'enable_credit_sales' => true,
+            'modules' => ['pos', 'purchases', 'credits', 'cash_register'],
+        ];
+        $admin = User::factory()->create(['business_id' => $business->id, 'is_active' => true]);
+        Permissions::assignRole($admin, 'admin');
+        foreach (Permissions::supplierPayablesOperationalKeys() as $permission) {
+            $this->assertTrue(Permissions::userHas($owner, $permission));
+            $this->assertFalse(Permissions::userHas($admin, $permission));
+        }
+        $this->assertFalse(Permissions::userHas($owner, 'supplier_payables.configure'));
+        $this->put($settingsUrl, $settings + ['supplier_payables_enabled' => true])->assertForbidden();
+        // A previously granted configuration permission cannot restore the removed tenant endpoint.
+        Permissions::assignDirectPermissions($owner, ['supplier_payables.configure']);
+        $this->patch('/supplier-payables/settings', ['enabled' => true])->assertNotFound();
         $this->buy($supplier, $product, $branch, '100.00001', 'credit-before-module');
         $this->assertDatabaseCount('supplier_payable_charges', 0);
-        $this->grantPayables($owner);
-        $this->enablePayables();
+        $superAdmin = User::factory()->create(['is_super_admin' => true, 'is_active' => true, 'role' => 'super_admin']);
+        $this->actingAs($superAdmin)->put($settingsUrl, $settings + ['supplier_payables_enabled' => true])
+            ->assertRedirect()->assertSessionHasNoErrors();
+        $this->assertTrue($business->tenantSetting()->firstOrFail()->supplier_payables_enabled);
+        $this->put($settingsUrl, $settings)->assertRedirect()->assertSessionHasNoErrors();
+        $this->assertTrue($business->tenantSetting()->firstOrFail()->supplier_payables_enabled);
+        $this->actingAs($owner->fresh());
         $this->buy($supplier, $product, $branch, '25', 'cash-purchase-outside', 'cash');
         $credit = $this->buy($supplier, $product, $branch, '12.34567', 'credit-after-module', due: '2027-01-12');
         $this->buy($supplier, $product, $branch, '12.34567', 'credit-after-module', due: '2027-01-12');
@@ -57,7 +79,6 @@ class SupplierPayablesTest extends SupplierPayablesTestCase
     public function test_supplier_payments_apply_fifo_and_leave_other_suppliers_untouched(): void
     {
         [$business, $branch, $owner, $product] = $this->tenant();
-        $this->grantPayables($owner);
         $this->enablePayables();
         $firstSupplier = $this->supplier($business);
         $otherSupplier = $this->supplier($business, 'Proveedor B');
@@ -88,17 +109,16 @@ class SupplierPayablesTest extends SupplierPayablesTestCase
     public function test_advances_are_explicit_and_applied_once_to_later_purchases(): void
     {
         [$business, $branch, $owner, $product] = $this->tenant();
-        $this->grantPayables($owner);
         $this->enablePayables();
         $supplier = $this->supplier($business);
         $initial = $this->buy($supplier, $product, $branch, '80', 'initial-credit-purchase');
-        Permissions::assignDirectPermissions($owner, ['supplier_payables.pay']);
-        $this->actingAs($owner->fresh())->supplierPay($supplier, '120', 'accidental-overpay')->assertSessionHasErrors('amount');
-        $this->actingAs($owner->fresh())->post(route('supplier-payables.payments.store', $supplier), [
+        $payOnly = User::factory()->create(['business_id' => $business->id, 'is_active' => true]);
+        Permissions::assignDirectPermissions($payOnly, ['supplier_payables.pay']);
+        $this->actingAs($payOnly)->supplierPay($supplier, '120', 'accidental-overpay')->assertSessionHasErrors('amount');
+        $this->post(route('supplier-payables.payments.store', $supplier), [
             'idempotency_key' => 'advance-not-permitted', 'amount' => '120', 'payment_method' => 'transfer', 'kind' => 'advance',
         ])->assertForbidden();
 
-        $this->grantPayables($owner);
         $this->actingAs($owner->fresh())->supplierPay($supplier, '120', 'explicit-supplier-advance', kind: 'advance')->assertSessionHasNoErrors();
         $payment = SupplierPayment::query()->sole();
         $this->assertSame('40.00000', $payment->advance_remaining);
@@ -121,7 +141,6 @@ class SupplierPayablesTest extends SupplierPayablesTestCase
     public function test_cash_payment_and_reversal_use_cash_once_and_purchase_cannot_be_cancelled_until_allocation_is_reversed(): void
     {
         [$business, $branch, $owner, $product] = $this->tenant();
-        $this->grantPayables($owner);
         $this->enablePayables();
         $supplier = $this->supplier($business);
         $purchase = $this->buy($supplier, $product, $branch, '60', 'purchase-before-cash-payment');
@@ -156,7 +175,6 @@ class SupplierPayablesTest extends SupplierPayablesTestCase
     public function test_signed_adjustments_and_compensation_leave_inventory_and_purchase_residual_unchanged(): void
     {
         [$business, $branch, $owner, $product] = $this->tenant();
-        $this->grantPayables($owner);
         $this->enablePayables();
         $supplier = $this->supplier($business);
         $this->buy($supplier, $product, $branch, '40', 'purchase-before-adjustment');
@@ -185,7 +203,6 @@ class SupplierPayablesTest extends SupplierPayablesTestCase
     public function test_non_cash_abono_reconciles_a_debit_adjustment_without_creating_an_advance(): void
     {
         [$business, $branch, $owner, $product] = $this->tenant();
-        $this->grantPayables($owner);
         $this->enablePayables();
         $supplier = $this->supplier($business);
         $this->buy($supplier, $product, $branch, '50.12345', 'purchase-before-debit-offset');
@@ -207,7 +224,6 @@ class SupplierPayablesTest extends SupplierPayablesTestCase
     {
         $this->travelTo(Carbon::parse('2026-11-28 18:00:00', 'UTC'));
         [$business, $branch, $owner, $product] = $this->tenant();
-        $this->grantPayables($owner);
         $this->enablePayables();
         $supplier = $this->supplier($business, '=Proveedor exportación');
         $zero = $this->supplier($business, 'Proveedor saldo cero');
@@ -236,7 +252,6 @@ class SupplierPayablesTest extends SupplierPayablesTestCase
                 ->has('charges.data', 0)->has('payments.data', 0)->has('movements.data', 0));
 
         [$foreignBusiness, , $foreign] = $this->tenant();
-        $this->grantPayables($foreign);
         $this->enablePayables();
         $this->get(route('supplier-payables.statement', $supplier))->assertForbidden();
         $this->assertNotSame($foreignBusiness->id, $supplier->business_id);
@@ -253,7 +268,6 @@ class SupplierPayablesTest extends SupplierPayablesTestCase
     public function test_historical_import_data_is_readable_without_recreating_financial_or_operational_effects(): void
     {
         [$business, $branch, $owner, $product] = $this->tenant();
-        $this->grantPayables($owner);
         $supplier = $this->supplier($business);
         $legacy = $this->buy($supplier, $product, $branch, '48', 'historical-credit-purchase');
         $this->enablePayables();

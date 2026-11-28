@@ -8,7 +8,9 @@ use App\Models\CreditCustomerTransfer;
 use App\Models\CreditReceipt;
 use App\Models\CreditReceiptLine;
 use App\Models\Customer;
+use App\Models\CustomerTaxLookup;
 use App\Models\Product;
+use App\Models\ProductBranchStock;
 use App\Models\Sale;
 use App\Models\TenantModule;
 use App\Models\TenantSetting;
@@ -143,7 +145,9 @@ class CreditReceiptHistoryTest extends TestCase
             ->where('related_sales.data.1.id', $reversed->id)
             ->where('related_sales.data.1.reversed', true));
 
-        $this->get(route('credits.receipts.print', $receipt))->assertOk()->assertSee('CR-1');
+        $this->get(route('credits.receipts.print', $receipt))->assertOk()->assertSee('CR-1')
+            ->assertViewHasAll(['previousPending' => null, 'newPending' => null])
+            ->assertSee('—')->assertDontSee('Q 0.00');
         $this->get(route('sales.show', $sale))->assertOk();
 
         $viewer = User::factory()->create(['business_id' => $business->id, 'is_active' => true]);
@@ -153,6 +157,7 @@ class CreditReceiptHistoryTest extends TestCase
             ->where('can_print', false)
             ->where('related_sales', null));
         $this->get(route('credits.receipts.print', $receipt))->assertForbidden();
+        $this->get(route('credits.customers.print-general', $customer))->assertForbidden();
         $this->get(route('sales.show', $sale))->assertForbidden();
     }
 
@@ -183,8 +188,14 @@ class CreditReceiptHistoryTest extends TestCase
         $this->get(route('credits.receipts.show', $visible))->assertInertia(fn (Assert $page) => $page
             ->has('related_sales.data', 0));
         $this->get(route('credits.receipts.show', $hidden))->assertForbidden();
+        $this->get(route('credits.receipts.print', $hidden))->assertForbidden();
         $this->get(route('credits.receipts.show', $foreign))->assertForbidden();
+        $this->get(route('credits.receipts.print', $foreign))->assertForbidden();
         $this->get(route('credits.customers.show', $foreignCustomer))->assertForbidden();
+        $this->withSession(['active_branch_id' => $otherBranch->id])
+            ->get(route('credits.customers.print-general', $customer))->assertOk()
+            ->assertSee('Saldo a la fecha: Q 0.00')->assertDontSee('CR-3')->assertDontSee('Otra');
+        $this->get(route('credits.customers.print-general', $foreignCustomer))->assertForbidden();
         $this->from(route('credits.customers.show', $customer))
             ->post(route('credits.invoice-selection'), ['line_ids' => [$otherLine->id]])
             ->assertSessionHasErrors('line_ids');
@@ -192,6 +203,53 @@ class CreditReceiptHistoryTest extends TestCase
             'reason' => 'Corrección',
             'idempotency_key' => 'history-cancel-unauthorized',
         ])->assertForbidden();
+    }
+
+    public function test_general_receipt_reads_beyond_history_pagination_and_reports_inconsistent_headers(): void
+    {
+        [$business, $owner, $branch] = $this->tenant(branches: true);
+        $customer = $this->customer($business, 'Cliente con muchos recibos', '57289085');
+        foreach (range(1, 26) as $number) {
+            $receipt = $this->receipt($customer, $branch, $number, 'pending', 25);
+            $line = $this->line($receipt, 'pending', '2.5000');
+            $line->update(['sku' => 'COD-'.$number, 'discount_amount' => 0, 'line_total' => 25]);
+        }
+
+        $this->actingAs($owner)->get(route('credits.customers.show', $customer))
+            ->assertInertia(fn (Assert $page) => $page->has('receipts.data', 25)->where('pending_total', 650));
+        $this->get(route('credits.customers.print-general', $customer))->assertOk()
+            ->assertViewHas('lines', fn ($lines) => count($lines) === 26)
+            ->assertSee('COD-1')->assertSee('COD-26')
+            ->assertSee('Saldo a la fecha: Q 650.00');
+
+        $receipt->update(['pending_total' => 28]);
+        $this->get(route('credits.customers.print-general', $customer))->assertStatus(409)
+            ->assertSee('CR-26')->assertDontSee('Saldo a la fecha')->assertDontSee('Descargar PDF');
+        $this->assertSame('28.00', $receipt->fresh()->pending_total);
+    }
+
+    public function test_general_receipt_rejects_a_hidden_pending_quantity_even_when_the_header_balance_matches(): void
+    {
+        [$business, $owner, $branch] = $this->tenant(branches: true);
+        $customer = $this->customer($business, 'Cliente con pendiente oculto', '57289085');
+        $receipt = $this->receipt($customer, $branch, 1, 'partially_invoiced', 25);
+        $visible = $this->line($receipt, 'pending', '2.5000');
+        $visible->update(['discount_amount' => 0, 'line_total' => 25]);
+        $this->line($receipt, 'invoiced', '0');
+        $this->line($receipt, 'cancelled', '0');
+        $url = route('credits.customers.print-general', $customer);
+
+        $this->actingAs($owner)->get($url)->assertOk()
+            ->assertViewHas('lines', fn (array $lines) => count($lines) === 1)
+            ->assertSee('Saldo a la fecha: Q 25.00');
+
+        // Of 2.5000 units, only 1.2500 have been invoiced, despite the stored zeroes.
+        $hidden = $this->line($receipt, 'partially_invoiced', '0');
+        $this->get($url)->assertStatus(409)
+            ->assertSee('CR-1')->assertDontSee('Saldo a la fecha')->assertDontSee('Descargar PDF');
+        $this->assertSame('25.00', $receipt->fresh()->pending_total);
+        $this->assertSame('0.0000', $hidden->fresh()->qty_pending);
+        $this->assertSame('0.00', $hidden->fresh()->pending_total);
     }
 
     public function test_historical_lines_cannot_be_invoiced_cancelled_or_transferred(): void
@@ -227,6 +285,10 @@ class CreditReceiptHistoryTest extends TestCase
         $destination = $this->customer($business, 'Cliente destino', '1234567');
         $active = $this->receipt($customer, $branch, 1, 'partially_invoiced', 12.50);
         $line = $this->line($active, 'partially_invoiced', '1.2500');
+        ProductBranchStock::query()->updateOrCreate(
+            ['business_id' => $business->id, 'branch_id' => $branch->id, 'product_id' => $line->product_id],
+            ['stock' => 10],
+        );
         $sale = $this->sale($branch, 321);
         $sale->update([
             'customer_id' => $customer->id,
@@ -247,7 +309,26 @@ class CreditReceiptHistoryTest extends TestCase
             'reason' => 'Corrección',
             'idempotency_key' => 'history-transfer-active-branch',
         ];
+        CustomerTaxLookup::query()->create([
+            'business_id' => $business->id,
+            'country' => 'GT',
+            'doc_type' => 'NIT',
+            'doc_number' => $customer->doc_number,
+            'name' => $customer->name,
+            'provider' => 'digifact',
+            'raw_response' => ['NIT' => $customer->doc_number, 'NOMBRE' => $customer->name],
+            'last_lookup_at' => now(),
+        ]);
         Http::fake();
+        $this->actingAs($owner)->post(route('credits.receipts.store'), [
+            'idempotency_key' => 'history-transfer-with-original-snapshot',
+            'customer' => $customer->only(['id', 'name', 'doc_type', 'doc_number']),
+            'items' => [['product_id' => $line->product_id, 'quantity' => 1, 'unit_price' => '13.50']],
+        ])->assertSessionHasNoErrors();
+        $issued = CreditReceipt::query()->where('receipt_number', 4)->sole();
+        $this->assertNotNull($customer->fresh()->tax_lookup_verified_at);
+        $this->assertSame('12.50', $issued->issued_previous_balance);
+        $this->assertSame('26.00', $issued->issued_new_balance);
 
         $this->actingAs($owner)->post(route('credits.customers.transfer', $customer), $payload)
             ->assertRedirect(route('credits.customers.show', $destination));
@@ -260,7 +341,12 @@ class CreditReceiptHistoryTest extends TestCase
         $transfer = CreditCustomerTransfer::query()->sole();
         $this->assertSame($customer->id, $transfer->from_customer_id);
         $this->assertSame($destination->id, $transfer->to_customer_id);
-        $this->assertSame([$active->id], $transfer->metadata['receipt_ids']);
+        $this->assertEqualsCanonicalizing([$active->id, $issued->id], $transfer->metadata['receipt_ids']);
+        $this->assertSame($destination->id, $issued->fresh()->customer_id);
+        $this->get(route('credits.receipts.show', $issued))->assertInertia(fn (Assert $page) => $page->missing('receipt.issued_identity'));
+        $this->get(route('credits.receipts.print', $issued))->assertOk()
+            ->assertSee('Cliente original')->assertDontSee('Cliente destino')
+            ->assertSee('Q 12.50')->assertSee('Q 26.00');
         $this->assertSame($customer->id, $sale->fresh()->customer_id);
         $this->assertSame($customer->doc_number, $sale->fresh()->customer_doc_number);
         $this->assertSame($sale->id, $allocation->fresh()->sale_id);

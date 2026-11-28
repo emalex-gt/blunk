@@ -6,6 +6,7 @@ use App\Models\Business;
 use App\Models\CreditReceipt;
 use App\Models\Customer;
 use App\Models\CustomerCreditAccount;
+use App\Models\CustomerTaxLookup;
 use App\Models\Product;
 use App\Models\ProductBranchStock;
 use App\Models\RouteVisit;
@@ -20,6 +21,7 @@ use App\Support\FinalConsumerAuditor;
 use App\Support\Permissions;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Http;
 use Illuminate\Validation\ValidationException;
 use RuntimeException;
 use Tests\TestCase;
@@ -128,6 +130,7 @@ class CreditReceiptCustomerIdentityTest extends TestCase
     public function test_credit_reservation_snapshots_and_prints_complete_customer_location_in_both_formats(): void
     {
         [$business, $user, $product] = $this->creditTenant();
+        $business->tenantSetting->update(['show_product_code_on_receipts' => true]);
         $payload = $this->creditReceiptPayload($product, 'CF', 'Cliente con ubicación');
         $payload['customer'] = [
             ...$payload['customer'],
@@ -292,10 +295,27 @@ class CreditReceiptCustomerIdentityTest extends TestCase
             'country' => 'GT',
         ]);
 
-        $this->storeCreditReceipt($user, $product, '5728-9085', 'Cliente con NIT');
+        CustomerTaxLookup::query()->create([
+            'business_id' => $business->id,
+            'country' => 'GT',
+            'doc_type' => 'NIT',
+            'doc_number' => $customer->doc_number,
+            'name' => $customer->name,
+            'provider' => 'digifact',
+            'raw_response' => ['NIT' => $customer->doc_number, 'NOMBRE' => $customer->name],
+            'last_lookup_at' => now(),
+        ]);
+        Http::fake();
+
+        $this->storeCreditReceipt($user, $product, '5728-9085', 'Cliente con NIT', docType: 'NIT');
 
         $this->assertSame(1, Customer::query()->where('business_id', $business->id)->count());
-        $this->assertSame($customer->id, CreditReceipt::query()->sole()->customer_id);
+        $receipt = CreditReceipt::query()->sole();
+        $this->assertSame($customer->id, $receipt->customer_id);
+        $this->assertSame('NIT', $receipt->customer_doc_type);
+        $this->assertSame('57289085', $receipt->customer_doc_number);
+        $this->assertNotNull($customer->fresh()->tax_lookup_verified_at);
+        Http::assertNothingSent();
     }
 
     public function test_real_nit_unique_violation_is_translated_to_a_readable_validation_error(): void
@@ -478,22 +498,22 @@ SQL);
         return [$business, $user, $product];
     }
 
-    private function storeCreditReceipt(User $user, Product $product, string $document, string $name, ?int $customerId = null): void
+    private function storeCreditReceipt(User $user, Product $product, string $document, string $name, ?int $customerId = null, string $docType = 'CF'): void
     {
         $this->actingAs($user)
-            ->post(route('credits.receipts.store'), $this->creditReceiptPayload($product, $document, $name, $customerId))
+            ->post(route('credits.receipts.store'), $this->creditReceiptPayload($product, $document, $name, $customerId, docType: $docType))
             ->assertRedirect()
             ->assertSessionHasNoErrors();
     }
 
-    private function creditReceiptPayload(Product $product, string $document, string $name, ?int $customerId = null, ?string $idempotencyKey = null): array
+    private function creditReceiptPayload(Product $product, string $document, string $name, ?int $customerId = null, ?string $idempotencyKey = null, string $docType = 'CF'): array
     {
         return [
             'idempotency_key' => $idempotencyKey ?? 'credit-identity-'.str_replace('.', '-', uniqid('', true)),
             'customer' => array_filter([
                 'id' => $customerId,
                 'name' => $name,
-                'doc_type' => $document,
+                'doc_type' => $docType,
                 'doc_number' => $document,
             ], static fn ($value): bool => $value !== null),
             'items' => [[

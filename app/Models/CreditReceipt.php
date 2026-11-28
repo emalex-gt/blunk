@@ -20,6 +20,9 @@ class CreditReceipt extends Model
         'customer_municipality',
         'customer_department',
         'customer_phone',
+        'issued_previous_balance',
+        'issued_new_balance',
+        'issued_identity',
         'receipt_number',
         'status',
         'subtotal',
@@ -33,8 +36,13 @@ class CreditReceipt extends Model
         'cancelled_at',
     ];
 
+    protected $hidden = ['issued_identity'];
+
     protected $casts = [
         'receipt_number' => 'integer',
+        'issued_previous_balance' => 'decimal:2',
+        'issued_new_balance' => 'decimal:2',
+        'issued_identity' => 'array',
         'subtotal' => 'decimal:2',
         'discount_amount' => 'decimal:2',
         'discount_value' => 'decimal:2',
@@ -42,6 +50,15 @@ class CreditReceipt extends Model
         'pending_total' => 'decimal:2',
         'cancelled_at' => 'datetime',
     ];
+
+    protected static function booted(): void
+    {
+        static::updating(function (self $receipt): void {
+            if ($receipt->isDirty(['issued_previous_balance', 'issued_new_balance', 'issued_identity'])) {
+                throw new \LogicException('El snapshot de emisión de un recibo de crédito es inmutable.');
+            }
+        });
+    }
 
     public function business(): BelongsTo
     {

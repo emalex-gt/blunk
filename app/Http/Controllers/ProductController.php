@@ -23,6 +23,7 @@ use Cloudinary\Cloudinary;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
+use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Validation\ValidationException;
@@ -374,22 +375,31 @@ class ProductController extends Controller
         abort_unless($product->business_id === currentBusinessId(), 403);
         $businessId = currentBusinessId();
         $activeBranch = BranchInventory::activeBranch($businessId);
-        $stockBreakdown = StockAvailability::getBreakdownForProducts(
-            $businessId,
-            $activeBranch->id,
-            [$product->id],
-        )->get($product->id, []);
-        $stock = ProductQuantityPolicy::signed($stockBreakdown['physical_stock'] ?? 0);
-        $reserved = ProductQuantityPolicy::canonical($stockBreakdown['reserved_total'] ?? 0);
+        $filters = $request->validate(['cutoff_date' => ['nullable', 'date_format:Y-m-d']]);
+        $cutoffDate = $filters['cutoff_date'] ?? null;
+        $timezone = tenantTimezone($businessId);
+        $stockBreakdown = $cutoffDate === null
+            ? StockAvailability::getBreakdownForProducts($businessId, $activeBranch->id, [$product->id])->get($product->id, [])
+            : null;
 
-        $movements = StockMovement::query()
+        $query = StockMovement::query()
             ->where('business_id', $businessId)
             ->where('branch_id', $activeBranch->id)
             ->where('product_id', $product->id)
             ->with(['createdBy:id,name', 'user:id,name'])
-            ->latest()
-            ->paginate(25)
-            ->withQueryString();
+            ->latest('created_at')->orderByDesc('id');
+
+        if ($cutoffDate !== null) {
+            $exclusiveEnd = Carbon::createFromFormat('!Y-m-d', $cutoffDate, $timezone)->addDay()->utc();
+            $query->where('created_at', '<', $exclusiveEnd)
+                ->select('stock_movements.*')
+                ->selectRaw('FIRST_VALUE(new_stock) OVER (ORDER BY created_at DESC, id DESC) AS cutoff_stock');
+        }
+        $movements = $query->paginate(25)->withQueryString();
+        $snapshotStock = $movements->getCollection()->first()?->getAttribute('cutoff_stock');
+        if ($cutoffDate !== null) {
+            $movements->getCollection()->each(fn (StockMovement $movement) => $movement->offsetUnset('cutoff_stock'));
+        }
 
         return Inertia::render('Products/StockHistory', [
             'product' => [
@@ -401,15 +411,18 @@ class ProductController extends Controller
                 'location',
                 'image_url',
                 ]),
-                'stock' => $stock,
-                'reserved_stock' => $reserved,
-                'available_stock' => ProductQuantityPolicy::signed($stockBreakdown['available_stock'] ?? 0),
+                'stock' => $stockBreakdown === null ? null : ProductQuantityPolicy::signed($stockBreakdown['physical_stock'] ?? 0),
+                'reserved_stock' => $stockBreakdown === null ? null : ProductQuantityPolicy::canonical($stockBreakdown['reserved_total'] ?? 0),
+                'available_stock' => $stockBreakdown === null ? null : ProductQuantityPolicy::signed($stockBreakdown['available_stock'] ?? 0),
                 'branch' => [
                     'id' => $activeBranch->id,
                     'name' => $activeBranch->name,
                 ],
             ],
             'movements' => $movements,
+            'cutoff_date' => $cutoffDate,
+            'cutoff_stock' => $snapshotStock === null ? null : ProductQuantityPolicy::signed($snapshotStock),
+            'timezone' => $timezone,
             'can_view_reservations' => Permissions::userHas($request->user(), Permissions::INVENTORY_VIEW)
                 || Permissions::userHas($request->user(), Permissions::REPORTS_INVENTORY_VIEW),
         ]);

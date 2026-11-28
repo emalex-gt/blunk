@@ -2,8 +2,8 @@
     $product = $item->product ?? null;
     $showCode = (bool) ($settings?->show_product_code_on_receipts ?? false);
     $showBarcode = (bool) ($settings?->show_product_barcode_on_receipts ?? false);
-    $code = trim((string) ($product?->code ?? ''));
-    $barcode = trim((string) ($product?->barcode ?? ''));
+    $code = trim((string) (isset($originalIdentifiers) ? $originalIdentifiers['code'] : $product?->code));
+    $barcode = trim((string) (isset($originalIdentifiers) ? $originalIdentifiers['barcode'] : $product?->barcode));
     $presentation = $presentation ?? 'default';
 @endphp
 

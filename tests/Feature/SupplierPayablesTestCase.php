@@ -7,20 +7,15 @@ use App\Models\Business;
 use App\Models\Product;
 use App\Models\Purchase;
 use App\Models\Supplier;
-use App\Support\Permissions;
+use App\Models\TenantSetting;
 use Illuminate\Testing\TestResponse;
 
 abstract class SupplierPayablesTestCase extends PaymentConfirmationTestCase
 {
     protected function enablePayables(bool $enable = true): void
     {
-        $this->patch(route('supplier-payables.settings.update'), ['enabled' => $enable])
-            ->assertRedirect()->assertSessionHasNoErrors();
-    }
-
-    protected function grantPayables($user): void
-    {
-        Permissions::assignDirectPermissions($user, array_keys(Permissions::SUPPLIER_PAYABLES));
+        TenantSetting::query()->where('business_id', auth()->user()->business_id)
+            ->update(['supplier_payables_enabled' => $enable]);
     }
 
     protected function supplier(Business $business, string $name = 'Proveedor A'): Supplier

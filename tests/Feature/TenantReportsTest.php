@@ -417,6 +417,65 @@ class TenantReportsTest extends TestCase
         $this->actingAs($user)->get(route('products.stock-history', $foreignProduct))->assertForbidden();
     }
 
+    public function test_stock_history_cutoff_uses_local_midnight_orders_before_pagination_and_requires_a_recorded_balance(): void
+    {
+        [$business, $user, $main, $other] = $this->tenant(role: 'owner');
+        TenantModule::query()->create(['business_id' => $business->id, 'module' => 'inventory', 'is_enabled' => true]);
+        $product = $this->product($business, $main, 'Producto al corte', stock: 99);
+        $anotherProduct = $this->product($business, $main, 'Producto distinto');
+        $move = function (Product $scope, Branch $branch, string $at, ?string $stock) use ($business) {
+            $movement = StockMovement::query()->create([
+                'business_id' => $business->id, 'branch_id' => $branch->id, 'product_id' => $scope->id,
+                'type' => 'entry', 'quantity' => '1', 'new_stock' => $stock,
+            ]);
+            DB::table('stock_movements')->where('id', $movement->id)->update(['created_at' => $at]);
+
+            return $movement->id;
+        };
+
+        // June 15 in Guatemala ends immediately before June 16 at 06:00 UTC.
+        $previous = $move($product, $main, '2026-06-14 05:59:59', null);
+        $first = $move($product, $main, '2026-06-15 05:59:59', '5');
+        for ($row = 0; $row < 24; $row++) {
+            $move($product, $main, '2026-06-15 12:00:00', '6');
+        }
+        $tie = $move($product, $main, '2026-06-16 05:59:59', '7');
+        $newest = $move($product, $main, '2026-06-16 05:59:59', '8.125');
+        $afterCutoff = $move($product, $main, '2026-06-16 06:00:00', '9');
+        $move($product, $other, '2026-06-16 05:59:59', '20');
+        $move($anotherProduct, $main, '2026-06-16 05:59:59', '21');
+
+        $url = route('products.stock-history', $product);
+        $this->actingAs($user)->get($url.'?cutoff_date=2026-06-15')->assertOk()
+            ->assertInertia(fn (Assert $page) => $page->component('Products/StockHistory')
+                ->where('timezone', 'America/Guatemala')->where('cutoff_date', '2026-06-15')
+                ->where('product.stock', null)->where('cutoff_stock', '8.125')
+                ->where('movements.total', 28)->has('movements.data', 25)
+                ->where('movements.data.0.id', $newest)->where('movements.data.1.id', $tie)
+                ->where('movements.next_page_url', fn ($link) => str_contains($link, 'cutoff_date=2026-06-15')));
+        $this->get($url.'?cutoff_date=2026-06-15&page=2')->assertOk()
+            ->assertInertia(fn (Assert $page) => $page->where('cutoff_stock', '8.125')->has('movements.data', 3)
+                ->where('movements.data.1.id', $first)->where('movements.data.2.id', $previous));
+        $this->get($url.'?cutoff_date=2026-06-14')->assertOk()
+            ->assertInertia(fn (Assert $page) => $page->where('cutoff_stock', '5')->where('movements.data.0.id', $first));
+        $this->get($url.'?cutoff_date=2026-06-13')->assertOk()
+            ->assertInertia(fn (Assert $page) => $page->where('cutoff_stock', null)->where('movements.data.0.id', $previous)
+                ->where('movements.data.0.previous_stock', null)->where('movements.data.0.new_stock', null));
+        $this->get($url.'?cutoff_date=2026-06-17')->assertOk()
+            ->assertInertia(fn (Assert $page) => $page->where('cutoff_stock', '9')->where('movements.data.0.id', $afterCutoff));
+        $this->get($url)->assertOk()->assertInertia(fn (Assert $page) => $page
+            ->where('cutoff_date', null)->where('product.stock', '99')->where('movements.data.0.id', $afterCutoff));
+        $this->from($url)->get($url.'?cutoff_date=2026-02-30')->assertRedirect($url)
+            ->assertSessionHasErrors('cutoff_date');
+
+        $foreign = Business::query()->create(['name' => 'Tenant ajeno del corte', 'country' => 'GT', 'currency' => 'GTQ', 'is_active' => true]);
+        $foreignProduct = Product::query()->create(['business_id' => $foreign->id, 'name' => 'Kardex ajeno', 'sale_price' => 10, 'cost_price' => 5, 'is_active' => true]);
+        $this->get(route('products.stock-history', ['product' => $foreignProduct, 'cutoff_date' => '2026-06-15']))->assertForbidden();
+        $viewer = User::factory()->create(['business_id' => $business->id, 'is_active' => true]);
+        Permissions::assignDirectPermissions($viewer, [Permissions::CREDITS_VIEW]);
+        $this->actingAs($viewer)->get($url.'?cutoff_date=2026-06-15')->assertForbidden();
+    }
+
     public function test_stock_history_keeps_integer_product_quantities_working(): void
     {
         [$business, $user, $main] = $this->tenant(role: 'owner');

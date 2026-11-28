@@ -254,8 +254,6 @@ Route::middleware('auth')->group(function () {
             ->name('customers.products.last-price');
 
         Route::prefix('supplier-payables')->name('supplier-payables.')->group(function () {
-            Route::get('/settings', [SupplierPayablesController::class, 'settings'])->middleware('permission:supplier_payables.configure')->name('settings');
-            Route::patch('/settings', [SupplierPayablesController::class, 'updateSettings'])->middleware('permission:supplier_payables.configure')->name('settings.update');
             Route::get('/', [SupplierPayablesController::class, 'index'])->middleware('permission:supplier_payables.view')->name('index');
             Route::get('/suppliers/{supplier}', [SupplierPayablesController::class, 'statement'])->middleware('permission:supplier_payables.view')->name('statement');
             Route::get('/suppliers/{supplier}/print', [SupplierPayablesController::class, 'printStatement'])->middleware('permission:supplier_payables.view')->name('statement.print');
@@ -312,6 +310,9 @@ Route::middleware('auth')->group(function () {
             Route::get('/credits/customers/{customer}', [CreditReceiptController::class, 'customer'])
                 ->middleware('permission:credits.view')
                 ->name('credits.customers.show');
+            Route::get('/credits/customers/{customer}/print-general', [CreditReceiptController::class, 'printGeneral'])
+                ->middleware('permission:credits.view,credits.print')
+                ->name('credits.customers.print-general');
             Route::get('/credits/receipts/{creditReceipt}', [CreditReceiptController::class, 'show'])
                 ->middleware('permission:credits.view')
                 ->name('credits.receipts.show');

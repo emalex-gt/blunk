@@ -9,7 +9,6 @@ use App\Models\SupplierPayableAccount;
 use App\Models\SupplierPayableCharge;
 use App\Models\SupplierPayableMovement;
 use App\Models\SupplierPayment;
-use App\Models\TenantSetting;
 use App\Services\BranchAccessService;
 use App\Services\PaymentConfirmationService;
 use App\Services\SupplierPayablesService;
@@ -24,7 +23,6 @@ use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Collection;
-use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\Rule;
 use Illuminate\Validation\ValidationException;
 use Illuminate\View\View;
@@ -72,27 +70,6 @@ class SupplierPayablesController extends Controller
             'summary' => array_merge($balances->getAttributes(), $this->chargeTotals($business, $branches)->first()->getAttributes()),
             'filters' => compact('search', 'balance'),
         ]);
-    }
-
-    public function settings(): Response
-    {
-        $business = $this->business(false);
-
-        return Inertia::render('SupplierPayables/Settings', ['enabled' => $this->payables->enabled($business->id)]);
-    }
-
-    public function updateSettings(Request $request): RedirectResponse
-    {
-        $business = $this->business(false);
-        $data = $request->validate(['enabled' => ['required', 'boolean']]);
-
-        DB::transaction(function () use ($business, $data) {
-            Business::query()->lockForUpdate()->findOrFail($business->id);
-            $settings = TenantSetting::query()->firstOrNew(['business_id' => $business->id]);
-            $settings->forceFill(['supplier_payables_enabled' => (bool) $data['enabled']])->save();
-        });
-
-        return back()->with('success', 'Configuración de cuentas por pagar guardada.');
     }
 
     public function statement(Request $request, Supplier $supplier): Response
@@ -348,10 +325,10 @@ class SupplierPayablesController extends Controller
         );
     }
 
-    private function business(bool $enabled = true): Business
+    private function business(): Business
     {
         $business = Business::query()->findOrFail(currentBusinessId());
-        abort_if($enabled && ! $this->payables->enabled($business->id), 403, 'Cuentas por pagar no está habilitado.');
+        abort_if(! $this->payables->enabled($business->id), 403, 'Cuentas por pagar no está habilitado.');
 
         return $business;
     }

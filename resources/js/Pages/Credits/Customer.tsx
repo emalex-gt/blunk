@@ -152,6 +152,12 @@ export default function CustomerCredit({
                                 <p className="text-sm text-slate-500">NIT: {customer.doc_number ?? '-'}</p>
                                 {customer.address && <p className="text-sm text-slate-500">Dirección: {customer.address}</p>}
                             </div>
+                            {can_print && (
+                                <a href={route('credits.customers.print-general', customer.id)} target="_blank" rel="noreferrer"
+                                    className="rounded-lg border border-slate-300 px-3 py-2 text-sm font-semibold text-slate-700">
+                                    Imprimir recibo general
+                                </a>
+                            )}
                             <div className="rounded-lg bg-orange-50 px-4 py-3 text-right">
                                 <div className="text-xs font-semibold uppercase text-orange-600">Saldo pendiente</div>
                                 <div className="text-2xl font-bold text-orange-900">{formatCurrency(Number(pending_total), country)}</div>

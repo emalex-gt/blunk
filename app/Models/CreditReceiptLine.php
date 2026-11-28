@@ -17,6 +17,7 @@ class CreditReceiptLine extends Model
         'variant_id',
         'product_name',
         'sku',
+        'issued_barcode',
         'quantity',
         'qty_reserved',
         'qty_invoiced',

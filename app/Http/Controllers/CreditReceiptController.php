@@ -29,6 +29,7 @@ use App\Support\StockAvailability;
 use App\Services\Credits\CreditReservationAllocation;
 use App\Services\Credits\CreditReservationFiscalHoldService;
 use App\Services\Credits\CreditReservationInvoiceReadService;
+use App\Services\Credits\CreditReservationPrintReadService;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\RedirectResponse;
@@ -315,6 +316,10 @@ class CreditReceiptController extends Controller
                 }
             }
 
+            // The idempotency transaction already holds the tenant's reservation mutation lock.
+            $previousBalance = (string) $this->branchReceipts($businessId)
+                ->where('customer_id', $customer->id)->whereIn('status', self::OPEN_STATUSES)->sum('pending_total');
+
             $receipt = CreditReceipt::query()->create([
                 'business_id' => $businessId,
                 'branch_id' => $branch->id,
@@ -327,6 +332,18 @@ class CreditReceiptController extends Controller
                 'customer_municipality' => $customerDetails['municipality'],
                 'customer_department' => $customerDetails['department'],
                 'customer_phone' => $customerDetails['phone'],
+                'issued_previous_balance' => $previousBalance,
+                'issued_new_balance' => bcadd($previousBalance, $snapshot['total'], 2),
+                'issued_identity' => [
+                    'customer_id' => $customer->id,
+                    'name' => $customer->name,
+                    'doc_type' => $docType,
+                    'doc_number' => $docNumber,
+                    'location' => $customerDetails,
+                    'branch_id' => $branch->id,
+                    'branch_name' => $branch->name,
+                    'timezone' => tenantTimezone($branch->business),
+                ],
                 'receipt_number' => BusinessCounter::nextAtLeast(
                     $businessId,
                     'credit_receipts',
@@ -352,6 +369,7 @@ class CreditReceiptController extends Controller
                     'product_id' => $product->id,
                     'product_name' => $product->name,
                     'sku' => $product->code,
+                    'issued_barcode' => $product->barcode,
                     'quantity' => $line['quantity'],
                     'qty_reserved' => $shouldReserveStock ? $line['quantity'] : 0,
                     'qty_pending' => $line['quantity'],
@@ -396,7 +414,15 @@ class CreditReceiptController extends Controller
         $this->authorizeReceipt($creditReceipt);
         abort_unless(Permissions::userHas(request()->user(), Permissions::CREDITS_PRINT) || request()->hasValidSignature(), 403);
 
-        $creditReceipt->load(['business.tenantSetting', 'branch', 'customer', 'createdBy:id,name', 'lines.product']);
+        $creditReceipt->load([
+            'business.tenantSetting', 'branch', 'createdBy:id,name',
+            'customer' => fn ($query) => $query->where('business_id', $creditReceipt->business_id),
+            'lines' => fn ($query) => $query->where('business_id', $creditReceipt->business_id)
+                ->when(BranchInventory::branchesEnabled($creditReceipt->business_id), fn ($lines) => $lines
+                    ->where('branch_id', $creditReceipt->branch_id))
+                ->orderBy('id'),
+            'lines.product' => fn ($query) => $query->where('business_id', $creditReceipt->business_id),
+        ]);
         $format = $creditReceipt->business->tenantSetting?->receipt_format === 'document' ? 'document' : 'ticket';
         $printDetails = $this->creditReceiptPrintDetails($creditReceipt);
 
@@ -404,11 +430,49 @@ class CreditReceiptController extends Controller
             'receipt' => $creditReceipt,
             'logoUrl' => BusinessLogo::forPrint($creditReceipt->business, $creditReceipt->branch),
             'number' => Credits::formatNumber($creditReceipt),
-            'previousPending' => $this->customerPendingBefore($creditReceipt),
-            'newPending' => $this->customerPendingTotal($creditReceipt),
+            'previousPending' => $creditReceipt->issued_previous_balance,
+            'newPending' => $creditReceipt->issued_new_balance,
+            'issuedIdentity' => $creditReceipt->issued_identity,
             'customerLocation' => $printDetails['customer_location'],
             'delivery' => $printDetails['delivery'],
         ]);
+    }
+
+    public function printGeneral(Request $request, Customer $customer, CreditReservationPrintReadService $reader)
+    {
+        $this->ensureCreditsAvailable($request, Permissions::CREDITS_PRINT);
+        $businessId = currentBusinessId();
+        abort_unless((int) $customer->business_id === (int) $businessId, 403);
+
+        $business = Business::query()->with('tenantSetting')->findOrFail($businessId);
+        $scoped = BranchInventory::branchesEnabled($businessId);
+        if ($scoped) {
+            $branches = app(BranchAccessService::class)->authorizedBranches($request->user(), $business);
+            $selectedId = (int) (session('active_branch_id') ?: $request->user()->current_branch_id);
+            $branch = $branches->firstWhere('id', $selectedId) ?? $branches->first();
+            abort_unless($branch, 403);
+        } else {
+            $branch = Branch::query()->where('business_id', $businessId)
+                ->orderByRaw("CASE WHEN code = 'MAIN' THEN 0 ELSE 1 END")
+                ->orderByDesc('is_active')->orderBy('id')->first();
+        }
+
+        $pending = $reader->pending($businessId, $customer->id, $scoped ? $branch->id : null);
+        if ($pending['issues']) {
+            return response()->view('credits.receipt-general-conflict', ['references' => $pending['issues']], 409)
+                ->header('Cache-Control', 'private, no-store');
+        }
+        $document = $business->tenantSetting?->receipt_format === 'document';
+
+        return response()->view('credits.receipt-general', [
+            ...$pending,
+            'business' => $business,
+            'customer' => $customer,
+            'branch' => $branch,
+            'document' => $document,
+            'logoUrl' => BusinessLogo::forPrint($business, $branch),
+            'generatedAt' => now(tenantTimezone($business)),
+        ])->header('Cache-Control', 'private, no-store');
     }
 
     public function cancelLine(Request $request, CreditReceiptLine $line): RedirectResponse
@@ -915,6 +979,13 @@ class CreditReceiptController extends Controller
     /** @return array{customer_location: array{address: string, municipality: string, department: string, display: string}, delivery: array{address_reference: string, phone: string}} */
     private function creditReceiptPrintDetails(CreditReceipt $receipt): array
     {
+        if ($receipt->issued_identity !== null) {
+            $details = $receipt->issued_identity['location'];
+            $details['display'] = CustomerPrintLocation::format($details);
+
+            return ['customer_location' => $details, 'delivery' => $details];
+        }
+
         $customerLocation = [
             'address' => trim((string) $receipt->customer_address) ?: trim((string) $receipt->customer?->address),
             'municipality' => trim((string) $receipt->customer_municipality) ?: trim((string) $receipt->customer?->municipality),
@@ -929,20 +1000,5 @@ class CreditReceiptController extends Controller
                 'phone' => trim((string) $receipt->customer_phone) ?: trim((string) $receipt->customer?->phone),
             ],
         ];
-    }
-
-    private function customerPendingBefore(CreditReceipt $receipt): float
-    {
-        return round((float) CreditReceipt::query()
-            ->where('business_id', $receipt->business_id)
-            ->where('customer_id', $receipt->customer_id)
-            ->when(BranchInventory::branchesEnabled($receipt->business_id), fn ($query) => $query->where('branch_id', $receipt->branch_id))
-            ->where('id', '!=', $receipt->id)
-            ->sum('pending_total'), 2);
-    }
-
-    private function customerPendingTotal(CreditReceipt $receipt): float
-    {
-        return round($this->customerPendingBefore($receipt) + (float) $receipt->pending_total, 2);
     }
 }

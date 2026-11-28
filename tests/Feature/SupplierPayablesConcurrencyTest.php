@@ -32,7 +32,6 @@ class SupplierPayablesConcurrencyTest extends SupplierPayablesTestCase
     public function test_competing_supplier_payments_wait_for_the_account_and_recheck_the_balance(): void
     {
         [$business, $branch, $actor, $product] = $this->tenant();
-        $this->grantPayables($actor);
         $this->enablePayables();
         $supplier = $this->supplier($business);
         $this->buy($supplier, $product, $branch, '100', 'concurrent-payable-purchase');

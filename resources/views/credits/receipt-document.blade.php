@@ -22,21 +22,21 @@
                 <h1>{{ $receipt->business->name }}</h1>
             @endif
             <div><strong>{{ $receipt->business->name }}</strong></div>
-            @if($receipt->branch)
-                <div class="muted">Sucursal: {{ $receipt->branch->name }}</div>
+            @if($issuedIdentity['branch_name'] ?? $receipt->branch)
+                <div class="muted">Sucursal: {{ $issuedIdentity['branch_name'] ?? $receipt->branch?->name }}</div>
             @endif
         </div>
         <div class="document-title">
             <h1>RECIBO DE PRODUCTOS A CRÉDITO</h1>
             <div><strong>PENDIENTE DE FACTURAR</strong></div>
             <div class="muted">{{ $number }}</div>
-            <div class="muted">{{ $receipt->created_at?->timezone(tenantTimezone($receipt->business))->format('d/m/Y H:i') }}</div>
+            <div class="muted">{{ $receipt->created_at?->timezone($issuedIdentity['timezone'] ?? tenantTimezone($receipt->business))->format('d/m/Y H:i') }}</div>
         </div>
     </header>
 
     <section class="document-info credit-customer">
-        <div><strong>Cliente:</strong> {{ $receipt->customer_name }}</div>
-        <div><strong>NIT:</strong> {{ $receipt->customer_doc_number }}</div>
+        <div><strong>Cliente:</strong> {{ $issuedIdentity['name'] ?? $receipt->customer_name }}</div>
+        <div><strong>NIT:</strong> {{ $issuedIdentity['doc_number'] ?? $receipt->customer_doc_number }}</div>
         <div><strong>Le atendió:</strong> {{ $receipt->createdBy?->name ?? 'No disponible' }}</div>
         @if(filled($customerLocation['display'] ?? null))
             <div><strong>Dirección:</strong> {{ $customerLocation['display'] }}</div>
@@ -61,7 +61,9 @@
         <tbody>
             @foreach($receipt->lines as $line)
                 <tr>
-                    <td>{{ $line->product_name }}@include('print.partials.product-identifiers', ['item' => $line, 'settings' => $receipt->business->tenantSetting])</td>
+                    <td>{{ $line->product_name }}@include('print.partials.product-identifiers', ['item' => $line, 'settings' => $receipt->business->tenantSetting, 'originalIdentifiers' => $issuedIdentity === null ? null : ['code' => $line->sku, 'barcode' => $line->issued_barcode]])
+                        @include('credits.partials.cancelled-quantity', ['quantity' => $line->qty_cancelled])
+                    </td>
                     <td class="right">{{ $line->quantity }}</td>
                     <td class="right">{{ formatMoney($line->unit_price, $receipt->business->country) }}</td>
                     <td class="right">{{ formatMoney($line->line_total, $receipt->business->country) }}</td>
@@ -71,9 +73,9 @@
     </table>
 
     <table class="totals">
-        <tr><td>Saldo anterior</td><td class="right">{{ formatMoney($previousPending, $receipt->business->country) }}</td></tr>
+        <tr><td>Saldo anterior</td><td class="right">{{ \App\Support\Credits::formatReceiptBalance($previousPending, $receipt->business->country) }}</td></tr>
         <tr><td>Total recibo</td><td class="right">{{ formatMoney($receipt->total, $receipt->business->country) }}</td></tr>
-        <tr><td><strong>Nuevo saldo</strong></td><td class="right"><strong>{{ formatMoney($newPending, $receipt->business->country) }}</strong></td></tr>
+        <tr><td><strong>Nuevo Saldo</strong></td><td class="right"><strong>{{ \App\Support\Credits::formatReceiptBalance($newPending, $receipt->business->country) }}</strong></td></tr>
     </table>
 
     @if($receipt->notes)

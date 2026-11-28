@@ -195,6 +195,22 @@ class Credits
         return 'CR-'.($number ?: '0');
     }
 
+    public static function formatReceiptBalance(?string $amount, string $country): string
+    {
+        if ($amount === null) {
+            return '—';
+        }
+
+        [$whole, $cents] = explode('.', bcadd($amount, '0', 2));
+        $formatted = preg_replace('/\B(?=(?:[0-9]{3})+(?![0-9]))/', ',', $whole).'.'.$cents;
+        $currency = Currency::forCountry($country);
+        $symbol = $currency['symbol'] ?? 'Q';
+
+        return ($currency['position'] ?? 'before') === 'after'
+            ? "{$formatted} {$symbol}"
+            : "{$symbol} {$formatted}";
+    }
+
     public static function refreshLine(CreditReceiptLine $line): CreditReceiptLine
     {
         $pending = bcsub(

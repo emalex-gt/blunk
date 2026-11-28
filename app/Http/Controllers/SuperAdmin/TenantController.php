@@ -77,6 +77,7 @@ class TenantController extends Controller
                 'credit_statement_view' => 'standard',
                 'manual_billing_control_enabled' => false,
                 'enable_credit_reservations' => false,
+                'supplier_payables_enabled' => false,
                 'reserve_stock_on_credit_reservations' => true,
                 'allow_negative_stock' => false,
                 'show_other_branches_stock_in_pos' => false,
@@ -173,6 +174,7 @@ class TenantController extends Controller
                 'credit_statement_view' => $business->tenantSetting?->credit_statement_view ?? 'standard',
                 'manual_billing_control_enabled' => $business->tenantSetting?->manual_billing_control_enabled ?? false,
                 'enable_credit_reservations' => $business->tenantSetting?->enable_credit_reservations ?? false,
+                'supplier_payables_enabled' => $business->tenantSetting?->supplier_payables_enabled ?? false,
                 'reserve_stock_on_credit_reservations' => $business->tenantSetting?->reserve_stock_on_credit_reservations ?? true,
                 'allow_negative_stock' => $business->tenantSetting?->allow_negative_stock ?? false,
                 'show_other_branches_stock_in_pos' => $business->tenantSetting?->show_other_branches_stock_in_pos ?? false,
@@ -321,6 +323,7 @@ class TenantController extends Controller
             'credit_statement_view' => ['nullable', Rule::in(['standard', 'notebook'])],
             'manual_billing_control_enabled' => ['nullable', 'boolean'],
             'enable_credit_reservations' => ['nullable', 'boolean'],
+            'supplier_payables_enabled' => ['sometimes', 'required', 'boolean'],
             'reserve_stock_on_credit_reservations' => ['nullable', 'boolean'],
             'allow_negative_stock' => ['nullable', 'boolean'],
             'show_other_branches_stock_in_pos' => ['nullable', 'boolean'],
@@ -407,6 +410,9 @@ class TenantController extends Controller
                 'manual_billing_control_enabled' => in_array('pos', $modules, true) && (bool) ($validated['manual_billing_control_enabled'] ?? false),
                 'enable_credit_reservations' => in_array('credits', $modules, true) && (bool) ($validated['enable_credit_reservations'] ?? false),
                 'reserve_stock_on_credit_reservations' => (bool) ($validated['reserve_stock_on_credit_reservations'] ?? true),
+                ...(array_key_exists('supplier_payables_enabled', $validated)
+                    ? ['supplier_payables_enabled' => (bool) $validated['supplier_payables_enabled']]
+                    : []),
                 'allow_negative_stock' => (bool) ($validated['allow_negative_stock'] ?? false),
                 'show_other_branches_stock_in_pos' => (bool) ($validated['show_other_branches_stock_in_pos'] ?? false),
                 'allow_duplicate_product_codes' => (bool) ($validated['allow_duplicate_product_codes'] ?? false),

@@ -75,7 +75,6 @@ export function PayablesLayout({ title, children }: { title: string; children: R
                     {enabled && can('view') && <Link className={actionClass} href={route('supplier-payables.index')}>Proveedores</Link>}
                     {enabled && can('view') && <Link className={actionClass} href={route('supplier-payables.payments.index')}>Historial de abonos</Link>}
                     {enabled && can('reports') && <Link className={actionClass} href={route('supplier-payables.reports.aging')}>Antigüedad de saldos</Link>}
-                    {can('configure') && <Link className={actionClass} href={route('supplier-payables.settings')}>Configuración</Link>}
                 </nav>
                 {error && <p role="alert" className="rounded-lg bg-red-50 px-4 py-2 text-sm text-red-800">{error}</p>}
                 {success && <p role="status" className="rounded-lg bg-emerald-50 px-4 py-2 text-sm text-emerald-800">{success}</p>}

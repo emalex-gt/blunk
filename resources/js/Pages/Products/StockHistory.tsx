@@ -1,7 +1,9 @@
+import InputError from '@/Components/InputError';
+import TextInput from '@/Components/TextInput';
 import AuthenticatedLayout from '@/Layouts/AuthenticatedLayout';
 import { getProductImageUrl } from '@/lib/cloudinary';
 import { formatQuantity } from '@/utils/quantity';
-import { Head, Link } from '@inertiajs/react';
+import { Head, Link, router, usePage } from '@inertiajs/react';
 import { type ReactNode, useState } from 'react';
 
 type Product = {
@@ -9,9 +11,9 @@ type Product = {
     name: string;
     code: string | null;
     barcode: string | null;
-    stock: string;
-    reserved_stock?: string;
-    available_stock?: string;
+    stock: string | null;
+    reserved_stock?: string | null;
+    available_stock?: string | null;
     branch?: { id: number; name: string } | null;
     location: string | null;
     image_url: string | null;
@@ -116,10 +118,11 @@ function formatMovementType(type: string) {
         .replace(/^./, (character) => character.toLocaleUpperCase('es'));
 }
 
-function formatDate(value: string) {
+function formatDate(value: string, timeZone?: string) {
     return new Intl.DateTimeFormat('es', {
         dateStyle: 'short',
         timeStyle: 'short',
+        timeZone,
     }).format(new Date(value));
 }
 
@@ -132,14 +135,22 @@ function cleanPaginationLabel(label: string) {
 export default function StockHistory({
     product,
     movements,
+    cutoff_date,
+    cutoff_stock,
+    timezone,
     use_product_images = true,
     can_view_reservations = false,
 }: {
     product: Product;
     movements: PaginatedMovements;
+    cutoff_date: string | null;
+    cutoff_stock: string | null;
+    timezone: string;
     use_product_images?: boolean;
     can_view_reservations?: boolean;
 }) {
+    const { errors } = usePage().props;
+    const stockHistoryUrl = route('products.stock-history', product.id);
     const [reservationDetails, setReservationDetails] = useState<ReservationDetails | null>(null);
     const [reservationLoading, setReservationLoading] = useState(false);
     const [reservationError, setReservationError] = useState<string | null>(null);
@@ -212,12 +223,16 @@ export default function StockHistory({
                             <div className="text-sm font-semibold text-gray-500">
                                 {product.branch ? `Sucursal: ${product.branch.name}` : 'Stock actual'}
                             </div>
-                            <div className="mt-1 space-y-1 text-sm font-semibold text-gray-700">
+                            {cutoff_date ? (
+                                <div className="mt-1 text-sm font-semibold text-gray-700">
+                                    {cutoff_stock === null ? 'Existencia al corte sin registro verificable' : `Existencia al corte: ${formatQuantity(cutoff_stock)}`}
+                                </div>
+                            ) : <div className="mt-1 space-y-1 text-sm font-semibold text-gray-700">
                                 <div>Existencia: {formatQuantity(product.stock)}</div>
                                 <div>Reservado: {formatQuantity(product.reserved_stock)}</div>
                                 <div>Disponible: {formatQuantity(product.available_stock ?? product.stock)}</div>
-                            </div>
-                            {can_view_reservations && Number(product.reserved_stock ?? 0) > 0 && (
+                            </div>}
+                            {!cutoff_date && can_view_reservations && Number(product.reserved_stock ?? 0) > 0 && (
                                 <button
                                     type="button"
                                     onClick={() => reservationDetails ? setReservationDetails(null) : loadReservations()}
@@ -231,13 +246,13 @@ export default function StockHistory({
                     </div>
                 </section>
 
-                {can_view_reservations && reservationError && (
+                {!cutoff_date && can_view_reservations && reservationError && (
                     <p className="mb-6 rounded-lg border border-rose-200 bg-rose-50 px-4 py-3 text-sm font-semibold text-rose-700">
                         {reservationError}
                     </p>
                 )}
 
-                {can_view_reservations && reservationDetails && (
+                {!cutoff_date && can_view_reservations && reservationDetails && (
                     <section className="mb-6 space-y-5 rounded-lg bg-white p-5 shadow">
                         <div className="flex flex-wrap items-center justify-between gap-3">
                             <div>
@@ -320,6 +335,21 @@ export default function StockHistory({
                 )}
 
                 <section className="rounded-lg bg-white p-5 shadow">
+                    <form key={cutoff_date ?? ''} className="mb-4 flex flex-wrap items-start gap-3" onSubmit={(event) => {
+                        event.preventDefault();
+                        const value = String(new FormData(event.currentTarget).get('cutoff_date') ?? '');
+                        router.get(stockHistoryUrl, value ? { cutoff_date: value } : {}, { preserveScroll: true });
+                    }}>
+                        <div>
+                            <label htmlFor="stock-cutoff-date" className="block text-sm font-semibold text-gray-700">Fecha de corte</label>
+                            <TextInput id="stock-cutoff-date" name="cutoff_date" type="date" defaultValue={cutoff_date ?? ''}
+                                aria-describedby="stock-cutoff-help" className="mt-1 block" />
+                            <p id="stock-cutoff-help" className="mt-1 text-sm text-gray-600">Muestra los movimientos realizados hasta la fecha seleccionada.</p>
+                            <InputError message={errors.cutoff_date} className="mt-1" />
+                        </div>
+                        <button type="submit" className="mt-6 rounded-md border border-gray-300 px-3 py-2 text-sm font-semibold">Aplicar</button>
+                        {cutoff_date && <Link href={stockHistoryUrl} preserveScroll className="mt-6 px-3 py-2 text-sm font-semibold text-orange-700">Limpiar</Link>}
+                    </form>
                     <div className="overflow-x-auto">
                         <table className="min-w-full divide-y divide-gray-200 text-sm">
                             <thead>
@@ -337,7 +367,7 @@ export default function StockHistory({
                                 {movements.data.map((movement) => (
                                     <tr key={movement.id}>
                                         <td className="py-3 pr-3 text-gray-700">
-                                            {formatDate(movement.created_at)}
+                                            {formatDate(movement.created_at, cutoff_date ? timezone : undefined)}
                                         </td>
                                         <td className="px-3 py-3 font-medium text-gray-900">
                                             {formatMovementType(movement.type)}

@@ -4,6 +4,7 @@ namespace Tests\Feature;
 
 use App\Models\Business;
 use App\Models\CashRegisterSession;
+use App\Models\CreditReceipt;
 use App\Models\CreditReceiptLine;
 use App\Models\CreditReceiptLineInvoice;
 use App\Models\Customer;
@@ -268,6 +269,105 @@ class CreditReservationConcurrencyTest extends TestCase
         $this->assertSame('0.0000', CreditReceiptLine::query()->sole()->qty_reserved);
     }
 
+    public function test_issued_receipt_keeps_ferrymas_amounts_after_cancellation_invoicing_and_competing_creations(): void
+    {
+        [$business, $owner, $product, $customer] = $this->tenant();
+        $lazo = $this->product($business);
+        $lazo->update(['name' => 'LAZO TRENZADO 5/16', 'code' => 'LAZO-516']);
+        $other = $this->product($business);
+        $this->reserve($owner, $product, $customer, 'receipt-before-ferrymas', price: '642.50')->assertSessionHasNoErrors();
+        DB::table('business_counters')->where('business_id', $business->id)->where('counter_key', 'credit_receipts')
+            ->update(['current_number' => 3466]);
+
+        $post = fn () => $this->actingAs($owner)->post(route('credits.receipts.store'), [
+            'idempotency_key' => 'receipt-ferrymas-original', 'customer' => $this->identity($customer),
+            'items' => [
+                ['product_id' => $lazo->id, 'quantity' => 10, 'unit_price' => '15.50'],
+                ['product_id' => $product->id, 'quantity' => 2, 'unit_price' => '10.00'],
+                ['product_id' => $other->id, 'quantity' => 1, 'unit_price' => '3992.00'],
+            ],
+        ])->assertSessionHasNoErrors();
+        $next = fn () => $this->reserve($owner, $product, $customer, 'receipt-after-ferrymas');
+        $generalUrl = route('credits.customers.print-general', $customer);
+        DB::transaction(function () use ($post, $next, $generalUrl) {
+            $post();
+            $this->onContender(fn () => $this->get($generalUrl)->assertOk()
+                ->assertSee('Saldo a la fecha: Q 1,285.00')->assertDontSee('CR-3467'));
+            // Resolving a fiscal customer holds businesses FOR UPDATE until the receipt commits.
+            $this->expectLockTimeout($next, 'businesses', '/\bfor share\b/i');
+        });
+
+        $this->onContender($next)->assertSessionHasNoErrors();
+        $receipt = CreditReceipt::query()->where('receipt_number', 3467)->sole();
+        $later = CreditReceipt::query()->where('receipt_number', 3468)->sole();
+        $this->assertSame('5452.00', $later->issued_previous_balance);
+        $this->assertSame('1285.00', $receipt->issued_previous_balance);
+        $this->assertSame('5452.00', $receipt->issued_new_balance);
+        $this->assertSame('4167.00', $receipt->total);
+        $this->get($generalUrl)->assertOk()->assertSee('Saldo a la fecha: Q 5,472.00')->assertSee('CR-3467');
+
+        $line = $receipt->lines()->where('product_id', $lazo->id)->sole();
+        $this->delete(route('credits.lines.cancel', $line), [
+            'reason' => 'Devolución completa', 'idempotency_key' => 'ferrymas-cancel-lazo',
+        ])->assertSessionHasNoErrors();
+        $this->assertSame('4012.00', $receipt->refresh()->pending_total);
+        $this->assertSame('155.00', $line->refresh()->line_total);
+        $partial = $receipt->lines()->where('product_id', $product->id)->sole();
+        $this->invoice($owner, $customer, $product, $partial)->assertSessionHasNoErrors();
+        $this->delete(route('credits.lines.cancel', $partial), [
+            'reason' => 'Devolución del restante', 'idempotency_key' => 'ferrymas-cancel-partial',
+        ])->assertSessionHasNoErrors();
+        $post();
+        $this->assertDatabaseCount('credit_receipts', 3);
+        $this->get($generalUrl)->assertOk()->assertSee('Saldo a la fecha: Q 5,297.00')->assertDontSee('LAZO TRENZADO 5/16');
+
+        $lazo->update(['name' => 'Nombre nuevo', 'sale_price' => '50.00']);
+        $print = route('credits.receipts.print', $receipt);
+        foreach (['ticket', 'document'] as $format) {
+            $business->tenantSetting()->update(['receipt_format' => $format]);
+            $this->get($print)->assertOk()->assertViewIs('credits.receipt-'.$format)
+                ->assertSee('LAZO TRENZADO 5/16')->assertDontSee('Nombre nuevo')
+                ->assertSee('Q 155.00')->assertSee('Q 4,167.00')->assertSee('Q 1,285.00')->assertSee('Q 5,452.00')
+                ->assertDontSee('Q 5,297.00')->assertSee('Producto anulado: 10 unidades')->assertSee('Producto anulado: 1 unidades')
+                ->assertSee('color: #b91c1c; font-weight: 700;', false);
+        }
+        $this->assertSame('10.0000', $line->refresh()->quantity);
+        $this->assertSame('1.0000', $partial->refresh()->qty_cancelled);
+    }
+
+    public function test_general_receipt_shows_original_prices_and_remaining_discounts_without_operational_writes(): void
+    {
+        [$business, $owner, $product, $customer] = $this->tenant();
+        TenantModule::query()->create(['business_id' => $business->id, 'module' => 'discounts', 'is_enabled' => true]);
+        $this->actingAs($owner)->post(route('credits.receipts.store'), [
+            'idempotency_key' => 'general-original-discounts', 'customer' => $this->identity($customer),
+            'discount' => ['type' => 'fixed', 'value' => '2.00'],
+            'items' => [['product_id' => $product->id, 'quantity' => 2, 'unit_price' => '15.00', 'line_discount_amount' => '4.00']],
+        ])->assertSessionHasNoErrors();
+        $discounted = CreditReceiptLine::query()->sole();
+        $this->invoice($owner, $customer, $product, $discounted, '12.00')->assertSessionHasNoErrors();
+        $this->assertSame('12.00', $discounted->refresh()->pending_total);
+
+        $this->reserve($owner, $product, $customer, 'general-different-original-price', price: '22.00')->assertSessionHasNoErrors();
+        $product->update(['sale_price' => '99.00', 'code' => 'CURRENT-CATALOG-CODE']);
+        $url = route('credits.customers.print-general', $customer);
+        $tables = ['credit_receipts', 'credit_receipt_lines', 'credit_receipt_line_invoice', 'business_counters',
+            'sales', 'cash_movements', 'stock_movements', 'fiscal_document_intents', 'product_branch_stocks'];
+        $state = fn () => array_map(fn ($table) => DB::table($table)->orderBy('id')->get()->all(), $tables);
+        $before = $state();
+        foreach (['ticket', 'document'] as $format) {
+            $business->tenantSetting()->update(['receipt_format' => $format]);
+            $this->get($url)->assertOk()->assertViewHas('document', $format === 'document')
+                ->assertSee('RECIBO GENERAL DE PRODUCTOS A CRÉDITO')->assertSee('Saldo a la fecha: Q 56.00')
+                ->assertSee('CR-1')->assertSee('Q 15.00')->assertSee('Q 3.00')->assertSee('Q 12.00')
+                ->assertSee('CR-2')->assertSee('Q 22.00')->assertSee('Q 44.00')
+                ->assertDontSee('CURRENT-CATALOG-CODE')->assertDontSee('Q 99.00')
+                ->assertDontSee('Saldo anterior')->assertDontSee('Total recibo')->assertDontSee('Nuevo Saldo')
+                ->assertDontSee('Descuento pendiente sin desglose verificable');
+        }
+        $this->assertEquals($before, $state());
+    }
+
     private function onContender(callable $operation): mixed
     {
         return DB::usingConnection(self::CONTENDER, function () use ($operation) {
@@ -278,7 +378,7 @@ class CreditReservationConcurrencyTest extends TestCase
         });
     }
 
-    private function expectLockTimeout(callable $operation, string $table = 'businesses'): void
+    private function expectLockTimeout(callable $operation, string $table = 'businesses', string $lockPattern = '/\bfor (share|update)\b/i'): void
     {
         try {
             $this->onContender($operation);
@@ -286,7 +386,7 @@ class CreditReservationConcurrencyTest extends TestCase
         } catch (QueryException $exception) {
             $this->assertSame('55P03', $exception->errorInfo[0]);
             $this->assertStringContainsString('from "'.$table.'"', strtolower($exception->getSql()));
-            $this->assertMatchesRegularExpression('/for (share|update)\b/i', $exception->getSql());
+            $this->assertMatchesRegularExpression($lockPattern, $exception->getSql());
         }
     }
 
@@ -357,21 +457,21 @@ class CreditReservationConcurrencyTest extends TestCase
             ->put(route('super-admin.tenants.update', $business), $logo === null ? $data : [...$data, 'logo' => $logo]);
     }
 
-    private function reserve(User $owner, Product $product, Customer $customer, string $key, int $quantity = 2): \Illuminate\Testing\TestResponse
+    private function reserve(User $owner, Product $product, Customer $customer, string $key, int $quantity = 2, string $price = '10.00'): \Illuminate\Testing\TestResponse
     {
         return $this->actingAs($owner)->post(route('credits.receipts.store'), [
             'idempotency_key' => $key, 'customer' => $this->identity($customer),
-            'items' => [['product_id' => $product->id, 'quantity' => $quantity, 'unit_price' => '10.00']],
+            'items' => [['product_id' => $product->id, 'quantity' => $quantity, 'unit_price' => $price]],
         ]);
     }
 
-    private function invoice(User $owner, Customer $customer, Product $product, CreditReceiptLine $line): \Illuminate\Testing\TestResponse
+    private function invoice(User $owner, Customer $customer, Product $product, CreditReceiptLine $line, string $price = '10.00'): \Illuminate\Testing\TestResponse
     {
         return $this->actingAs($owner)->post(route('sales.store'), [
             'idempotency_key' => 'invoice-concurrent-stock', 'document_type' => 'receipt',
             'customer' => $this->identity($customer),
             'items' => [['product_id' => $product->id, 'quantity' => 1, 'credit_line_id' => $line->id]],
-            'payments' => [['method' => 'cash', 'amount' => 10]],
+            'payments' => [['method' => 'cash', 'amount' => $price]],
         ]);
     }
 
