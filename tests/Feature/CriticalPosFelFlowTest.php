@@ -267,6 +267,134 @@ class CriticalPosFelFlowTest extends TestCase
         $this->assertDatabaseHas('stock_reservations', ['source_id' => $intent->id, 'quantity' => '1.1250', 'status' => 'consumed']);
     }
 
+    #[\PHPUnit\Framework\Attributes\DataProvider('ferrymasLineDiscountCases')]
+    public function test_ferrymas_pos_line_discount_preserves_manual_price_and_fel_totals(
+        ?array $generalDiscount,
+        array $expected,
+    ): void {
+        Http::preventStrayRequests();
+        [$business, $user] = $this->tenant(
+            modules: ['pos', 'cash_register', 'discounts', 'fel_gt'],
+            role: 'owner',
+            allowManualPrice: true,
+            allowInvoices: true,
+        );
+        TenantSetting::query()->where('business_id', $business->id)->update([
+            'manual_price_percentage_mode' => ManualPricePolicy::MODE_PRICE_DISCOUNT,
+            'manual_price_max_discount_percent' => 50,
+        ]);
+        $this->felSettings($business);
+        $this->setConfirmedFelBranchLocation($business);
+        $this->openCashRegister($business, $user);
+        $buyerName = 'Comprador sintético';
+        $buyerNit = '57289085';
+        $buyer = Customer::query()->create([
+            'business_id' => $business->id,
+            'name' => $buyerName,
+            'doc_type' => 'NIT',
+            'doc_number' => $buyerNit,
+            'country' => 'GT',
+            'name_locked' => true,
+            'tax_lookup_verified_at' => now(),
+            'tax_lookup_payload' => ['NIT' => $buyerNit, 'NOMBRE' => $buyerName],
+        ]);
+        $this->mockRealIntentPayload($this->successfulIntentCertification('UUID-FERRYMAS-LINE-DISCOUNT'));
+
+        $iron = $this->product($business, name: 'HIERRO GR.40 7/32', stock: 100, salePrice: 9.85);
+        // The remaining product, buyer and reasons are synthetic.
+        $synthetic = $this->product($business, name: 'Complemento sintético', salePrice: 15296.21);
+        $synthetic->update(['allow_decimal_quantity' => true]);
+
+        $this->actingAs($user)
+            ->from(route('sales.create'))
+            ->post(route('sales.store'), $this->salePayload(
+                $iron,
+                quantity: 90,
+                total: (float) $expected['invoice_total'],
+                documentType: 'invoice',
+                customer: [
+                    'id' => $buyer->id,
+                    'name' => $buyer->name,
+                    'doc_type' => $buyer->doc_type,
+                    'doc_number' => $buyer->doc_number,
+                    'country' => $buyer->country,
+                ],
+                items: [
+                    [
+                        'product' => $iron,
+                        'quantity' => 90,
+                        'price_source' => 'manual',
+                        'manual_price' => true,
+                        'unit_price' => 9.67,
+                        'line_discount_amount' => 0.56,
+                        'line_discount_reason' => 'Ajuste de prueba',
+                    ],
+                    ['product' => $synthetic, 'quantity' => '1.2500'],
+                ],
+                discount: $generalDiscount,
+            ))
+            ->assertRedirect(route('sales.create'))
+            ->assertSessionHasNoErrors();
+
+        $intent = FiscalDocumentIntent::query()->where('business_id', $business->id)->sole();
+        $sale = Sale::query()->where('business_id', $business->id)->sole();
+        $lines = $sale->items()->get()->keyBy('product_id');
+        $line = $lines->get($iron->id);
+
+        $this->assertSame(FiscalDocumentIntent::FINALIZED, $intent->status);
+        $this->assertNull($sale->quotation_id);
+        $this->assertSame('19990.56', $sale->subtotal_before_discount);
+        $this->assertSame($expected['invoice_total'], $sale->total);
+        $this->assertSame($expected['invoice_total'], (string) $sale->payments()->sole()->amount);
+        $this->assertSame('90.0000', $line->quantity);
+        $this->assertSame('9.85', $line->original_price);
+        $this->assertSame('9.67', $line->unit_price);
+        $this->assertTrue($line->manual_price);
+        $this->assertSame('870.30', $line->total_before_discount);
+        $this->assertSame('0.56', $line->line_discount_amount);
+        $this->assertSame($expected['iron_general_discount'], $line->general_discount_amount);
+        $this->assertSame($expected['iron_total'], $line->total_after_discount);
+        $this->assertSame($expected['synthetic_general_discount'], $lines->get($synthetic->id)->general_discount_amount);
+
+        $fiscalItems = collect($intent->fiscal_payload['Items'])->keyBy('Description');
+        $fiscalLine = $fiscalItems->get($iron->name);
+        $this->assertEquals(90, $fiscalLine['Qty']);
+        $this->assertSame(9.67, $fiscalLine['Price']);
+        $this->assertEquals($expected['iron_discount'], data_get($fiscalLine, 'Discounts.Discount.0.Amount'));
+        $this->assertSame($expected['iron_taxable'], data_get($fiscalLine, 'Taxes.Tax.0.TaxableAmount'));
+        $this->assertSame($expected['iron_vat'], data_get($fiscalLine, 'Taxes.Tax.0.Amount'));
+        $this->assertEquals((float) $expected['iron_total'], data_get($fiscalLine, 'Totals.TotalItem'));
+        $this->assertSame(1.25, $fiscalItems->get($synthetic->name)['Qty']);
+        $this->assertEquals((float) $expected['invoice_total'], data_get($intent->fiscal_payload, 'Totals.GrandTotal.InvoiceTotal'));
+        $this->assertSame($expected['invoice_vat'], data_get($intent->fiscal_payload, 'Totals.TotalTaxes.TotalTax.0.Amount'));
+    }
+
+    public static function ferrymasLineDiscountCases(): array
+    {
+        return [
+            'known line and sale totals' => [null, [
+                'invoice_total' => '19990.00',
+                'invoice_vat' => 2141.79,
+                'iron_general_discount' => '0.00',
+                'iron_discount' => 0.56,
+                'iron_total' => '869.74',
+                'iron_taxable' => 776.5536,
+                'iron_vat' => 93.1864,
+                'synthetic_general_discount' => '0.00',
+            ]],
+            'with a synthetic general discount' => [['type' => 'fixed', 'value' => 10, 'reason' => 'Ajuste general de prueba'], [
+                'invoice_total' => '19980.00',
+                'invoice_vat' => 2140.71,
+                'iron_general_discount' => '0.44',
+                'iron_discount' => 1,
+                'iron_total' => '869.30',
+                'iron_taxable' => 776.1607,
+                'iron_vat' => 93.1393,
+                'synthetic_general_discount' => '9.56',
+            ]],
+        ];
+    }
+
     public function test_direct_fel_sale_rejects_fractional_quantities_for_integer_products_and_precision_above_four_decimals(): void
     {
         [$business, $user] = $this->tenant(country: 'GT', modules: ['pos', 'cash_register', 'fel_gt'], allowInvoices: true);
