@@ -108,6 +108,7 @@ final class FuelMobileController extends Controller
                     && in_array('fuel:automatic', (array) $token->abilities, true),
                 ...FuelCustomerAccess::capabilities($business->id, $permissions),
                 'configured_pumps' => DB::table('fuel_pumps')->where('business_id', $business->id)->where('branch_id', $branch->id)->where('is_active', true)->exists(),
+                'terminal_pairing' => $request->isSecure() || app()->environment('local', 'testing'),
                 'payments' => false,
                 'invoicing' => false,
                 'inventory_deduction' => false,

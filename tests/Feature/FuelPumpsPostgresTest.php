@@ -13,7 +13,7 @@ use Illuminate\Database\QueryException;
 use Illuminate\Foundation\Testing\DatabaseTruncation;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
-use Symfony\Component\Process\Process;
+use Tests\Support\FuelHttpWorker;
 use Tests\TestCase;
 
 class FuelPumpsPostgresTest extends TestCase
@@ -36,6 +36,9 @@ class FuelPumpsPostgresTest extends TestCase
 
         DB::beginTransaction();
         try {
+            // Recreate the historical schema in reverse migration order inside this transaction.
+            $terminals = require database_path('migrations/2026_11_25_000006_create_fuel_terminals.php');
+            $terminals->down();
             $migration->down();
             $id = DB::table('fuel_dispenses')->insertGetId([
                 'business_id' => $business->id, 'branch_id' => $branch->id, 'fuel_product_id' => $fuel,
@@ -110,13 +113,13 @@ class FuelPumpsPostgresTest extends TestCase
         [$pump, $nozzle] = $this->equipment($business, $branch, $fuel);
         $body = $this->captureBody($fuel, $pump, $nozzle);
         $workerName = 'fuel-replay-'.Str::random(12);
-        $worker = $this->replayWorker($headers, $body, $workerName);
+        $worker = FuelHttpWorker::create('/api/fuel/v1/dispenses/manual', $headers, $body, $workerName);
 
         try {
             $id = DB::transaction(function () use ($worker, $workerName, $headers, $body, $pump, $nozzle, $fuel): int {
                 FuelPump::query()->lockForUpdate()->findOrFail($pump->id);
                 $worker->start();
-                $this->waitForRowLock($worker, $workerName);
+                FuelHttpWorker::waitForLock($worker, $workerName, 'fuel_pumps');
 
                 $id = $this->postJson('/api/fuel/v1/dispenses/manual', $body, $headers)
                     ->assertCreated()->json('data.id');
@@ -127,8 +130,7 @@ class FuelPumpsPostgresTest extends TestCase
                 return $id;
             });
 
-            $this->assertSame(0, $worker->wait(), $worker->getErrorOutput());
-            $replay = json_decode($worker->getOutput(), true, flags: JSON_THROW_ON_ERROR);
+            $replay = FuelHttpWorker::response($worker);
             $this->assertSame(200, $replay['status']);
             $this->assertTrue($replay['body']['idempotent_replay']);
             $this->assertSame($id, $replay['body']['data']['id']);
@@ -138,61 +140,6 @@ class FuelPumpsPostgresTest extends TestCase
                 $worker->stop();
             }
         }
-    }
-
-    private function replayWorker(array $headers, array $body, string $workerName): Process
-    {
-        $script = <<<'PHP'
-            require 'vendor/autoload.php';
-            $app = require 'bootstrap/app.php';
-            $kernel = $app->make(\Illuminate\Contracts\Http\Kernel::class);
-            $kernel->bootstrap();
-            [$headers, $body, $name] = json_decode(stream_get_contents(STDIN), true, flags: JSON_THROW_ON_ERROR);
-            \Illuminate\Support\Facades\DB::selectOne("SELECT set_config('application_name', ?, false)", [$name]);
-            $request = \Illuminate\Http\Request::create('/api/fuel/v1/dispenses/manual', 'POST', server: [
-                'HTTP_ACCEPT' => 'application/json',
-                'CONTENT_TYPE' => 'application/json',
-                'HTTP_AUTHORIZATION' => $headers['Authorization'],
-                'HTTP_X_BLUNK_BRANCH' => $headers['X-Blunk-Branch'],
-            ], content: json_encode($body, JSON_THROW_ON_ERROR));
-            $response = $kernel->handle($request);
-            echo json_encode(['status' => $response->getStatusCode(), 'body' => json_decode($response->getContent(), true)], JSON_THROW_ON_ERROR);
-            $kernel->terminate($request, $response);
-            PHP;
-
-        $connection = config('database.connections.pgsql');
-
-        return new Process([PHP_BINARY, '-r', $script], base_path(), [
-            'APP_ENV' => 'testing',
-            'DB_CONNECTION' => 'pgsql',
-            'DB_URL' => '',
-            'DB_HOST' => $connection['host'],
-            'DB_PORT' => $connection['port'],
-            'DB_DATABASE' => $connection['database'],
-            'DB_USERNAME' => $connection['username'],
-            'DB_PASSWORD' => $connection['password'],
-            'CACHE_STORE' => 'array',
-        ], json_encode([$headers, $body, $workerName], JSON_THROW_ON_ERROR), 15);
-    }
-
-    private function waitForRowLock(Process $worker, string $workerName): void
-    {
-        $deadline = microtime(true) + 10;
-        do {
-            DB::selectOne('SELECT pg_stat_clear_snapshot()');
-            $waiting = DB::selectOne(
-                "SELECT pid FROM pg_stat_activity WHERE application_name = ?
-                    AND wait_event_type = 'Lock' AND query LIKE '%fuel_pumps%for update%'",
-                [$workerName],
-            );
-            if ($waiting) {
-                return;
-            }
-
-            usleep(20_000);
-        } while ($worker->isRunning() && microtime(true) < $deadline);
-
-        $this->fail('The replay worker did not wait for the pump row lock. '.$worker->getErrorOutput());
     }
 
     private function station(): array

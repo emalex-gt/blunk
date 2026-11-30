@@ -130,6 +130,45 @@ Para Consumidor Final enviar `{"doc_type":"CF","dispense_id":1802}`. La selecci�
 
 La consulta fiscal es síncrona. Ante un fallo transitorio Android debe mantener la selección pendiente de validación y evitar tratar un nombre local como verificado. No se devuelven direcciones, teléfonos, credenciales ni datos crudos de Digifact.
 
+## Terminales Android
+
+Un terminal vinculado identifica el equipo y sus surtidores autorizados. La identidad del operador sigue viniendo de su token Bearer. La ingestión automática conserva su token de dispositivo y su alcance `fuel:device:{device_id}`. Las rutas de captura v1 siguen disponibles con sus credenciales anteriores.
+
+En Blunk web, `/fuel/terminals` requiere asignación explícita de `fuel.manage_terminals`. El administrador puede crear un terminal, indicar nombre y sucursal, asignar surtidores, consultar su estado, generar un código y revocar su acceso. Cambiar de sucursal revoca la credencial y obliga a asignar los surtidores de la sucursal nueva. Generar un código invalida inmediatamente la credencial y el código anteriores. Los códigos tienen 12 caracteres hexadecimales, vencen a los cinco minutos y se consumen una sola vez.
+
+En las tres rutas móviles, enviar Bearer, `X-Blunk-Branch` y `Accept: application/json`. Se exige HTTPS fuera de desarrollo y pruebas. `bootstrap.capabilities.terminal_pairing` señala que la vinculación está disponible para ese contexto y transporte.
+
+| Ruta bajo `/api/fuel/v1` | Entrada y resultado |
+| --- | --- |
+| `POST /terminals/pair` | JSON con `code`. Devuelve el terminal y su credencial de 30 días. |
+| `POST /terminals/refresh` | Cabecera `X-Blunk-Terminal` con credencial vigente, cuerpo vacío. Rota la credencial y devuelve la nueva. |
+| `GET /terminals/current` | Cabecera `X-Blunk-Terminal`. Devuelve el terminal y sus surtidores actualmente activos. |
+
+Ejemplo de vinculación
+
+```json
+{"code": "12AB34CD56EF"}
+```
+
+```json
+{
+  "data": {
+    "terminal": {
+      "id": 7,
+      "name": "Caja Central",
+      "branch_id": 4,
+      "pump_ids": [13],
+      "credential_expires_at": "2026-12-30T16:00:00+00:00"
+    },
+    "credential": "<valor opaco de 64 caracteres>"
+  }
+}
+```
+
+`current` devuelve directamente el objeto de terminal bajo `data`, sin credencial. Guardar la credencial únicamente en el almacenamiento protegido de Android. La respuesta a `pair` o `refresh` es la única ocasión en que se entrega. Al recibir una credencial nueva, sustituir la anterior. Si se pierde esa respuesta y la anterior ya no es válida, pedir un código nuevo al administrador. Laravel almacena resúmenes de los códigos y las credenciales.
+
+Un código inválido, vencido, ya usado o de otra empresa o sucursal devuelve **422** sin distinguir esas condiciones. Una credencial incorrecta, revocada, expirada o fuera del ámbito devuelve **403**. Repetir una consulta `current` es seguro. Las vinculaciones admiten hasta cinco intentos por minuto y las rotaciones hasta quince, además del límite general de Fuel autenticado.
+
 ## Errores y límites
 
 | Código | Tratamiento |
@@ -143,4 +182,4 @@ La consulta fiscal es síncrona. Ante un fallo transitorio Android debe mantener
 
 La captura guarda únicamente consumos. Conserva independientes los estados operativo, de pago y fiscal. No genera ventas, pagos, movimientos de caja o inventario ni documentos fiscales. Los métodos de pago presentes en `bootstrap` describen el catálogo comercial y no habilitan cobros.
 
-Pendientes de este contrato: vinculación de terminales, preparación comercial, efectivo, certificación fiscal y proveedores de pago.
+Pendientes de este contrato: preparación comercial, efectivo, certificación fiscal y proveedores de pago.

@@ -14,6 +14,7 @@ use App\Http\Controllers\AccountReceivableController;
 use App\Http\Controllers\CreditReceiptController;
 use App\Http\Controllers\FiscalDocumentIntentController;
 use App\Http\Controllers\FuelPumpController;
+use App\Http\Controllers\FuelTerminalController;
 use App\Http\Controllers\InventoryTransferController;
 use App\Http\Controllers\OperationDraftController;
 use App\Http\Controllers\ReportController;
@@ -171,6 +172,13 @@ Route::middleware('auth')->group(function () {
     })->name('tenant.switch');
 
     Route::middleware('tenant.active')->group(function () {
+        Route::middleware('permission:fuel.manage_terminals')->prefix('fuel/terminals')->name('fuel.terminals.')->group(function () {
+            Route::get('/', [FuelTerminalController::class, 'index'])->name('index');
+            Route::post('/', [FuelTerminalController::class, 'store'])->name('store');
+            Route::put('/{terminal}', [FuelTerminalController::class, 'update'])->whereNumber('terminal')->name('update');
+            Route::post('/{terminal}/pairing-code', [FuelTerminalController::class, 'pairingCode'])->whereNumber('terminal')->name('pairing-code');
+            Route::post('/{terminal}/revoke', [FuelTerminalController::class, 'revoke'])->whereNumber('terminal')->name('revoke');
+        });
         Route::get('/fuel/pumps', [FuelPumpController::class, 'index'])->middleware('permission:fuel.manage_pumps')->name('fuel.pumps.index');
         Route::post('/fuel/pumps', [FuelPumpController::class, 'store'])->middleware('permission:fuel.manage_pumps')->name('fuel.pumps.store');
         Route::put('/fuel/pumps/{pump}', [FuelPumpController::class, 'update'])->middleware('permission:fuel.manage_pumps')->name('fuel.pumps.update');
