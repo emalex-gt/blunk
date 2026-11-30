@@ -8,6 +8,7 @@ use App\Models\User;
 use App\Support\CheckoutPaymentMethods;
 use App\Support\FuelAccess;
 use App\Support\FuelCatalog;
+use App\Support\FuelCustomerAccess;
 use App\Support\Permissions;
 use Illuminate\Database\Query\Builder;
 use Illuminate\Database\QueryException;
@@ -89,6 +90,8 @@ final class FuelMobileController extends Controller
                 'code' => $candidate->code,
             ])->values()->all();
 
+        $permissions = Permissions::forUser($user);
+
         return response()->json([
             'api_version' => 'fuel/v1',
             'business' => ['id' => (int) $business->id, 'name' => $business->name],
@@ -99,10 +102,11 @@ final class FuelMobileController extends Controller
             'fuel_products' => FuelCatalog::available((int) $business->id, (int) $branch->id),
             'payment_methods' => CheckoutPaymentMethods::forCountry('GT'),
             'capabilities' => [
-                'manual_consumption' => Permissions::userHas($user, Permissions::FUEL_RECORD_MANUAL)
+                'manual_consumption' => in_array(Permissions::FUEL_RECORD_MANUAL, $permissions, true)
                     && in_array('fuel:manual', (array) $token->abilities, true),
-                'automatic_consumption' => Permissions::userHas($user, Permissions::FUEL_RECORD_AUTO)
+                'automatic_consumption' => in_array(Permissions::FUEL_RECORD_AUTO, $permissions, true)
                     && in_array('fuel:automatic', (array) $token->abilities, true),
+                ...FuelCustomerAccess::capabilities($business->id, $permissions),
                 'configured_pumps' => DB::table('fuel_pumps')->where('business_id', $business->id)->where('branch_id', $branch->id)->where('is_active', true)->exists(),
                 'payments' => false,
                 'invoicing' => false,

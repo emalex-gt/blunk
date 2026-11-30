@@ -133,8 +133,13 @@ class GuatemalaNitCustomerResolver
         }
     }
 
-    public static function lookupTaxData(Business $business, ?string $nit, bool $allowCache = true, bool $ignoreBadCache = true): array
-    {
+    public static function lookupTaxData(
+        Business $business,
+        ?string $nit,
+        bool $allowCache = true,
+        bool $ignoreBadCache = true,
+        bool $preserveProviderFailure = false,
+    ): array {
         $normalizedNit = self::normalize($nit);
 
         if ($normalizedNit === '' || $normalizedNit === 'CF' || ! preg_match('/^[A-Z0-9]+$/', $normalizedNit)) {
@@ -175,7 +180,7 @@ class GuatemalaNitCustomerResolver
         }
 
         try {
-            $result = DigifactClient::forBusiness($business)->lookupNit($normalizedNit);
+            $result = DigifactClient::forBusiness($business)->lookupNit($normalizedNit, strictIdentity: $preserveProviderFailure);
             $raw = $result['raw'] ?? null;
             $nitResult = self::normalize($result['nit'] ?? $normalizedNit);
             $name = trim((string) ($result['name'] ?? ''));
@@ -212,6 +217,9 @@ class GuatemalaNitCustomerResolver
                 'source' => 'digifact',
             ];
         } catch (Throwable $exception) {
+            if ($preserveProviderFailure) {
+                throw $exception;
+            }
             Log::warning('Guatemala NIT lookup failed', [
                 'business_id' => $business->id,
                 'nit' => $normalizedNit,

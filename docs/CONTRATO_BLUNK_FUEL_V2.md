@@ -95,6 +95,41 @@ Ejemplo de respuesta del registro manual nuevo
 
 El registro devuelve **201** al crear. Ante un timeout, reenviar el mismo cuerpo y UUID o el mismo dispositivo e ID de evento. Un replay idéntico devuelve **200** con el mismo ID e `idempotent_replay: true`, incluso tras un cambio de configuración. Una clave reutilizada con datos distintos devuelve **409**. La unicidad es por empresa, sucursal y origen. Las respuestas de consumos legacy contienen `pump_id: null` y `nozzle_id: null`.
 
+## Clientes e identidad fiscal
+
+Los clientes se comparten dentro de la empresa. Ambas rutas comprueban la sucursal del operador, `fuel:read`, `fuel.view`, el permiso `customers.view` y el módulo Clientes. La validación fiscal requiere además `customers.create` y el módulo FEL Guatemala. `bootstrap.capabilities.customer_search` y `customer_tax_lookup` indican si el operador puede usar cada ruta. La segunda capacidad no garantiza que el proveedor externo responda.
+
+`GET /api/fuel/v1/customers/search?q=Cliente&limit=10&after_id=40` busca por nombre, nombre comercial, contacto y documento. Acepta NIT y CUI con separadores, y teléfono en coincidencia exacta. La búsqueda requiere un término de 3 a 80 caracteres. El límite es de 1 a 25 y por defecto es 10. Usar `pagination.next_after_id` para avanzar por ID ascendente. Los clientes fusionados o sin nombre quedan fuera de la selección. Sólo se exponen los datos necesarios para identificar un resultado.
+
+```json
+{
+  "data": [{"id": 41, "name": "Cliente de ejemplo", "doc_type": "NIT", "document_hint": "••••9085", "tax_verified": true}],
+  "pagination": {"has_more": false, "next_after_id": null}
+}
+```
+
+`POST /api/fuel/v1/customers/tax-lookup` recibe un documento `NIT` o `CUI`. Laravel reutiliza una identidad verificada exacta del tenant, la caché fiscal vigente o Digifact. Si corresponde, crea o actualiza el cliente mediante la identidad fiscal única. El cliente Android debe seleccionar por `data.id`. Un nombre enviado con la petición carece de efecto sobre el nombre fiscal.
+
+```json
+{"doc_type": "NIT", "doc_number": "5728908-5"}
+```
+
+```json
+{"data": {"id": 41, "name": "Cliente de ejemplo", "doc_type": "NIT", "tax_verified": true, "doc_number": "57289085"}}
+```
+
+Para Consumidor Final enviar `{"doc_type":"CF","dispense_id":1802}`. La selección usa el consumo de la sucursal y el límite de factura CF del POS. A partir de Q 2,500.00 se exige una identidad fiscal válida. CF devuelve el ID del cliente genérico canónico y `tax_verified: false`. Esta selección no autoriza emitir una factura ni realizar una venta. La operación comercial deberá validar de nuevo su elegibilidad.
+
+| Respuesta de consulta fiscal | Significado |
+| --- | --- |
+| 200 | Cliente seleccionado, creado o verificado. El mismo documento y tipo devuelve el mismo cliente del tenant. |
+| 404 `identity_not_found` | El proveedor devolvió una consulta válida sin datos. |
+| 422 con `errors` | Documento inválido, identidad inactiva o selección CF no permitida. CF sobre el límite usa `final_consumer_not_allowed`. |
+| 503 `lookup_unavailable` | Proveedor sin configurar, inaccesible o con respuesta inválida. Puede reintentarse. |
+| 504 `lookup_timeout` | La consulta agotó su tiempo de espera. Puede reintentarse. |
+
+La consulta fiscal es síncrona. Ante un fallo transitorio Android debe mantener la selección pendiente de validación y evitar tratar un nombre local como verificado. No se devuelven direcciones, teléfonos, credenciales ni datos crudos de Digifact.
+
 ## Errores y límites
 
 | Código | Tratamiento |
@@ -108,4 +143,4 @@ El registro devuelve **201** al crear. Ante un timeout, reenviar el mismo cuerpo
 
 La captura guarda únicamente consumos. Conserva independientes los estados operativo, de pago y fiscal. No genera ventas, pagos, movimientos de caja o inventario ni documentos fiscales. Los métodos de pago presentes en `bootstrap` describen el catálogo comercial y no habilitan cobros.
 
-Pendientes de este contrato: búsqueda e identidad fiscal de clientes, vinculación de terminales, preparación comercial, efectivo, certificación fiscal y proveedores de pago.
+Pendientes de este contrato: vinculación de terminales, preparación comercial, efectivo, certificación fiscal y proveedores de pago.

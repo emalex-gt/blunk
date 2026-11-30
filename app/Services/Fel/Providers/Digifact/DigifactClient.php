@@ -169,7 +169,7 @@ class DigifactClient
         ];
     }
 
-    public function lookupNit(string $nit): array
+    public function lookupNit(string $nit, bool $strictIdentity = false): array
     {
         $this->ensureReadyForCalls();
         $receiverNit = DigifactNit::cleanReceiverNit($nit);
@@ -181,19 +181,21 @@ class DigifactClient
         $query = $this->sharedLookupQuery($receiverNit);
         $token = $this->getToken();
 
-        Log::info('Digifact NIT lookup request', [
-            'business_id' => $this->business->id,
-            'environment' => $this->settings->environment,
-            'base_url' => $this->baseUrl(),
-            'endpoint' => $this->endpoint('shared'),
-            'full_url' => $this->buildUrl($this->endpoint('shared')),
-            'method' => 'GET',
-            'query' => $query,
-            'issuer_tax_id' => $this->issuerTaxId(),
-            'username' => $this->settings->username,
-            'nit_to_lookup' => $receiverNit,
-            'has_token' => filled($token),
-        ]);
+        if (! $strictIdentity) {
+            Log::info('Digifact NIT lookup request', [
+                'business_id' => $this->business->id,
+                'environment' => $this->settings->environment,
+                'base_url' => $this->baseUrl(),
+                'endpoint' => $this->endpoint('shared'),
+                'full_url' => $this->buildUrl($this->endpoint('shared')),
+                'method' => 'GET',
+                'query' => $query,
+                'issuer_tax_id' => $this->issuerTaxId(),
+                'username' => $this->settings->username,
+                'nit_to_lookup' => $receiverNit,
+                'has_token' => filled($token),
+            ]);
+        }
 
         $started = microtime(true);
         $response = $this->authorizedRequest((int) config('digifact.lookup_timeout', 10))
@@ -205,13 +207,16 @@ class DigifactClient
                 ->get($this->buildUrl($this->endpoint('shared')), $query);
         }
 
-        Log::info('Digifact NIT lookup response', [
-            'business_id' => $this->business->id,
-            'status' => $response->status(),
-            'lookup_ms' => $this->recordTiming('lookup_ms', $started),
-            'token_source' => $this->lastTokenSource(),
-            'parsed_json' => $this->safeLogPayload($this->decodedResponse($response, false)),
-        ]);
+        $lookupMs = $this->recordTiming('lookup_ms', $started);
+        if (! $strictIdentity) {
+            Log::info('Digifact NIT lookup response', [
+                'business_id' => $this->business->id,
+                'status' => $response->status(),
+                'lookup_ms' => $lookupMs,
+                'token_source' => $this->lastTokenSource(),
+                'parsed_json' => $this->safeLogPayload($this->decodedResponse($response, false)),
+            ]);
+        }
 
         if (! $response->successful()) {
             throw new FelException('No se pudo consultar el NIT: '.($this->readableError($response) ?: 'respuesta no legible del proveedor'));
@@ -226,7 +231,25 @@ class DigifactClient
         if (! $this->lookupResponseHasData($payload)) {
             $message = $this->readableErrorFromArray($payload) ?: 'NIT no encontrado o no válido.';
 
-            throw new FelException("No se pudo consultar el NIT: {$message}");
+            $reason = ($payload['RESPONSE'] ?? null) === [] && $this->isSuccessfulBusinessResponse($payload)
+                ? FelIdentityLookupException::NOT_FOUND
+                : FelIdentityLookupException::REMOTE_FAILURE;
+            throw new FelIdentityLookupException($reason, "No se pudo consultar el NIT: {$message}");
+        }
+
+        if ($strictIdentity) {
+            $records = $payload['RESPONSE'] ?? [$payload];
+            $record = is_array($records) && count($records) === 1 ? reset($records) : null;
+            $echoedNit = is_array($record) ? (array_change_key_case($record, CASE_UPPER)['NIT'] ?? null) : null;
+
+            if (! is_array($record) || ! $this->isSuccessfulBusinessResponse($payload)
+                || ($echoedNit !== null && (! is_scalar($echoedNit)
+                    || CustomerIdentity::normalizeTaxId($echoedNit) !== $receiverNit))) {
+                throw new FelIdentityLookupException(
+                    FelIdentityLookupException::MALFORMED_RESPONSE,
+                    'Digifact devolvió una respuesta NIT inconsistente.',
+                );
+            }
         }
 
         $name = $this->extractNitName($payload);
@@ -235,11 +258,13 @@ class DigifactClient
             throw new FelException('Digifact respondio correctamente, pero no se encontro el nombre en la respuesta.');
         }
 
-        Log::info('Digifact NIT lookup success', [
-            'business_id' => $this->business->id,
-            'receiver_nit' => $receiverNit,
-            'has_name' => true,
-        ]);
+        if (! $strictIdentity) {
+            Log::info('Digifact NIT lookup success', [
+                'business_id' => $this->business->id,
+                'receiver_nit' => $receiverNit,
+                'has_name' => true,
+            ]);
+        }
 
         return [
             'nit' => $receiverNit,

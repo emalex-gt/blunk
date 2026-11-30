@@ -924,7 +924,7 @@ class SaleController extends Controller
             $shouldBlockCfLimit = $business->country === 'GT'
                 && ($data['document_type'] ?? null) === 'invoice'
                 && $isCfInvoice
-                && round($total, 2) >= 2500;
+                && round($total, 2) >= CustomerIdentity::GUATEMALA_CF_INVOICE_LIMIT;
 
             if (($data['document_type'] ?? null) === 'invoice' && ! $usesResilientFiscalIntent) {
                 Log::info('GT FEL CF limit validation before certification', [
