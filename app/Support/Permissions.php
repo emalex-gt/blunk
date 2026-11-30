@@ -16,6 +16,7 @@ class Permissions
     public const FUEL_VIEW = 'fuel.view';
     public const FUEL_RECORD_MANUAL = 'fuel.record_manual';
     public const FUEL_RECORD_AUTO = 'fuel.record_automatic';
+    public const FUEL_MANAGE_PUMPS = 'fuel.manage_pumps';
 
     public const SALES_VIEW = 'sales.view';
     public const SALES_CANCEL = 'sales.cancel';
@@ -176,6 +177,7 @@ class Permissions
             self::FUEL_VIEW => ['name' => 'Ver consumos de Blunk Fuel', 'group' => 'Fuel'],
             self::FUEL_RECORD_MANUAL => ['name' => 'Registrar consumos manuales', 'group' => 'Fuel'],
             self::FUEL_RECORD_AUTO => ['name' => 'Registrar consumos automáticos', 'group' => 'Fuel'],
+            self::FUEL_MANAGE_PUMPS => ['name' => 'Administrar surtidores y mangueras', 'group' => 'Fuel'],
             self::SALES_VIEW => ['name' => 'Ver ventas', 'group' => 'Ventas'],
             self::SALES_CANCEL => ['name' => 'Anular ventas', 'group' => 'Ventas'],
             self::SALES_PRINT => ['name' => 'Imprimir ventas', 'group' => 'Ventas'],
@@ -319,13 +321,14 @@ class Permissions
 
     public static function defaultRolePermissions(): array
     {
+        $defaultPermissions = array_values(array_diff(array_keys(self::catalog()), [self::FUEL_MANAGE_PUMPS]));
         $tenantPermissions = array_values(array_filter(
-            array_keys(self::catalog()),
+            $defaultPermissions,
             fn (string $permission) => ! str_starts_with($permission, 'super_admin.')
         ));
 
         return [
-            'super_admin' => array_keys(self::catalog()),
+            'super_admin' => $defaultPermissions,
             'owner' => $tenantPermissions,
             'admin' => array_values(array_diff($tenantPermissions, [
                 self::TENANT_SETTINGS_MANAGE,
@@ -569,12 +572,13 @@ class Permissions
             return [];
         }
 
-        if ($user->is_super_admin) {
-            return array_keys(self::catalog());
-        }
+        // Managing Fuel equipment requires an explicit assignment, including for platform admins.
+        $implicitPermissions = $user->is_super_admin
+            ? array_values(array_diff(array_keys(self::catalog()), [self::FUEL_MANAGE_PUMPS]))
+            : [];
 
         if (! Schema::hasTable('permissions') || ! Schema::hasTable('roles')) {
-            return [];
+            return $implicitPermissions;
         }
 
         $rolePermissions = $user->roles()
@@ -591,6 +595,14 @@ class Permissions
             ->unique()
             ->values()
             ->all();
+
+        if ($user->is_super_admin) {
+            if (in_array(self::FUEL_MANAGE_PUMPS, $permissions, true)) {
+                $implicitPermissions[] = self::FUEL_MANAGE_PUMPS;
+            }
+
+            return $implicitPermissions;
+        }
 
         return $permissions;
     }

@@ -13,6 +13,7 @@ use App\Http\Controllers\CashRegisterController;
 use App\Http\Controllers\AccountReceivableController;
 use App\Http\Controllers\CreditReceiptController;
 use App\Http\Controllers\FiscalDocumentIntentController;
+use App\Http\Controllers\FuelPumpController;
 use App\Http\Controllers\InventoryTransferController;
 use App\Http\Controllers\OperationDraftController;
 use App\Http\Controllers\ReportController;
@@ -170,6 +171,11 @@ Route::middleware('auth')->group(function () {
     })->name('tenant.switch');
 
     Route::middleware('tenant.active')->group(function () {
+        Route::get('/fuel/pumps', [FuelPumpController::class, 'index'])->middleware('permission:fuel.manage_pumps')->name('fuel.pumps.index');
+        Route::post('/fuel/pumps', [FuelPumpController::class, 'store'])->middleware('permission:fuel.manage_pumps')->name('fuel.pumps.store');
+        Route::put('/fuel/pumps/{pump}', [FuelPumpController::class, 'update'])->middleware('permission:fuel.manage_pumps')->name('fuel.pumps.update');
+        Route::post('/fuel/pumps/{pump}/nozzles', [FuelPumpController::class, 'storeNozzle'])->middleware('permission:fuel.manage_pumps')->name('fuel.pumps.nozzles.store');
+        Route::put('/fuel/pumps/{pump}/nozzles/{nozzle}', [FuelPumpController::class, 'updateNozzle'])->middleware('permission:fuel.manage_pumps')->name('fuel.pumps.nozzles.update');
         Route::get('/operation-drafts', [OperationDraftController::class, 'index'])->name('operation-drafts.index');
         Route::get('/operation-drafts/pending-pos-fiscal-operations', [OperationDraftController::class, 'pendingPosFiscalOperations'])
             ->middleware(['module:pos', 'permission:pos.view'])
