@@ -157,7 +157,8 @@ class GuatemalaNitCustomerResolver
                 ->first();
 
             if ($cache && $cache->last_lookup_at?->greaterThanOrEqualTo(now()->subDays(30))) {
-                if (self::lookupHasMojibake($cache->name, $cache->raw_response)) {
+                $clean = ! self::lookupHasMojibake($cache->name, $cache->raw_response);
+                if (! $clean && ! $preserveProviderFailure) {
                     if ($ignoreBadCache) {
                         Log::warning('Ignoring mojibake NIT lookup cache', [
                             'business_id' => $business->id,
@@ -168,7 +169,11 @@ class GuatemalaNitCustomerResolver
                             'nit' => 'No se pudo obtener un nombre fiscal limpio para este NIT. La fuente de validación devolvió datos con caracteres inválidos.',
                         ]);
                     }
-                } else {
+                }
+
+                $raw = $cache->raw_response;
+                if ($clean && (! $preserveProviderFailure || ($cache->provider === 'digifact' && is_array($raw)
+                    && DigifactClient::verifiedNitName($raw, $normalizedNit) === trim((string) $cache->name)))) {
                     return [
                         'nit' => $cache->doc_number,
                         'name' => $cache->name,

@@ -128,6 +128,8 @@ Para Consumidor Final enviar `{"doc_type":"CF","dispense_id":1802}`. La selecci�
 | 503 `lookup_unavailable` | Proveedor sin configurar, inaccesible o con respuesta inválida. Puede reintentarse. |
 | 504 `lookup_timeout` | La consulta agotó su tiempo de espera. Puede reintentarse. |
 
+Para verificar un NIT nuevo o todavía no verificado, Laravel exige que Digifact devuelva el NIT solicitado y su nombre en un único registro. Si la caché contiene evidencia insuficiente o inconsistente, Laravel vuelve a consultar. Una respuesta ambigua del proveedor devuelve **503** con `lookup_unavailable`. [Referencia de consulta NIT de Digifact](https://documentacion.digifact.com/gt/api).
+
 La consulta fiscal es síncrona. Ante un fallo transitorio Android debe mantener la selección pendiente de validación y evitar tratar un nombre local como verificado. No se devuelven direcciones, teléfonos, credenciales ni datos crudos de Digifact.
 
 ## Terminales Android

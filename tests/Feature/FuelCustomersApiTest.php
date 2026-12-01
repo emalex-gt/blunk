@@ -5,11 +5,13 @@ namespace Tests\Feature;
 use App\Models\Branch;
 use App\Models\Business;
 use App\Models\Customer;
+use App\Models\CustomerTaxLookup;
 use App\Models\Product;
 use App\Models\TenantFelPhrase;
 use App\Models\TenantFelSetting;
 use App\Models\TenantModule;
 use App\Models\User;
+use App\Support\GuatemalaNitCustomerResolver;
 use App\Support\Permissions;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\DB;
@@ -112,6 +114,79 @@ class FuelCustomersApiTest extends TestCase
         $this->assertDatabaseCount('customers', 1);
     }
 
+    public function test_fuel_rechecks_inconsistent_cache_without_changing_legacy_cache_behavior(): void
+    {
+        $this->provider();
+        $cache = $this->nitCache('Nombre cacheado', [
+            'RESPONSE' => [['NIT' => '1234567', 'NOMBRE' => 'Nombre cacheado']],
+        ]);
+        Http::fake(['*' => Http::response(['RESPONSE' => [['NIT' => self::NIT, 'NOMBRE' => 'Nombre oficial']]])]);
+
+        $this->assertSame('cache', GuatemalaNitCustomerResolver::lookupTaxData($this->business, self::NIT)['source']);
+        Http::assertNothingSent();
+
+        $this->postJson(self::API.'/customers/tax-lookup', ['doc_type' => 'NIT', 'doc_number' => self::NIT])
+            ->assertOk()->assertJsonPath('data.name', 'Nombre oficial')->assertJsonPath('data.tax_verified', true);
+        Http::assertSentCount(1);
+        $this->assertSame('Nombre oficial', $cache->fresh()->name);
+    }
+
+    public function test_cache_without_evidence_or_with_a_different_name_cannot_verify_a_customer(): void
+    {
+        $this->provider();
+        $cache = $this->nitCache('Nombre cacheado', null);
+        Http::fake(['*' => Http::response([], 503)]);
+        $body = ['doc_type' => 'NIT', 'doc_number' => self::NIT];
+
+        $this->postJson(self::API.'/customers/tax-lookup', $body)->assertStatus(503)
+            ->assertJsonPath('reason_code', 'lookup_unavailable');
+
+        $cache->update(['raw_response' => ['RESPONSE' => [['NIT' => self::NIT, 'NOMBRE' => 'Otro nombre']]]]);
+        $this->postJson(self::API.'/customers/tax-lookup', $body)->assertStatus(503)
+            ->assertJsonPath('reason_code', 'lookup_unavailable');
+
+        $cache->update(['raw_response' => 'Respuesta no estructurada']);
+        $this->postJson(self::API.'/customers/tax-lookup', $body)->assertStatus(503)
+            ->assertJsonPath('reason_code', 'lookup_unavailable');
+
+        Http::assertSentCount(3);
+        $this->assertDatabaseCount('customers', 0);
+    }
+
+    public function test_fuel_reuses_a_coherent_digifact_cache_without_a_provider_request(): void
+    {
+        Http::fake();
+        $this->nitCache('Nombre oficial', ['RESPONSE' => [['NIT' => '5728908-5', 'NOMBRE' => 'Nombre oficial']]]);
+
+        $this->postJson(self::API.'/customers/tax-lookup', ['doc_type' => 'NIT', 'doc_number' => self::NIT])
+            ->assertOk()->assertJsonPath('data.name', 'Nombre oficial')->assertJsonPath('data.tax_verified', true);
+        Http::assertNothingSent();
+        $this->assertDatabaseCount('customers', 1);
+    }
+
+    public function test_ambiguous_provider_rows_do_not_verify_a_nit_or_populate_the_cache(): void
+    {
+        $this->provider();
+        Http::fakeSequence()
+            ->push(['RESPONSE' => [['NOMBRE' => 'Nombre sin NIT']]])
+            ->push(['RESPONSE' => [['NIT' => self::NIT]], 'NOMBRE' => 'Nombre fuera de la fila'])
+            ->push(['RESPONSE' => [
+                ['NIT' => self::NIT, 'NOMBRE' => 'Nombre A'],
+                ['NIT' => self::NIT, 'NOMBRE' => 'Nombre B'],
+            ]])
+            ->push(['RESPONSE' => [['NIT' => self::NIT, 'nit' => '1234567', 'NOMBRE' => 'Identificadores en conflicto']]]);
+        $body = ['doc_type' => 'NIT', 'doc_number' => self::NIT];
+
+        for ($i = 0; $i < 4; $i++) {
+            $this->postJson(self::API.'/customers/tax-lookup', $body)->assertStatus(503)
+                ->assertJsonPath('reason_code', 'lookup_unavailable');
+        }
+
+        Http::assertSentCount(4);
+        $this->assertDatabaseCount('customers', 0);
+        $this->assertDatabaseCount('customer_tax_lookups', 0);
+    }
+
     public function test_cui_revalidation_updates_the_existing_customer_with_provider_data_only(): void
     {
         $this->provider();
@@ -212,6 +287,15 @@ class FuelCustomersApiTest extends TestCase
         ]);
 
         return ['Authorization' => 'Bearer '.$token->plainTextToken, 'X-Blunk-Branch' => (string) $branch->id];
+    }
+
+    private function nitCache(string $name, ?array $raw): CustomerTaxLookup
+    {
+        return CustomerTaxLookup::query()->create([
+            'business_id' => $this->business->id, 'country' => 'GT', 'doc_type' => 'NIT',
+            'doc_number' => self::NIT, 'name' => $name, 'provider' => 'digifact',
+            'raw_response' => $raw, 'last_lookup_at' => now(),
+        ]);
     }
 
     private function provider(): void
