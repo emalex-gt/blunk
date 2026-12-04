@@ -162,10 +162,55 @@ class SystemRolePermissionPersistenceTest extends TestCase
             Permissions::assignDirectPermissions($owner, $reserved);
             $this->assertTrue(Permissions::userHas($owner, $operational));
             $this->assertTrue(Permissions::userHas($owner, 'supplier_payables.pay'));
+            $this->assertTrue(Permissions::userHas($owner, Permissions::MANUAL_BILLING_OPEN));
+            $this->assertTrue(Permissions::userHas($owner, Permissions::ROUTES_REPORTS_SAP_VIEW));
             $this->assertSame([], array_values(array_intersect($reserved, Permissions::forUser($owner))));
         }
         $this->assertFalse(Permissions::userHas($admin, $operational));
         $this->assertFalse(Permissions::userHas($custom, $operational));
+        $this->assertFalse(Permissions::userHas($custom, Permissions::MANUAL_BILLING_OPEN));
+        $this->assertFalse(Permissions::userHas($custom, Permissions::FUEL_MANAGE_PUMPS));
+        $this->assertFalse(Permissions::userHas($custom, Permissions::FUEL_MANAGE_TERMINALS));
+    }
+
+    public function test_fuel_administration_requires_explicit_grants_for_global_owner_and_super_admin_after_sync(): void
+    {
+        $pumps = Permissions::FUEL_MANAGE_PUMPS;
+        $terminals = Permissions::FUEL_MANAGE_TERMINALS;
+        $fuel = [$pumps, $terminals];
+        $owner = User::factory()->create(['business_id' => $this->business()->id, 'is_super_admin' => false]);
+        $superAdmin = User::factory()->create(['is_super_admin' => true]);
+        Permissions::assignRole($owner, 'owner');
+        Permissions::assignRole($superAdmin, 'super_admin');
+        $ownerRole = $owner->roles()->sole();
+        $superAdminRole = $superAdmin->roles()->sole();
+
+        foreach (Permissions::defaultRolePermissions() as $defaults) {
+            $this->assertSame([], array_intersect($fuel, $defaults));
+        }
+        Permissions::syncDefaults();
+        foreach ([$owner, $superAdmin] as $user) {
+            $this->assertSame([], array_intersect($fuel, Permissions::forUser($user)));
+        }
+
+        $ownerRole->permissions()->attach(Permission::query()->where('key', $pumps)->sole()->id);
+        $superAdminRole->permissions()->attach(Permission::query()->where('key', $terminals)->sole()->id);
+        $this->assertTrue(Permissions::userHas($owner, $pumps));
+        $this->assertFalse(Permissions::userHas($owner, $terminals));
+        $this->assertTrue(Permissions::userHas($superAdmin, $terminals));
+        $this->assertFalse(Permissions::userHas($superAdmin, $pumps));
+
+        Permissions::assignDirectPermissions($owner, [$terminals]);
+        Permissions::assignDirectPermissions($superAdmin, [$pumps]);
+        Permissions::syncDefaults();
+        Permissions::syncDefaults();
+
+        $this->assertSame([$pumps], $ownerRole->permissions()->whereIn('permissions.key', $fuel)->pluck('permissions.key')->all());
+        $this->assertSame([$terminals], $superAdminRole->permissions()->whereIn('permissions.key', $fuel)->pluck('permissions.key')->all());
+        foreach ([$owner, $superAdmin] as $user) {
+            $this->assertContains($pumps, Permissions::forUser($user));
+            $this->assertContains($terminals, Permissions::forUser($user));
+        }
     }
 
     public function test_permission_seeder_restores_operational_permissions_to_the_existing_global_owner(): void

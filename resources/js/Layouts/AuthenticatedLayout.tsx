@@ -102,6 +102,8 @@ export default function Authenticated({
         hasModule('inventory') && can('inventory.view') ? { label: t('nav.stock'), href: route('stock.index'), active: route().current('stock.*') } : null,
         hasModule('branches') && can('inventory.transfers.view') ? { label: 'Traslados', href: route('inventory.transfers.index'), active: route().current('inventory.transfers.*') } : null,
         hasModule('cash_register') && can('cash_register.view') ? { label: 'Caja', href: route('cash-register.index'), active: route().current('cash-register.*') } : null,
+        permissions.includes('fuel.manage_terminals') ? { label: 'Terminales Fuel', href: route('fuel.terminals.index'), active: route().current('fuel.terminals.*') } : null,
+        permissions.includes('fuel.manage_pumps') ? { label: 'Surtidores Fuel', href: route('fuel.pumps.index'), active: route().current('fuel.pumps.*') } : null,
         hasModule('routes') && can('routes.work') ? { label: 'Mis rutas', href: route('routes.mobile.zones'), active: route().current('routes.mobile.*') } : null,
         hasModule('routes') && can('routes.manage') ? { label: 'Rutas', href: route('routes.zones.index'), active: route().current('routes.zones.*') } : null,
         hasModule('routes') && can('routes.pre_sales.admin_view') ? { label: 'Operación de rutas', href: route('routes.global-operations.index'), active: route().current('routes.global-operations.*') } : null,

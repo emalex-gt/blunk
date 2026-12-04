@@ -21,6 +21,8 @@ use Throwable;
 
 class DigifactClient
 {
+    private const NIT_NAME_FIELDS = ['Nombre', 'nombre', 'NOMBRE', 'name', 'RAZON_SOCIAL', 'razon_social', 'RazonSocial', 'NombreCompleto'];
+
     private string $lastTokenSource = 'unknown';
     private array $timings = [];
     private int $tokenRequestCount = 0;
@@ -169,7 +171,7 @@ class DigifactClient
         ];
     }
 
-    public function lookupNit(string $nit): array
+    public function lookupNit(string $nit, bool $strictIdentity = false): array
     {
         $this->ensureReadyForCalls();
         $receiverNit = DigifactNit::cleanReceiverNit($nit);
@@ -181,19 +183,21 @@ class DigifactClient
         $query = $this->sharedLookupQuery($receiverNit);
         $token = $this->getToken();
 
-        Log::info('Digifact NIT lookup request', [
-            'business_id' => $this->business->id,
-            'environment' => $this->settings->environment,
-            'base_url' => $this->baseUrl(),
-            'endpoint' => $this->endpoint('shared'),
-            'full_url' => $this->buildUrl($this->endpoint('shared')),
-            'method' => 'GET',
-            'query' => $query,
-            'issuer_tax_id' => $this->issuerTaxId(),
-            'username' => $this->settings->username,
-            'nit_to_lookup' => $receiverNit,
-            'has_token' => filled($token),
-        ]);
+        if (! $strictIdentity) {
+            Log::info('Digifact NIT lookup request', [
+                'business_id' => $this->business->id,
+                'environment' => $this->settings->environment,
+                'base_url' => $this->baseUrl(),
+                'endpoint' => $this->endpoint('shared'),
+                'full_url' => $this->buildUrl($this->endpoint('shared')),
+                'method' => 'GET',
+                'query' => $query,
+                'issuer_tax_id' => $this->issuerTaxId(),
+                'username' => $this->settings->username,
+                'nit_to_lookup' => $receiverNit,
+                'has_token' => filled($token),
+            ]);
+        }
 
         $started = microtime(true);
         $response = $this->authorizedRequest((int) config('digifact.lookup_timeout', 10))
@@ -205,13 +209,16 @@ class DigifactClient
                 ->get($this->buildUrl($this->endpoint('shared')), $query);
         }
 
-        Log::info('Digifact NIT lookup response', [
-            'business_id' => $this->business->id,
-            'status' => $response->status(),
-            'lookup_ms' => $this->recordTiming('lookup_ms', $started),
-            'token_source' => $this->lastTokenSource(),
-            'parsed_json' => $this->safeLogPayload($this->decodedResponse($response, false)),
-        ]);
+        $lookupMs = $this->recordTiming('lookup_ms', $started);
+        if (! $strictIdentity) {
+            Log::info('Digifact NIT lookup response', [
+                'business_id' => $this->business->id,
+                'status' => $response->status(),
+                'lookup_ms' => $lookupMs,
+                'token_source' => $this->lastTokenSource(),
+                'parsed_json' => $this->safeLogPayload($this->decodedResponse($response, false)),
+            ]);
+        }
 
         if (! $response->successful()) {
             throw new FelException('No se pudo consultar el NIT: '.($this->readableError($response) ?: 'respuesta no legible del proveedor'));
@@ -226,20 +233,34 @@ class DigifactClient
         if (! $this->lookupResponseHasData($payload)) {
             $message = $this->readableErrorFromArray($payload) ?: 'NIT no encontrado o no válido.';
 
-            throw new FelException("No se pudo consultar el NIT: {$message}");
+            $reason = ($payload['RESPONSE'] ?? null) === [] && self::isSuccessfulBusinessResponse($payload)
+                ? FelIdentityLookupException::NOT_FOUND
+                : FelIdentityLookupException::REMOTE_FAILURE;
+            throw new FelIdentityLookupException($reason, "No se pudo consultar el NIT: {$message}");
         }
 
-        $name = $this->extractNitName($payload);
+        $name = $strictIdentity
+            ? self::verifiedNitName($payload, $receiverNit)
+            : $this->extractNitName($payload);
+
+        if ($strictIdentity && $name === null) {
+            throw new FelIdentityLookupException(
+                FelIdentityLookupException::MALFORMED_RESPONSE,
+                'Digifact devolvió una respuesta NIT inconsistente.',
+            );
+        }
 
         if (! $name) {
             throw new FelException('Digifact respondio correctamente, pero no se encontro el nombre en la respuesta.');
         }
 
-        Log::info('Digifact NIT lookup success', [
-            'business_id' => $this->business->id,
-            'receiver_nit' => $receiverNit,
-            'has_name' => true,
-        ]);
+        if (! $strictIdentity) {
+            Log::info('Digifact NIT lookup success', [
+                'business_id' => $this->business->id,
+                'receiver_nit' => $receiverNit,
+                'has_name' => true,
+            ]);
+        }
 
         return [
             'nit' => $receiverNit,
@@ -324,7 +345,7 @@ class DigifactClient
             );
         }
 
-        if (! $this->isSuccessfulBusinessResponse($payload)) {
+        if (! self::isSuccessfulBusinessResponse($payload)) {
             throw new FelIdentityLookupException(
                 FelIdentityLookupException::REMOTE_FAILURE,
                 'Digifact rechazó la consulta CUI: '.($this->readableErrorFromArray($payload) ?: 'respuesta no legible del proveedor'),
@@ -779,7 +800,7 @@ class DigifactClient
             throw new FelException('La respuesta de Digifact no es valida.');
         }
 
-        if (! $this->isSuccessfulBusinessResponse($data)) {
+        if (! self::isSuccessfulBusinessResponse($data)) {
             throw new FelProviderRejectedException(
                 $this->readableErrorFromArray($data) ?: 'Digifact rechazo la solicitud.',
                 responsePayload: $data,
@@ -1119,6 +1140,44 @@ class DigifactClient
             && (string) ($result['Codigo'] ?? '') === '1';
     }
 
+    public static function verifiedNitName(array $payload, string $expectedNit): ?string
+    {
+        if (! self::isSuccessfulBusinessResponse($payload)) {
+            return null;
+        }
+
+        $record = $payload;
+        if (array_key_exists('RESPONSE', $payload)) {
+            $records = $payload['RESPONSE'];
+            if (! is_array($records) || count($records) !== 1 || ! is_array($records[0] ?? null)) {
+                return null;
+            }
+            $record = $records[0];
+        }
+
+        // The returned identity and name must come from the same record.
+        $matchedNit = false;
+        $name = null;
+        foreach ($record as $field => $value) {
+            if (strtoupper((string) $field) === 'NIT') {
+                if ((! is_string($value) && ! is_int($value)) || CustomerIdentity::normalizeTaxId($value) !== $expectedNit) {
+                    return null;
+                }
+                $matchedNit = true;
+            }
+
+            if (in_array($field, self::NIT_NAME_FIELDS, true) && is_string($value) && trim($value) !== '') {
+                $candidate = trim($value);
+                if ($name !== null && $name !== $candidate) {
+                    return null;
+                }
+                $name = $candidate;
+            }
+        }
+
+        return $matchedNit && $name ? $name : null;
+    }
+
     private function extractNitName(array $payload): ?string
     {
         if (isset($payload['RESPONSE']) && is_array($payload['RESPONSE'])) {
@@ -1142,7 +1201,7 @@ class DigifactClient
                 }
             }
 
-            if (in_array((string) $key, ['Nombre', 'nombre', 'NOMBRE', 'name', 'RAZON_SOCIAL', 'razon_social', 'RazonSocial', 'NombreCompleto', 'ResponseData1', 'ResponseDATA1', 'RESPONSE_DATA1'], true)
+            if (in_array((string) $key, [...self::NIT_NAME_FIELDS, 'ResponseData1', 'ResponseDATA1', 'RESPONSE_DATA1'], true)
                 && filled($rawValue)
                 && is_scalar($rawValue)
             ) {
@@ -1157,9 +1216,9 @@ class DigifactClient
         return null;
     }
 
-    private function isSuccessfulBusinessResponse(array $payload): bool
+    private static function isSuccessfulBusinessResponse(array $payload): bool
     {
-        $code = $this->businessResponseCode($payload);
+        $code = self::businessResponseCode($payload);
 
         return $code === null || in_array($code, ['1', '200'], true);
     }
@@ -1171,14 +1230,14 @@ class DigifactClient
      */
     private function hasExplicitCertificationRejection(array $payload): bool
     {
-        $code = $this->businessResponseCode($payload);
+        $code = self::businessResponseCode($payload);
 
         return $code !== null
             && ! in_array($code, ['1', '200'], true)
             && filled($this->readableErrorFromArray($payload));
     }
 
-    private function businessResponseCode(array $payload): ?string
+    private static function businessResponseCode(array $payload): ?string
     {
         foreach (['Codigo', 'codigo', 'Code', 'code'] as $key) {
             $value = $payload[$key] ?? null;

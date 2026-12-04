@@ -8,6 +8,8 @@ final class CustomerIdentity
     public const CUI = 'CUI';
     public const CF = 'CF';
 
+    public const GUATEMALA_CF_INVOICE_LIMIT = '2500.00';
+
     public static function normalizeGuatemalaDocType(mixed $value): ?string
     {
         $normalized = mb_strtoupper(trim((string) $value));

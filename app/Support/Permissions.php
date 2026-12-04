@@ -28,6 +28,10 @@ class Permissions
     public const FUEL_VIEW = 'fuel.view';
     public const FUEL_RECORD_MANUAL = 'fuel.record_manual';
     public const FUEL_RECORD_AUTO = 'fuel.record_automatic';
+    public const FUEL_MANAGE_PUMPS = 'fuel.manage_pumps';
+    public const FUEL_MANAGE_TERMINALS = 'fuel.manage_terminals';
+
+    private const EXPLICIT_ASSIGNMENT_PERMISSIONS = [self::FUEL_MANAGE_PUMPS, self::FUEL_MANAGE_TERMINALS];
 
     public const SALES_VIEW = 'sales.view';
     public const SALES_CANCEL = 'sales.cancel';
@@ -199,6 +203,8 @@ class Permissions
             self::FUEL_VIEW => ['name' => 'Ver consumos de Blunk Fuel', 'group' => 'Fuel'],
             self::FUEL_RECORD_MANUAL => ['name' => 'Registrar consumos manuales', 'group' => 'Fuel'],
             self::FUEL_RECORD_AUTO => ['name' => 'Registrar consumos automáticos', 'group' => 'Fuel'],
+            self::FUEL_MANAGE_PUMPS => ['name' => 'Administrar surtidores y mangueras', 'group' => 'Fuel'],
+            self::FUEL_MANAGE_TERMINALS => ['name' => 'Administrar terminales de Blunk Fuel', 'group' => 'Fuel'],
             self::SALES_VIEW => ['name' => 'Ver ventas', 'group' => 'Ventas'],
             self::SALES_CANCEL => ['name' => 'Anular ventas', 'group' => 'Ventas'],
             self::SALES_PRINT => ['name' => 'Imprimir ventas', 'group' => 'Ventas'],
@@ -378,8 +384,9 @@ class Permissions
     public static function defaultRolePermissions(): array
     {
         $catalog = self::catalog();
+        $defaultPermissions = array_diff(array_keys($catalog), self::EXPLICIT_ASSIGNMENT_PERMISSIONS);
         $ownerPermissions = array_values(array_filter(
-            array_keys($catalog),
+            $defaultPermissions,
             fn (string $permission) => self::isTenantOperational($permission, $catalog),
         ));
         $tenantPermissions = array_values(array_filter(
@@ -389,7 +396,7 @@ class Permissions
         ));
 
         return [
-            'super_admin' => array_values(array_diff(array_keys(self::catalog()), array_keys(self::SUPPLIER_PAYABLES))),
+            'super_admin' => array_values(array_diff($defaultPermissions, array_keys(self::SUPPLIER_PAYABLES))),
             'owner' => $ownerPermissions,
             'admin' => array_values(array_diff($tenantPermissions, [
                 self::MANUAL_BILLING_OPEN,
@@ -561,7 +568,11 @@ class Permissions
 
             if ($key === 'owner') {
                 if ($role->is_system) {
-                    $role->permissions()->sync(array_map(fn (string $permission) => $permissionIds[$permission], $permissions));
+                    $defaultIds = array_map(fn (string $permission) => $permissionIds[$permission], $permissions);
+                    $explicitIds = array_map(fn (string $permission) => $permissionIds[$permission], self::EXPLICIT_ASSIGNMENT_PERMISSIONS);
+                    // Reconcile owner defaults without touching explicitly assigned Fuel permissions.
+                    $role->permissions()->wherePivotNotIn('permission_id', [...$defaultIds, ...$explicitIds])->detach();
+                    $role->permissions()->syncWithoutDetaching($defaultIds);
                 }
 
                 continue;
@@ -666,12 +677,13 @@ class Permissions
             return [];
         }
 
-        if ($user->is_super_admin) {
-            return array_keys(self::catalog());
-        }
+        // Managing Fuel equipment requires an explicit assignment, including for platform admins.
+        $implicitPermissions = $user->is_super_admin
+            ? array_values(array_diff(array_keys(self::catalog()), self::EXPLICIT_ASSIGNMENT_PERMISSIONS))
+            : [];
 
         if (! Schema::hasTable('permissions') || ! Schema::hasTable('roles')) {
-            return [];
+            return $implicitPermissions;
         }
 
         $roles = $user->roles()
@@ -686,8 +698,12 @@ class Permissions
         $permissions = $rolePermissions->merge($directPermissions);
         if ($roles->contains(fn (Role $role) => $role->is_system && $role->business_id === null && $role->key === 'owner')) {
             $catalog = self::catalog();
-            $permissions = $permissions->merge(array_keys($catalog))
+            $permissions = $permissions->merge(array_diff(array_keys($catalog), self::EXPLICIT_ASSIGNMENT_PERMISSIONS))
                 ->filter(fn (string $permission) => self::isTenantOperational($permission, $catalog));
+        }
+
+        if ($user->is_super_admin) {
+            return [...$implicitPermissions, ...$permissions->intersect(self::EXPLICIT_ASSIGNMENT_PERMISSIONS)->unique()->values()->all()];
         }
 
         return $permissions->unique()->values()->all();

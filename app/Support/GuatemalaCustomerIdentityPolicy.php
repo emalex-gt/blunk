@@ -19,8 +19,13 @@ class GuatemalaCustomerIdentityPolicy
     /**
      * @return array{doc_type: string, doc_number: string, name: ?string, tax_lookup_verified_at: mixed, tax_lookup_payload: ?array}
      */
-    public function resolve(Business $business, mixed $submittedType, mixed $submittedNumber, ?Customer $existing = null): array
-    {
+    public function resolve(
+        Business $business,
+        mixed $submittedType,
+        mixed $submittedNumber,
+        ?Customer $existing = null,
+        bool $preserveProviderFailure = false,
+    ): array {
         if (strtoupper((string) $business->country) !== 'GT') {
             throw ValidationException::withMessages([
                 'doc_type' => 'La validación de identidad fiscal Guatemala está disponible solo para negocios de Guatemala.',
@@ -74,10 +79,15 @@ class GuatemalaCustomerIdentityPolicy
 
         try {
             $lookup = match ($docType) {
-                CustomerIdentity::NIT => GuatemalaNitCustomerResolver::lookupTaxData($business, $docNumber),
+                CustomerIdentity::NIT => GuatemalaNitCustomerResolver::lookupTaxData(
+                    $business, $docNumber, preserveProviderFailure: $preserveProviderFailure,
+                ),
                 CustomerIdentity::CUI => GuatemalaCuiCustomerResolver::lookupTaxData($business, $docNumber),
             };
         } catch (FelIdentityLookupException $exception) {
+            if ($preserveProviderFailure) {
+                throw $exception;
+            }
             throw ValidationException::withMessages([
                 'doc_number' => $exception->getMessage(),
             ]);
@@ -90,6 +100,9 @@ class GuatemalaCustomerIdentityPolicy
 
             throw ValidationException::withMessages(['doc_number' => $message]);
         } catch (Throwable $exception) {
+            if ($preserveProviderFailure) {
+                throw $exception;
+            }
             throw ValidationException::withMessages([
                 'doc_number' => $docType === CustomerIdentity::CUI
                     ? 'No se pudo validar el CUI. Inténtalo nuevamente.'
@@ -116,7 +129,7 @@ class GuatemalaCustomerIdentityPolicy
         ];
     }
 
-    private function isExactVerifiedIdentity(Business $business, ?Customer $customer, string $docType, string $docNumber): bool
+    public function isExactVerifiedIdentity(Business $business, ?Customer $customer, string $docType, string $docNumber): bool
     {
         return $customer !== null
             && (int) $customer->business_id === (int) $business->id
@@ -124,6 +137,7 @@ class GuatemalaCustomerIdentityPolicy
             && strtoupper((string) $customer->country) === 'GT'
             && CustomerIdentity::normalizeGuatemalaDocType($customer->doc_type) === $docType
             && CustomerIdentity::normalizeDocument($docType, $customer->doc_number) === $docNumber
+            && filled($customer->name)
             && $customer->tax_lookup_verified_at !== null
             && (bool) $customer->name_locked;
     }

@@ -14,6 +14,8 @@ use App\Http\Controllers\AccountReceivableController;
 use App\Http\Controllers\SupplierPayablesController;
 use App\Http\Controllers\CreditReceiptController;
 use App\Http\Controllers\FiscalDocumentIntentController;
+use App\Http\Controllers\FuelPumpController;
+use App\Http\Controllers\FuelTerminalController;
 use App\Http\Controllers\InventoryTransferController;
 use App\Http\Controllers\OperationDraftController;
 use App\Http\Controllers\ManualBillingControlController;
@@ -180,6 +182,18 @@ Route::middleware('auth')->group(function () {
                 Route::get('/{confirmation}', 'show')->whereNumber('confirmation')->middleware('permission:payment_confirmations.view')->name('show');
                 Route::patch('/{confirmation}', 'update')->whereNumber('confirmation')->middleware('permission:payment_confirmations.view')->name('update');
             });
+        Route::middleware('permission:fuel.manage_terminals')->prefix('fuel/terminals')->name('fuel.terminals.')->group(function () {
+            Route::get('/', [FuelTerminalController::class, 'index'])->name('index');
+            Route::post('/', [FuelTerminalController::class, 'store'])->name('store');
+            Route::put('/{terminal}', [FuelTerminalController::class, 'update'])->whereNumber('terminal')->name('update');
+            Route::post('/{terminal}/pairing-code', [FuelTerminalController::class, 'pairingCode'])->whereNumber('terminal')->name('pairing-code');
+            Route::post('/{terminal}/revoke', [FuelTerminalController::class, 'revoke'])->whereNumber('terminal')->name('revoke');
+        });
+        Route::get('/fuel/pumps', [FuelPumpController::class, 'index'])->middleware('permission:fuel.manage_pumps')->name('fuel.pumps.index');
+        Route::post('/fuel/pumps', [FuelPumpController::class, 'store'])->middleware('permission:fuel.manage_pumps')->name('fuel.pumps.store');
+        Route::put('/fuel/pumps/{pump}', [FuelPumpController::class, 'update'])->middleware('permission:fuel.manage_pumps')->name('fuel.pumps.update');
+        Route::post('/fuel/pumps/{pump}/nozzles', [FuelPumpController::class, 'storeNozzle'])->middleware('permission:fuel.manage_pumps')->name('fuel.pumps.nozzles.store');
+        Route::put('/fuel/pumps/{pump}/nozzles/{nozzle}', [FuelPumpController::class, 'updateNozzle'])->middleware('permission:fuel.manage_pumps')->name('fuel.pumps.nozzles.update');
         Route::get('/operation-drafts', [OperationDraftController::class, 'index'])->name('operation-drafts.index');
         Route::get('/operation-drafts/pending-pos-fiscal-operations', [OperationDraftController::class, 'pendingPosFiscalOperations'])
             ->middleware(['module:pos', 'permission:pos.view'])
