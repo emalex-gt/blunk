@@ -119,11 +119,14 @@ class AccountReceivableFinalReviewTest extends TestCase
         }
         fclose($csv);
 
-        $this->assertCount(32, $rows);
-        $this->assertSame('2026-01-02T00:00:00-06:00', $rows[1][0]);
-        $this->assertSame("'=SUM(1,2)", $rows[1][2]);
-        $this->assertSame("'  +VALOR(\"a,b\")\ntexto", $rows[31][2]);
-        $this->assertSame('2026-01-02T23:59:59-06:00', $rows[31][0]);
+        $this->assertCount(35, $rows);
+        $this->assertSame('Saldo de arrastre', $rows[1][2]);
+        $this->assertSame('12.00', $rows[1][5]);
+        $this->assertSame('2026-01-02T00:00:00-06:00', $rows[2][0]);
+        $this->assertSame("'=SUM(1,2)", $rows[2][2]);
+        $this->assertSame("'  +VALOR(\"a,b\")\ntexto", $rows[32][2]);
+        $this->assertSame('2026-01-02T23:59:59-06:00', $rows[32][0]);
+        $this->assertSame('100.00', $rows[34][5]);
     }
 
     public function test_statement_validates_dates_and_csv_enforces_statement_permission(): void
@@ -148,6 +151,41 @@ class AccountReceivableFinalReviewTest extends TestCase
         $viewer = User::factory()->create(['business_id' => $business->id, 'is_active' => true]);
         app(BranchAccessService::class)->replaceAccess($viewer, false, [$branch->id], $branch->id);
         $this->actingAs($viewer->fresh())->get(route('credits.accounts.statement.csv', $customer))->assertForbidden();
+    }
+
+    public function test_both_statement_modes_default_to_recent_blocks_and_output_the_selected_scope(): void
+    {
+        [$business, $branch, $actor, $customer, $account, $restricted] = $this->fixture();
+        for ($i = 1; $i <= 53; $i++) {
+            $this->movement($account, $branch, '2026-01-02 07:00:00', sprintf('Movimiento-%02d', $i), $i);
+        }
+        $this->movement($account, $restricted, '2026-01-03 07:00:00', 'No visible', 999);
+        $this->actingAs($actor);
+        foreach (['standard', 'notebook'] as $mode) {
+            $business->tenantSetting()->firstOrFail()->update(['credit_statement_view' => $mode]);
+            $this->get(route('credits.accounts.statement', $customer))->assertInertia(fn (Assert $page) => $page
+                ->where('filters.date_from', '')->where('filters.date_to', '')->where('opening_balance', '3.00')
+                ->where('account.current_balance', '100.00')->where('movements.total', 53)->has('movements.data', 50)
+                ->where('movements.data.0.description', 'Movimiento-04')->where('movements.data.49.description', 'Movimiento-53'));
+            $older = ['customer' => $customer, 'page' => 2];
+            $this->get(route('credits.accounts.statement', $older))->assertInertia(fn (Assert $page) => $page
+                ->has('movements.data', 3)->where('opening_balance', null)->where('movements.data.0.description', 'Movimiento-01')
+                ->where('movements.data.2.description', 'Movimiento-03'));
+            $this->get(route('credits.accounts.statement.print', $older))->assertOk()->assertSee('Bloque 2')
+                ->assertSee('Movimiento-01')->assertDontSee('Movimiento-04')->assertDontSee('No visible');
+            $csv = $this->get(route('credits.accounts.statement.csv', $older))->assertOk()->streamedContent();
+            $this->assertStringContainsString('Bloque 2', $csv);
+            $this->assertStringContainsString('Movimiento-03', $csv);
+            $this->assertStringNotContainsString('Movimiento-04', $csv);
+
+            $dated = $older + ['date_to' => '2026-01-02'];
+            $this->get(route('credits.accounts.statement.print', $dated))->assertOk()->assertSee('Hasta 2026-01-02')
+                ->assertSee('Movimiento-01')->assertSee('Movimiento-53')->assertDontSee('No visible');
+            $fullCsv = $this->get(route('credits.accounts.statement.csv', $dated))->assertOk()->streamedContent();
+            $this->assertStringContainsString('Movimiento-01', $fullCsv);
+            $this->assertStringContainsString('Movimiento-53', $fullCsv);
+            $this->assertStringNotContainsString('No visible', $fullCsv);
+        }
     }
 
     private function fixture(): array

@@ -74,9 +74,7 @@ class PaymentConfirmationConcurrencyTest extends PaymentConfirmationTestCase
         [$business, $branch, $owner, $product] = $this->tenant();
         $customer = $this->customer($business);
         $sale = $this->creditSale($business, $branch, $owner, $customer, $product);
-        $this->put(route('payment-confirmations.settings.save'), [
-            'enabled' => false, 'methods' => [], 'defer_customer_check_payments' => true,
-        ])->assertSessionHasNoErrors();
+        $business->tenantSetting()->firstOrFail()->update(['defer_customer_check_payments' => true]);
         $this->pay($customer, 'check-concurrent-receipt', 'check');
         $payment = CustomerCreditPayment::query()->sole();
         $record = PaymentConfirmation::query()->sole();

@@ -2,7 +2,8 @@
 @section('title', 'Estado de cuenta de proveedor')
 @section('content')
     <p><strong>Proveedor</strong> {{ $supplier->name }}</p>
-    <p><strong>Saldo contable global actual</strong> {{ $business->currency }} {{ $balance }}</p>
+    <p><strong>Saldo contable global actual</strong> {{ $business->currency }} {{ $money($balance) }}</p>
+    <p>El detalle muestra los movimientos de tus sucursales autorizadas incluidos en el filtro.</p>
     @if(isset($filters['date_from']) || isset($filters['date_to']))
         <p><strong>Período</strong> {{ $filters['date_from'] ?? 'Inicio' }} – {{ $filters['date_to'] ?? 'Hoy' }}</p>
     @endif
@@ -23,8 +24,8 @@
                         default => $movement->type,
                     } }}</td>
                     <td>{{ $movement->purchase ? format_purchase_number($movement->purchase) : ($movement->payment?->payment_number ? 'AP-'.$movement->payment->payment_number : '—') }}</td>
-                    <td class="amount">{{ $movement->amount }}</td>
-                    <td class="amount">{{ $movement->balance_after ?? '—' }}</td>
+                    <td class="amount">{{ $money($movement->amount) }}</td>
+                    <td class="amount">{{ $movement->balance_after === null ? '—' : $money($movement->balance_after) }}</td>
                     <td>{{ $movement->reason }}</td>
                 </tr>
             @empty

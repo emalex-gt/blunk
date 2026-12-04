@@ -167,13 +167,13 @@ class CriticalPosFelFlowTest extends TestCase
 
     public function test_fractional_quantity_linked_to_an_integer_credit_reservation_is_rejected_before_commercial_effects(): void
     {
-        [$business, $user] = $this->tenant(modules: ['pos', 'cash_register', 'credits']);
+        [$business, $user] = $this->tenant(modules: ['pos', 'cash_register', 'credits'], role: 'owner', enableCredits: true);
         $product = $this->product($business, stock: 10, salePrice: 100);
-        $branch = BranchInventory::defaultBranchForBusiness($business);
-        $line = $this->creditReservation($business, $branch, $product, 2);
+        $this->actingAs($user)->post(route('credits.receipts.store'), $this->creditPayload($product, 2))->assertSessionHasNoErrors();
+        $line = CreditReceiptLine::query()->sole();
         $this->openCashRegister($business, $user);
 
-        $payload = $this->salePayload($product, quantity: '1.5', total: 150, itemOverrides: [
+        $payload = $this->salePayload($product, quantity: '1.5', total: 150, customer: $line->receipt()->firstOrFail()->customer()->firstOrFail()->only(['id', 'name', 'doc_type', 'doc_number', 'country']), itemOverrides: [
             'credit_line_id' => $line->id,
         ]);
 
@@ -181,7 +181,7 @@ class CriticalPosFelFlowTest extends TestCase
             ->from(route('sales.create'))
             ->post(route('sales.store'), $payload)
             ->assertRedirect(route('sales.create'))
-            ->assertSessionHasErrors(['items']);
+            ->assertSessionHasErrors(['items' => 'Este producto solo permite cantidades enteras.']);
 
         $this->assertDatabaseCount('sales', 0);
         $this->assertDatabaseCount('stock_movements', 0);
@@ -1685,6 +1685,8 @@ class CriticalPosFelFlowTest extends TestCase
             allowInvoices: true,
         );
         $this->felSettings($business);
+        $this->setConfirmedFelBranchLocation($business);
+        Http::preventStrayRequests();
         $product = $this->product($business, stock: 10, salePrice: 100);
         $this->openCashRegister($business, $user);
         $customer = Customer::query()->create([
@@ -1698,7 +1700,7 @@ class CriticalPosFelFlowTest extends TestCase
         ]);
 
         $digifact = Mockery::mock(DigifactInvoiceService::class);
-        $digifact->shouldReceive('certifySale')->never();
+        $digifact->shouldReceive('certifySale', 'certifyIntent')->never();
         $this->app->instance(DigifactInvoiceService::class, $digifact);
 
         $this->actingAs($user)
@@ -1717,7 +1719,7 @@ class CriticalPosFelFlowTest extends TestCase
                 ],
             ))
             ->assertSessionHasErrors([
-                'customer.doc_number' => 'Este cliente ya existe, pero su NIT no ha sido validado fiscalmente. Valídalo nuevamente antes de emitir factura FEL.',
+                'doc_number' => 'No se pudo validar el NIT. Verifica el número e inténtalo nuevamente.',
             ]);
 
         $this->assertDatabaseCount('sales', 0);
@@ -1757,9 +1759,10 @@ class CriticalPosFelFlowTest extends TestCase
         $this->assertDatabaseCount('sales', 0);
     }
 
-    public function test_credit_reservation_allows_existing_unverified_customer_without_fel_validation(): void
+    public function test_credit_reservation_validates_an_existing_customers_nit_and_reuses_verified_identity(): void
     {
-        [$business, $user] = $this->tenant(modules: ['credits'], enableCredits: true);
+        [$business, $user] = $this->tenant(modules: ['credits', 'fel_gt'], enableCredits: true);
+        $this->felSettings($business)->update(['token' => 'cached-token', 'token_expires_at' => now()->addHour()]);
         $product = $this->product($business, stock: 10, salePrice: 100);
         $customer = Customer::query()->create([
             'business_id' => $business->id,
@@ -1771,6 +1774,16 @@ class CriticalPosFelFlowTest extends TestCase
             'tax_lookup_verified_at' => null,
         ]);
 
+        Http::preventStrayRequests();
+        Http::fake([
+            '*Shared*' => Http::sequence()
+                ->push(['Mensaje' => 'Servicio no disponible'], 503)
+                ->push(['REQUEST_DATA' => [['Codigo' => 0, 'Mensaje' => 'No encontrado']], 'RESPONSE' => []])
+                ->push([
+                    'REQUEST_DATA' => [['Respuesta' => 1, 'Codigo' => 1]],
+                    'RESPONSE' => [['NIT' => '12345678', 'NOMBRE' => 'CLIENTE VALIDADO']],
+                ]),
+        ]);
         $payload = $this->creditPayload($product, 1);
         $payload['customer'] = [
             'id' => $customer->id,
@@ -1781,15 +1794,38 @@ class CriticalPosFelFlowTest extends TestCase
             'phone' => '5555-5555',
         ];
 
-        $this->actingAs($user)
-            ->post(route('credits.receipts.store'), $payload)
-            ->assertSessionHasNoErrors();
+        $this->actingAs($user);
+        foreach (['unavailable', 'inconclusive'] as $attempt) {
+            $this->post(route('credits.receipts.store'), array_replace($payload, [
+                'idempotency_key' => $payload['idempotency_key'].'-'.$attempt,
+            ]))->assertSessionHasErrors('customer.doc_number');
 
+            $this->assertDatabaseCount('credit_receipts', 0);
+            $this->assertDatabaseCount('credit_receipt_lines', 0);
+            $this->assertDatabaseCount('stock_movements', 0);
+            $this->assertNull($customer->fresh()->tax_lookup_verified_at);
+        }
+        Http::assertSentCount(2);
+
+        $this->post(route('credits.receipts.store'), $payload)->assertSessionHasNoErrors();
         $this->assertDatabaseHas('credit_receipts', [
             'business_id' => $business->id,
             'customer_id' => $customer->id,
+            'customer_name' => 'CLIENTE VALIDADO',
             'customer_doc_number' => '12345678',
         ]);
+        $customer->refresh();
+        $this->assertNotNull($customer->tax_lookup_verified_at);
+        $this->assertTrue($customer->name_locked);
+        $this->assertNotEmpty($customer->tax_lookup_payload);
+
+        CustomerTaxLookup::query()->where('business_id', $business->id)
+            ->where('country', 'GT')->where('doc_type', 'NIT')->where('doc_number', $customer->doc_number)->delete();
+        $this->post(route('credits.receipts.store'), array_replace($payload, [
+            'idempotency_key' => $payload['idempotency_key'].'-verified',
+        ]))->assertSessionHasNoErrors();
+        $this->assertSame(2, CreditReceipt::query()->where('customer_id', $customer->id)->count());
+        Http::assertSentCount(3);
     }
 
     public function test_credit_reservation_persists_a_general_discount_snapshot(): void
@@ -1836,8 +1872,8 @@ class CriticalPosFelFlowTest extends TestCase
         $this->assertStringContainsString('type: discount.type,', $creditPayload);
         $this->assertStringContainsString('value: Number(discount.value),', $creditPayload);
         $this->assertStringContainsString('reason: discount.reason.trim() || null,', $creditPayload);
-        $this->assertStringContainsString('discountError(discount, subtotalAfterLineDiscount)', $source);
-        $this->assertStringContainsString('discountError(nextDiscount, subtotalAfterLineDiscount)', $source);
+        $this->assertStringContainsString('discountError(discount, discountEligibleSubtotal)', $source);
+        $this->assertStringContainsString('discountError(nextDiscount, discountEligibleSubtotal)', $source);
     }
 
     public function test_credit_invoice_read_contract_keeps_discounted_reservations_separate(): void
@@ -1947,7 +1983,8 @@ class CriticalPosFelFlowTest extends TestCase
 
     public function test_credit_invoice_read_contract_marks_historical_reservations_without_inventing_discounts(): void
     {
-        [$business, $user] = $this->tenant(modules: ['credits'], role: 'owner', enableCredits: true);
+        config(['credit-reservations.commercial_invoice_v2' => true]);
+        [$business, $user] = $this->tenant(modules: ['credits', 'pos'], role: 'owner', allowManualPrice: true, enableCredits: true);
         $product = $this->product($business, stock: 10, salePrice: 100);
         $line = $this->creditReservation($business, BranchInventory::defaultBranch($business->id), $product, 2);
         $sale = $this->invoiceSale($business);
@@ -1967,6 +2004,23 @@ class CriticalPosFelFlowTest extends TestCase
             ->assertJsonPath('data.lines.0.commercial.monetary_allocation_state', 'historical')
             ->assertJsonPath('data.lines.0.commercial.original', null)
             ->assertJsonPath('data.lines.0.commercial.pending', null);
+
+        ProductPrice::query()->where('product_id', $product->id)->update(['price' => '120.00']);
+        $preview = [
+            'reservation_invoice_version' => 2,
+            'customer_id' => $line->receipt()->firstOrFail()->customer_id,
+            'items' => [[
+                'product_id' => $product->id, 'credit_line_id' => $line->id,
+                'quantity' => 1, 'price_source' => 'credit_reservation',
+            ]],
+        ];
+        $this->postJson(route('credits.invoice-preview'), $preview)->assertOk()
+            ->assertJsonPath('data.lines.0.plan.commercial_mode', 'historical')
+            ->assertJsonMissingPath('data.lines.0.plan.original')
+            ->assertJsonPath('data.totals.net', '100.00');
+        $preview['items'][0]['reservation_commercial'] = ['unit_price' => '105.00'];
+        $this->postJson(route('credits.invoice-preview'), $preview)->assertUnprocessable()
+            ->assertJsonValidationErrors('items');
     }
 
     public function test_credit_invoice_read_contract_rejects_lines_outside_the_active_tenant_and_branch(): void
@@ -2009,7 +2063,59 @@ class CriticalPosFelFlowTest extends TestCase
         $this->assertStringContainsString("route('credits.invoice-preview')", $source);
         $this->assertStringContainsString('creditInvoiceContractStatus', $source);
         $this->assertStringContainsString('creditInvoicePreviews', $source);
-        $this->assertStringContainsString('Esta reserva utiliza el nuevo sistema de descuentos y su facturación todavía no está habilitada.', $source);
+        $this->assertStringContainsString("creditInvoiceContractStatus === 'ready'", $source);
+        $this->assertStringContainsString('creditInvoiceContractsLoadedFor === creditInvoiceContractRequestKey', $source);
+        $this->assertStringContainsString('hasNewCreditReservationSnapshot && creditInvoiceTotals === null', $source);
+        $this->assertMatchesRegularExpression('/if \(snapshotCommercialUnavailable \|\| checkoutNeedsReview\) \{[^}]+return;/s', $source);
+    }
+
+    public function test_pos_v2_preview_is_scoped_to_the_current_cart_request_and_cancels_superseded_work(): void
+    {
+        $source = file_get_contents(resource_path('js/Pages/Sales/POS.tsx'));
+        $this->assertStringContainsString('businessId, activeBranchId, fiscalCustomerPayload(data.customer), creditInvoiceContractRequestKey, reservationPreviewBody', $source);
+        $this->assertStringContainsString('reservationPreviewState?.scope === reservationPreviewScope', $source);
+        $this->assertStringContainsString('reservationPreviewSequence.current === requestId', $source);
+        $this->assertStringContainsString('controller.abort();', $source);
+        $this->assertStringContainsString('reservation_preview_fingerprint: reservationPreview.fingerprint', $source);
+        $this->assertStringContainsString('reservationPreview?.fingerprint !== checkoutFingerprint', $source);
+    }
+
+    public function test_pos_v2_draft_preserves_explicit_terms_and_blocks_downgrade_when_disabled(): void
+    {
+        config(['credit-reservations.commercial_invoice_v2' => false]);
+        [$business, $user] = $this->tenant(modules: ['pos', 'credits'], role: 'owner', enableCredits: true);
+        $product = $this->product($business);
+        $branch = BranchInventory::defaultBranch($business->id);
+        $line = $this->creditReservation($business, $branch, $product, 2);
+        $this->actingAs($user)->postJson(route('operation-drafts.store'), [
+            'type' => 'pos_sale', 'branch_id' => $branch->id,
+            'payload' => [
+                'reservation_invoice_version' => 2,
+                'cart' => [[
+                    'product_id' => $product->id, 'credit_line_id' => $line->id, 'quantity' => '1',
+                    'reservation_commercial' => [
+                        'unit_price' => '97.50',
+                        'line_discount' => ['type' => 'fixed', 'value' => '0.00', 'reason' => 'Quitar descuento'],
+                    ],
+                ]],
+            ],
+        ])->assertCreated()
+            ->assertJsonPath('draft.payload.reservation_invoice_version', 2)
+            ->assertJsonPath('draft.payload.cart.0.reservation_commercial.line_discount.value', '0.00')
+            ->assertJsonPath('draft.payload.cart.0.reservation_commercial.unit_price', '97.50');
+        $this->get(route('sales.create'))->assertInertia(fn (Assert $page) => $page->where('reservation_commercial_v2', false));
+
+        $source = file_get_contents(resource_path('js/Pages/Sales/POS.tsx'));
+        $draft = Str::before(Str::after($source, 'function buildDraft()'), 'function preparePosDraftRestore');
+        $restore = Str::before(Str::after($source, 'function preparePosDraftRestore'), 'function restorePosDraft');
+        $this->assertStringContainsString('reservation_invoice_version: 2 as const', $draft);
+        $this->assertStringContainsString('reservation_commercial: item.reservation_commercial', $draft);
+        $this->assertStringContainsString('reservation_commercial: item.reservation_commercial', $restore);
+        $this->assertStringContainsString('setRestoredReservationV2(draft.reservation_invoice_version === 2)', $restore);
+        $this->assertStringContainsString('setCreditInvoiceContractRefresh((version) => version + 1)', $restore);
+        $this->assertStringContainsString('<details key={creditInvoiceContractRefresh}', $source);
+        $this->assertStringContainsString('const reservationV2Blocked = hasV2Draft && !reservation_commercial_v2;', $source);
+        $this->assertStringNotContainsString('reservation_preview_fingerprint:', $draft);
     }
 
     public function test_credit_reservation_invoice_plan_keeps_multiple_reservation_snapshots_separate(): void
@@ -2640,7 +2746,7 @@ class CriticalPosFelFlowTest extends TestCase
             ->assertSessionHasNoErrors();
 
         $source = file_get_contents(resource_path('js/Pages/Sales/POS.tsx'));
-        $this->assertStringContainsString('const showPercentageControls = canUseManualPrice;', $source);
+        $this->assertStringContainsString('const showPercentageControls = canUseManualPrice && !editReservation;', $source);
         $this->assertStringContainsString('Descuentos rápidos hasta 25 %. Otros sujetos al precio mínimo permitido', $source);
         $this->assertStringContainsString('priceFromManualPercentage', $source);
     }
@@ -3119,7 +3225,7 @@ class CriticalPosFelFlowTest extends TestCase
             ->assertOk()
             ->assertJsonPath('products.0.id', $productA->id)
             ->assertJsonPath('products.0.sale_price', '10')
-            ->assertJsonPath('products.0.stock', 3);
+            ->assertJsonPath('products.0.stock', '3');
     }
 
     public function test_pos_product_search_returns_duplicate_exact_code_matches(): void
@@ -3178,8 +3284,9 @@ class CriticalPosFelFlowTest extends TestCase
         $this->assertStringContainsString('onClick={() => handleProductResultClick(product)}', $source);
         $this->assertStringContainsString("setDuplicateProductSelectionMode('exact-enter');", $source);
         $this->assertStringContainsString('const productsByIdRef = useRef(productsById);', $source);
-        $this->assertStringContainsString('}, [draftKey, fetchPosProducts, quotation_edit_source]);', $source);
-        $this->assertStringNotContainsString('}, [draftKey, fetchPosProducts, productsById]);', $source);
+        $this->assertStringContainsString('}, [activeBranchId, draftKey, fetchPosProducts, incomingSourceKey, quotation_edit_source]);', $source);
+        $this->assertStringContainsString('restoreDraftWithProducts = (_productMap = productsByIdRef.current)', $source);
+        $this->assertDoesNotMatchRegularExpression('/\}, \[[^\]\r\n]*draftKey[^\]\r\n]*\bproductsById\b[^\]\r\n]*\]\);/', $source);
         $this->assertStringContainsString('Selecciona un producto de los resultados.', $source);
     }
 
@@ -3189,12 +3296,13 @@ class CriticalPosFelFlowTest extends TestCase
 
         $this->assertStringContainsString('className="space-y-2 border-b border-slate-100 py-2 last:border-b-0"', $source);
         $this->assertStringContainsString('className="line-clamp-2 break-words font-semibold leading-4 text-slate-900"', $source);
-        $this->assertStringContainsString('className="grid grid-cols-1 items-start gap-2 sm:grid-cols-[auto_minmax(0,1fr)_auto]"', $source);
+        $this->assertStringContainsString("'grid grid-cols-1 items-start gap-2 sm:grid-cols-[auto_minmax(0,1fr)_auto]'", $source);
         $this->assertStringContainsString('title="Eliminar producto"', $source);
         $this->assertStringContainsString('aria-label="Eliminar producto"', $source);
-        $this->assertStringContainsString('{ ...existing, quantity: String(quantityNumber(existing.quantity) + 1) }', $source);
-        $this->assertStringContainsString("...items.filter((item) => item.product.id !== product.id),", $source);
-        $this->assertStringContainsString(': [buildCartItem(product), ...items];', $source);
+        $addProduct = Str::before(Str::after($source, 'function addProduct('), 'function removeProduct(');
+        $this->assertStringContainsString("{ ...item, quantity: addQuantity(validPhysicalQuantity(item.quantity), '1') ?? item.quantity }", $addProduct);
+        $this->assertStringContainsString('cartLineId(item) === cartLineId(existing)', $addProduct);
+        $this->assertMatchesRegularExpression('/:\s*\[buildCartItem\(.*?\), \.\.\.items\];/s', $addProduct);
         $this->assertStringNotContainsString('2xl:grid-cols-[minmax(0,1fr)_144px_170px_112px_32px]', $source);
     }
 
@@ -3242,7 +3350,9 @@ class CriticalPosFelFlowTest extends TestCase
         $this->assertStringContainsString('const latestSubmitSucceededRef = useRef(false);', $source);
         $this->assertStringContainsString('const latestSubmitFailureHandledRef = useRef(false);', $source);
         $this->assertStringContainsString('function renewOperationKeyAfterFailedMutation()', $source);
-        $this->assertStringContainsString('if (!failedSubmission || processing || creditProcessing || saleSubmitLockedRef.current)', $source);
+        $renew = Str::before(Str::after($source, 'function renewOperationKeyAfterFailedMutation()'), 'function handleOperationSubmitError');
+        $this->assertMatchesRegularExpression('/!failedSubmission\s*\|\| processing\s*\|\| creditProcessing\s*\|\| saleSubmitLockedRef\.current/', $renew);
+        $this->assertMatchesRegularExpression('/return;.*setIdempotencyKey\(makeOperationKey\(\)\);.*setFailedSubmission\(false\);/s', $renew);
         $this->assertStringContainsString('failed_submission: failedSubmission,', $source);
         $this->assertStringContainsString('setFailedSubmission(Boolean(draft.failed_submission));', $source);
         $this->assertStringContainsString('function handleOperationSubmitError(errors: Record<string, string>, fallback: string)', $source);
@@ -3254,8 +3364,8 @@ class CriticalPosFelFlowTest extends TestCase
         $this->assertStringContainsString('La venta cambió después del intento anterior. Intenta confirmar nuevamente.', $source);
         $this->assertStringContainsString("handleOperationSubmitError(errors as Record<string, string>, 'No se pudo registrar el crédito.')", $source);
         $this->assertStringContainsString("handleOperationSubmitError(errors as Record<string, string>, 'No se pudo completar la venta. Revisa los datos.')", $source);
-        $this->assertStringContainsString('function updateManualPrice(productId: number, value: string)', $source);
-        $this->assertStringContainsString('function updateQuantity(productId: number, quantity: number | string)', $source);
+        $this->assertStringContainsString('function updateManualPrice(lineId: string, value: string)', $source);
+        $this->assertStringContainsString('function updateQuantity(lineId: string, quantity: number | string)', $source);
         $this->assertStringContainsString('function selectCustomer(customer: Customer)', $source);
         $this->assertStringContainsString('function updatePayment(index: number, field: keyof PaymentLine, value: string)', $source);
         $this->assertStringContainsString('function applyDiscount()', $source);
@@ -3377,8 +3487,8 @@ class CriticalPosFelFlowTest extends TestCase
         $this->actingAs($user)
             ->get(route('sales.products.search', ['q' => $product->code]))
             ->assertOk()
-            ->assertJsonPath('products.0.reserved_stock', 2)
-            ->assertJsonPath('products.0.available_stock', 3);
+            ->assertJsonPath('products.0.reserved_stock', '2')
+            ->assertJsonPath('products.0.available_stock', '3');
 
         TenantSetting::query()->where('business_id', $business->id)->update([
             'reserve_stock_on_credit_reservations' => false,
@@ -3387,8 +3497,8 @@ class CriticalPosFelFlowTest extends TestCase
         $this->actingAs($user)
             ->get(route('sales.products.search', ['q' => $product->code]))
             ->assertOk()
-            ->assertJsonPath('products.0.reserved_stock', 0)
-            ->assertJsonPath('products.0.available_stock', 5);
+            ->assertJsonPath('products.0.reserved_stock', '0')
+            ->assertJsonPath('products.0.available_stock', '5');
     }
 
     public function test_pos_product_search_hides_other_branch_availability_when_setting_is_disabled(): void
@@ -3719,8 +3829,64 @@ class CriticalPosFelFlowTest extends TestCase
     {
         $source = file_get_contents(resource_path('js/Pages/Sales/POS.tsx'));
 
-        $this->assertStringContainsString("item.manual_price ? 'Editar precio manual' : 'Cambiar precio'", $source);
-        $this->assertStringNotContainsString("item.manual_price ? 'Editar precio manual' : 'Precio manual'", $source);
+        $this->assertMatchesRegularExpression(
+            "/item\.manual_price\s*\|\|\s*item\.reservation_commercial\?\.unit_price\s*!==\s*undefined\s*\?\s*'Editar precio manual'\s*:\s*'Cambiar precio'/",
+            $source,
+        );
+    }
+
+    public function test_pos_v2_cart_keeps_reservation_breakdown_in_closed_details(): void
+    {
+        $source = file_get_contents(resource_path('js/Pages/Sales/POS.tsx'));
+        $compact = Str::before(Str::after($source, '{compactReservation && ('), '</details>');
+        $collapsed = Str::before($compact, '<details');
+        $details = Str::after($compact, '<details');
+
+        $this->assertStringContainsString("reservationChanges || 'Sin cambios'", $collapsed);
+        $this->assertStringContainsString('priceEdited || lineDiscountEdited', $collapsed);
+        $this->assertStringContainsString("'Precio editado'", $source);
+        $this->assertStringContainsString('Desc. línea ${reservationMoneyLabel(definitive.line_discount)}', $source);
+        $this->assertStringContainsString("'Desc. general aplicado'", $source);
+        $this->assertStringContainsString('flex flex-wrap items-center justify-between', $source);
+        $this->assertMatchesRegularExpression('/<details\b(?![^>]*\sopen(?:\s|=|>))[^>]*>\s*<summary\b/', $compact);
+        foreach ([
+            'Precio heredado', 'Descuento de línea heredado', 'Descuento general heredado',
+            'Precio definitivo', 'Descuento de línea definitivo', 'Descuento general adicional',
+            'Importe original consumido', 'Saldo original pendiente',
+        ] as $label) {
+            $this->assertStringNotContainsString("'".$label."'", $collapsed);
+            $this->assertStringContainsString("'".$label."'", $details);
+        }
+        $this->assertStringContainsString('Ver detalle', $details);
+        $this->assertStringContainsString('Ocultar detalle', $details);
+    }
+
+    public function test_pos_v2_checkout_keeps_restored_split_payments_when_opened_again(): void
+    {
+        $source = file_get_contents(resource_path('js/Pages/Sales/POS.tsx'));
+        $open = Str::before(Str::after($source, 'function openCheckout('), 'function saveQuotation(');
+        $restore = Str::before(Str::after($source, 'function applyPosDraftRestore('), 'function restorePosDraft(');
+
+        $this->assertMatchesRegularExpression('/if \(!useReservationV2\) \{\s*setSplitPayment\(false\);\s*setPayments\(/', $open);
+        $this->assertStringContainsString('setSplitPayment(Boolean(draft.split_payment));', $restore);
+        $this->assertStringContainsString("reference: payment.reference ?? '',", $restore);
+        $this->assertStringContainsString('details: { ...emptyPaymentDetails(), ...(payment.details ?? {}) },', $restore);
+        $this->assertStringContainsString('if (!showCheckoutModal || splitPayment || (useReservationV2 && !reservationPreview))', $source);
+        $this->assertStringContainsString("paymentCondition === 'paid' && !paymentIsBalanced", $source);
+    }
+
+    public function test_pos_v2_ambiguous_submission_keeps_its_key_when_status_is_not_found(): void
+    {
+        $source = file_get_contents(resource_path('js/Pages/Sales/POS.tsx'));
+        $verify = Str::before(Str::after($source, 'const verifyV2OperationOutcome = () => {'), 'const posTrace');
+
+        $this->assertStringContainsString('if (useReservationV2) persistV2Submission(true);', $source);
+        $this->assertStringContainsString('if (useReservationV2)', $verify);
+        $this->assertStringNotContainsString('effectiveDocumentType', $verify);
+        $this->assertStringContainsString('consultFelStatus(idempotencyKey, submittedBranchId)', $verify);
+        $this->assertStringContainsString("pending && status.status === 'not_found' ? { status: 'unresolved' }", $source);
+        $this->assertStringContainsString('unresolvedV2SubmissionStatus(status, Boolean(draft.pending_v2_submission))', $source);
+        $this->assertStringContainsString("pendingV2 && ['failed', 'fiscal_rejected'].includes(status.status)", $source);
     }
 
     public function test_cannot_create_product_with_duplicate_code_in_same_business(): void
@@ -4819,7 +4985,7 @@ class CriticalPosFelFlowTest extends TestCase
         ]);
 
         $this->assertSame(10.0, (float) ProductBranchStock::query()->where('product_id', $product->id)->value('stock'));
-        $this->assertSame(3, CreditReceiptLine::query()->where('product_id', $product->id)->value('qty_reserved'));
+        $this->assertSame('3.0000', CreditReceiptLine::query()->where('product_id', $product->id)->value('qty_reserved'));
         $this->assertSame(3, StockAvailability::reservedStock($product, null, BranchInventory::defaultBranch($business->id)->id));
         $this->assertSame(7.0, StockAvailability::availableStock($product, null, BranchInventory::defaultBranch($business->id)->id));
         Http::assertNothingSent();
@@ -4929,7 +5095,7 @@ class CriticalPosFelFlowTest extends TestCase
             ->assertSessionHasNoErrors();
 
         $line = CreditReceiptLine::query()->where('business_id', $business->id)->firstOrFail();
-        $this->assertSame(3, $line->qty_reserved);
+        $this->assertSame('3.0000', $line->qty_reserved);
 
         TenantSetting::query()->where('business_id', $business->id)->update([
             'reserve_stock_on_credit_reservations' => false,
@@ -4937,8 +5103,8 @@ class CriticalPosFelFlowTest extends TestCase
         Credits::releaseReservationStock($business->id);
 
         $line->refresh();
-        $this->assertSame(0, $line->qty_reserved);
-        $this->assertSame(3, $line->qty_pending);
+        $this->assertSame('0.0000', $line->qty_reserved);
+        $this->assertSame('3.0000', $line->qty_pending);
         $this->assertSame(0, StockAvailability::reservedStock(
             $product,
             null,
@@ -4963,16 +5129,16 @@ class CriticalPosFelFlowTest extends TestCase
         $line = CreditReceiptLine::query()->where('business_id', $business->id)->firstOrFail();
         $this->openCashRegister($business, $user);
 
-        $payload = $this->salePayload($product, quantity: 2, total: 200, itemOverrides: ['credit_line_id' => $line->id]);
+        $payload = $this->salePayload($product, quantity: 2, total: 200, customer: $line->receipt()->firstOrFail()->customer()->firstOrFail()->only(['id', 'name', 'doc_type', 'doc_number', 'country']), itemOverrides: ['credit_line_id' => $line->id]);
 
         $this->actingAs($user)
             ->post(route('sales.store'), $payload)
             ->assertSessionHasErrors([
-                'items' => 'No hay suficiente stock disponible para generar la venta.',
+                'items' => $product->name.': no hay suficiente stock disponible para generar la venta.',
             ]);
 
         $this->assertDatabaseCount('sales', 0);
-        $this->assertSame(2, $line->refresh()->qty_pending);
+        $this->assertSame('2.0000', $line->fresh()->qty_pending);
     }
 
     public function test_credit_receipt_rejects_generic_final_consumer_without_creating_a_reservation(): void
@@ -5015,8 +5181,8 @@ class CriticalPosFelFlowTest extends TestCase
 
         $line->refresh();
         $this->assertSame('cancelled', $line->status);
-        $this->assertSame(0, $line->qty_pending);
-        $this->assertSame(4, $line->qty_cancelled);
+        $this->assertSame('0.0000', $line->qty_pending);
+        $this->assertSame('4.0000', $line->qty_cancelled);
         $this->assertDatabaseHas('credit_receipt_lines', ['id' => $line->id]);
         $this->assertSame(0, StockAvailability::reservedStock($product, null, BranchInventory::defaultBranch($business->id)->id));
     }
@@ -5062,8 +5228,582 @@ class CriticalPosFelFlowTest extends TestCase
         $this->assertSame(8.0, (float) ProductBranchStock::query()->where('product_id', $product->id)->value('stock'));
     }
 
+    public function test_v2_reservation_preview_checkout_and_cancellation_keep_original_and_definitive_amounts_separate(): void
+    {
+        [$business, $user] = $this->tenant(modules: ['pos', 'cash_register', 'credits'], role: 'owner', allowManualPrice: true, enableCredits: true);
+        $product = $this->product($business, stock: 20, salePrice: 10);
+        $this->actingAs($user)->post(route('credits.receipts.store'), $this->creditPayload($product, 10))->assertSessionHasNoErrors();
+        $line = CreditReceiptLine::query()->sole();
+        $receipt = $line->receipt()->firstOrFail();
+        $customer = $receipt->customer()->firstOrFail();
+        $this->openCashRegister($business, $user);
+        $payload = $this->salePayload($product, quantity: 4, total: 36, customer: $customer->only(['id', 'name', 'doc_type', 'doc_number', 'country']),
+            itemOverrides: ['credit_line_id' => $line->id, 'reservation_commercial' => ['unit_price' => '9.00']])
+            + ['reservation_invoice_version' => 2];
+        $preview = ['reservation_invoice_version' => 2, 'customer_id' => $customer->id, 'items' => $payload['items']];
+
+        config(['credit-reservations.commercial_invoice_v2' => false]);
+        $this->postJson(route('credits.invoice-preview'), $preview)->assertForbidden();
+        $this->postJson(route('sales.store'), $payload)->assertForbidden();
+        config(['credit-reservations.commercial_invoice_v2' => true]);
+        $this->postJson(route('credits.invoice-preview'), $preview)->assertOk()
+            ->assertJsonPath('data.lines.0.plan.original.net', '40.00')->assertJsonPath('data.totals.net', '36.00');
+        $cashier = User::factory()->create(['business_id' => $business->id, 'is_active' => true, 'all_branches_access' => true]);
+        Permissions::assignRole($cashier, 'cashier');
+        Permissions::assignDirectPermissions($cashier, [Permissions::CREDITS_INVOICE]);
+        $this->actingAs($cashier)->postJson(route('credits.invoice-preview'), $preview)->assertForbidden();
+        [, $foreignOwner] = $this->tenant(modules: ['pos', 'credits'], role: 'owner', allowManualPrice: true, enableCredits: true);
+        $this->actingAs($foreignOwner)->postJson(route('credits.invoice-preview'), $preview)->assertNotFound();
+        $this->actingAs($user);
+        $main = BranchInventory::defaultBranch($business->id);
+        $other = Branch::query()->create(['business_id' => $business->id, 'name' => 'Sucursal v2', 'code' => 'RES-V2', 'is_active' => true]);
+        TenantModule::query()->create(['business_id' => $business->id, 'module' => 'branches', 'is_enabled' => true, 'enabled_at' => now()]);
+        $business->tenantSetting()->firstOrFail()->update(['use_branches' => true]);
+        $this->withSession(['active_branch_id' => $other->id])->postJson(route('credits.invoice-preview'), $preview)
+            ->assertUnprocessable()->assertJsonValidationErrors('lines');
+        $this->withSession(['active_branch_id' => $main->id]);
+        $this->assertDatabaseCount('credit_receipt_line_invoice', 0);
+        $this->postJson(route('credits.invoice-preview'), array_replace($preview, ['reservation_invoice_version' => 3]))->assertUnprocessable();
+        $payload['reservation_preview_fingerprint'] = $this->reservationPreviewFingerprint($payload);
+        $statusUrl = route('operation-drafts.pos-sale-status', [
+            'idempotency_key' => $payload['idempotency_key'],
+            'branch_id' => $main->id,
+        ]);
+        $this->getJson($statusUrl)->assertOk()->assertJsonPath('status', 'not_found');
+        $this->post(route('sales.store'), $payload)->assertSessionHasNoErrors();
+        $sale = Sale::query()->sole();
+        $this->getJson($statusUrl)->assertOk()
+            ->assertJsonPath('status', 'finalized')
+            ->assertJsonPath('sale_id', $sale->id)
+            ->assertJsonPath('document_type', 'receipt')
+            ->assertJsonPath('sale_url', route('sales.show', $sale));
+        $this->post(route('sales.store'), $payload)->assertSessionHasNoErrors();
+        $changed = $payload;
+        $changed['items'][0]['reservation_commercial']['unit_price'] = '11.00';
+        $this->postJson(route('sales.store'), $changed)->assertConflict();
+
+        $this->assertDatabaseCount('sales', 1);
+        $allocation = CreditReceiptLineInvoice::query()->sole();
+        $this->assertSame('40.00', $allocation->amount);
+        $this->assertSame('40.00', $allocation->total_after_discount);
+        $this->assertSame(2, $allocation->commercial_contract_version);
+        $this->assertSame('36.00', $allocation->definitive_commercial['net']);
+        $this->assertSame('36.00', $sale->total);
+        $this->assertSame('36.00', $sale->payments()->sole()->amount);
+        $this->assertSame('6.0000', $line->fresh()->qty_pending);
+        $this->assertSame('60.00', $line->fresh()->pending_total);
+        $this->assertSame('10.00', $line->fresh()->unit_price);
+        $this->assertSame('100.00', $line->fresh()->total_after_discount);
+
+        $cancel = ['idempotency_key' => 'v2-cancel-reservation-01', 'reason' => 'Corrección de prueba'];
+        $this->post(route('sales.cancel', $sale), $cancel)->assertSessionHasNoErrors();
+        $this->assertSame('10.0000', $line->fresh()->qty_pending);
+        $this->assertSame('100.00', $line->fresh()->pending_total);
+        $this->assertNotNull($allocation->fresh()->reversed_at);
+        $this->assertSame('36.00', $allocation->fresh()->definitive_commercial['net']);
+        $this->assertDatabaseHas('cash_movements', ['business_id' => $business->id, 'amount' => '-36.00']);
+    }
+
+    public function test_v2_mixed_credit_sale_keeps_original_general_discount_and_can_remove_line_discount(): void
+    {
+        config(['credit-reservations.commercial_invoice_v2' => true]);
+        [$business, $user] = $this->tenant(modules: ['pos', 'credits', 'discounts'], role: 'owner', allowManualPrice: true, enableCredits: true);
+        $product = $this->product($business, stock: 20, salePrice: 10);
+        $regular = $this->product($business, name: 'Producto normal', stock: 20, salePrice: 10);
+        $reservation = $this->creditPayload($product, 10);
+        $reservation['items'][0]['line_discount_amount'] = '2.00';
+        $reservation['items'][0]['line_discount_reason'] = 'Descuento original';
+        $reservation['discount'] = ['type' => 'fixed', 'value' => '1.00', 'reason' => 'Descuento de reserva'];
+        $this->actingAs($user)->post(route('credits.receipts.store'), $reservation)->assertSessionHasNoErrors();
+        $line = CreditReceiptLine::query()->sole();
+        $customer = $line->receipt()->firstOrFail()->customer()->firstOrFail();
+        $payload = $this->salePayload($product, quantity: 4, total: 41.04, customer: $customer->only(['id', 'name', 'doc_type', 'doc_number', 'country']),
+            items: [
+                ['product' => $product, 'quantity' => 4, 'credit_line_id' => $line->id, 'reservation_commercial' => [
+                    'unit_price' => '9.00', 'line_discount' => ['type' => 'fixed', 'value' => '0.00', 'reason' => 'Retirar descuento de línea'],
+                ]],
+                ['product' => $regular, 'quantity' => 1],
+            ],
+            discount: ['type' => 'fixed', 'value' => '4.56', 'reason' => 'Descuento adicional']);
+        $payload = array_replace($payload, ['reservation_invoice_version' => 2, 'payment_condition' => 'credit', 'payments' => []]);
+        $preview = ['reservation_invoice_version' => 2, 'customer_id' => $customer->id, 'items' => $payload['items'], 'discount' => $payload['discount']];
+        $validPreview = $this->postJson(route('credits.invoice-preview'), $preview)->assertOk()
+            ->assertJsonPath('data.lines.0.plan.original.net', '38.80')
+            ->assertJsonPath('data.lines.0.definitive.line_discount', '0.00')
+            ->assertJsonPath('data.lines.0.definitive.original_general_discount', '0.40')
+            ->assertJsonPath('data.lines.0.definitive.additional_general_discount', '3.56')
+            ->assertJsonPath('data.lines.1.definitive.additional_general_discount', '1.00')
+            ->assertJsonPath('data.totals.net', '41.04');
+        $this->postJson(route('credits.invoice-preview'), array_replace($preview, [
+            'discount' => ['type' => 'fixed', 'value' => '50.00', 'reason' => 'Excede la base'],
+        ]))->assertUnprocessable()->assertJsonValidationErrors('discount.value');
+        $payload['reservation_preview_fingerprint'] = $validPreview->json('data.fingerprint');
+        $this->post(route('sales.store'), $payload)->assertSessionHasNoErrors();
+        $this->assertSame('41.04', Sale::query()->sole()->credit_balance);
+        $this->assertSame('38.80', CreditReceiptLineInvoice::query()->sole()->amount);
+        $this->assertSame('32.04', CreditReceiptLineInvoice::query()->sole()->definitive_commercial['net']);
+        $this->assertDatabaseHas('customer_account_movements', ['customer_id' => $customer->id, 'type' => 'charge', 'amount' => '41.04']);
+    }
+
+    public function test_v2_preview_and_checkout_reject_incomplete_or_inconsistent_persisted_allocations(): void
+    {
+        config(['credit-reservations.commercial_invoice_v2' => true]);
+        [$business, $user] = $this->tenant(modules: ['pos', 'cash_register', 'credits'], role: 'owner', allowManualPrice: true, enableCredits: true);
+        $product = $this->product($business, stock: 10, salePrice: 10);
+        $this->actingAs($user)->post(route('credits.receipts.store'), $this->creditPayload($product, 10))->assertSessionHasNoErrors();
+        $line = CreditReceiptLine::query()->sole();
+        $customer = $line->receipt()->firstOrFail()->customer()->firstOrFail();
+        $this->openCashRegister($business, $user);
+        $payload = $this->salePayload($product, quantity: 4, total: 36, customer: $customer->only(['id', 'name', 'doc_type', 'doc_number', 'country']),
+            itemOverrides: ['credit_line_id' => $line->id, 'reservation_commercial' => ['unit_price' => '9.00']])
+            + ['reservation_invoice_version' => 2];
+        $payload['reservation_preview_fingerprint'] = $this->reservationPreviewFingerprint($payload);
+        $this->post(route('sales.store'), $payload)->assertSessionHasNoErrors();
+        $allocation = CreditReceiptLineInvoice::query()->sole();
+        $terms = $allocation->definitive_commercial;
+
+        $payload['idempotency_key'] .= '-remaining';
+        $payload['items'][0]['quantity'] = '1';
+        $payload['payments'][0]['amount'] = '9.00';
+        $preview = ['reservation_invoice_version' => 2, 'customer_id' => $customer->id, 'items' => $payload['items']];
+        foreach ([
+            [2, []],
+            [2, array_diff_key($terms, ['additional_general_discount' => true])],
+            [2, array_replace($terms, ['unit_price' => '9.001'])],
+            [2, array_replace($terms, ['line_discount' => '-0.01', 'net' => '36.01'])],
+            [2, array_replace($terms, ['line_discount' => '0.01', 'net' => '35.99'])],
+            [2, array_replace($terms, ['gross' => '36.01', 'net' => '36.01'])],
+            [2, array_replace($terms, ['original_general_discount' => '0.01', 'net' => '35.99'])],
+            [2, array_replace($terms, ['net' => '35.99'])],
+            [3, $terms],
+        ] as [$version, $invalidTerms]) {
+            $allocation->update(['commercial_contract_version' => $version, 'definitive_commercial' => $invalidTerms]);
+            $this->postJson(route('credits.invoice-preview'), $preview)->assertUnprocessable()->assertJsonValidationErrors('lines');
+            $this->postJson(route('sales.store'), $payload)->assertUnprocessable()->assertJsonValidationErrors('items');
+        }
+
+        $this->assertDatabaseCount('sales', 1);
+        $this->assertDatabaseCount('sale_payments', 1);
+        $this->assertDatabaseCount('credit_receipt_line_invoice', 1);
+        $this->assertSame('60.00', $line->fresh()->pending_total);
+        $allocation->update(['commercial_contract_version' => 2, 'definitive_commercial' => $terms]);
+        $allocation->update(['amount' => '40.01']);
+        $this->postJson(route('credits.invoice-preview'), $preview)->assertUnprocessable()->assertJsonValidationErrors('lines');
+        $allocation->update(['amount' => '40.00']);
+        $this->postJson(route('credits.invoice-preview'), $preview)->assertOk()->assertJsonPath('data.totals.net', '9.00');
+    }
+
+    #[\PHPUnit\Framework\Attributes\DataProvider('ferrymasV2ReservationCases')]
+    public function test_ferrymas_v2_reservation_preserves_original_balance_and_certifies_definitive_money(
+        ?string $generalAmount, string $total, string $lineNet, string $generalShare, string $fiscalDiscount,
+    ): void {
+        config(['credit-reservations.commercial_invoice_v2' => true]);
+        Http::preventStrayRequests();
+        [$business, $user] = $this->tenant(country: 'GT', modules: ['pos', 'cash_register', 'credits', 'discounts', 'fel_gt'], role: 'owner', allowManualPrice: true, allowInvoices: true, enableCredits: true);
+        $this->felSettings($business);
+        $this->setConfirmedFelBranchLocation($business);
+        $product = $this->product($business, name: 'Ferrymas', stock: 120, salePrice: 9.85);
+        $this->actingAs($user)->post(route('credits.receipts.store'), $this->creditPayload($product, 100))->assertSessionHasNoErrors();
+        $line = CreditReceiptLine::query()->sole();
+        $receipt = $line->receipt()->firstOrFail();
+        $customer = $receipt->customer()->firstOrFail();
+        $original = $line->only(['quantity', 'unit_price', 'subtotal_before_discount', 'line_discount_amount', 'general_discount_amount', 'total_after_discount']);
+        $this->openCashRegister($business, $user);
+        $this->mockRealIntentPayload($this->successfulIntentCertification('FERRYMAS-RES-V2'));
+        $items = [[
+            'product' => $product, 'quantity' => 90, 'credit_line_id' => $line->id,
+            'reservation_commercial' => [
+                'unit_price' => '9.67',
+                'line_discount' => ['type' => 'fixed', 'value' => '0.56', 'reason' => 'Ajuste Ferrymas'],
+            ],
+        ]];
+        $discount = null;
+        if ($generalAmount !== null) {
+            $other = $this->product($business, name: 'Producto normal', stock: 5, salePrice: 20);
+            $items[] = ['product' => $other, 'quantity' => 1];
+            $discount = ['type' => 'fixed', 'value' => $generalAmount, 'reason' => 'Descuento distribuido'];
+        }
+
+        $payload = $this->salePayload($product, quantity: 90, total: (float) $total, documentType: 'invoice',
+            customer: $customer->only(['id', 'name', 'doc_type', 'doc_number', 'country']), items: $items, discount: $discount)
+            + ['reservation_invoice_version' => 2];
+        $preview = $this->postJson(route('credits.invoice-preview'), [
+            'reservation_invoice_version' => 2, 'customer_id' => $customer->id, 'items' => $payload['items'], 'discount' => $discount,
+        ])->assertOk()
+            ->assertJsonPath('data.lines.0.plan.original.net', '886.50')
+            ->assertJsonPath('data.lines.0.definitive.unit_price', '9.67')
+            ->assertJsonPath('data.lines.0.definitive.gross', '870.30')
+            ->assertJsonPath('data.lines.0.definitive.line_discount', '0.56')
+            ->assertJsonPath('data.lines.0.definitive.additional_general_discount', $generalShare)
+            ->assertJsonPath('data.lines.0.definitive.net', $lineNet)
+            ->assertJsonPath('data.totals.net', $total);
+        if ($discount !== null) {
+            $preview->assertJsonPath('data.lines.1.definitive.additional_general_discount', '0.01')
+                ->assertJsonPath('data.lines.1.definitive.net', '19.99');
+        }
+
+        $payload['reservation_preview_fingerprint'] = $preview->json('data.fingerprint');
+        $this->post(route('sales.store'), $payload)->assertSessionHasNoErrors();
+        $sale = Sale::query()->sole();
+        $item = $sale->items()->where('product_id', $product->id)->sole();
+        $this->assertSame('90.0000', $item->quantity);
+        $this->assertSame('9.67', $item->unit_price);
+        $this->assertSame('870.30', $item->total_before_discount);
+        $this->assertSame('0.56', $item->line_discount_amount);
+        $this->assertSame($generalShare, $item->general_discount_amount);
+        $this->assertSame($lineNet, $item->total);
+        $this->assertSame($total, $sale->total);
+        $this->assertSame($total, $sale->payments()->sole()->amount);
+        $this->assertSame($total, CashMovement::query()->where('type', 'sale_cash')->sole()->amount);
+        if ($discount !== null) {
+            $this->assertSame('0.01', $sale->items()->where('product_id', $other->id)->sole()->general_discount_amount);
+        }
+
+        $fiscal = FiscalDocumentIntent::query()->sole()->fiscal_payload;
+        $fiscalItem = collect($fiscal['Items'])->firstWhere('Description', $product->name);
+        $this->assertEquals(90, $fiscalItem['Qty']);
+        $this->assertSame(9.67, $fiscalItem['Price']);
+        $this->assertEquals((float) $fiscalDiscount, data_get($fiscalItem, 'Discounts.Discount.0.Amount'));
+        $this->assertEquals((float) $lineNet, data_get($fiscalItem, 'Totals.TotalItem'));
+        $this->assertEquals((float) $total, data_get($fiscal, 'Totals.GrandTotal.InvoiceTotal'));
+
+        $allocation = CreditReceiptLineInvoice::query()->sole();
+        $this->assertSame('90.0000', $allocation->quantity);
+        $this->assertSame('886.50', $allocation->amount);
+        $this->assertSame($lineNet, $allocation->definitive_commercial['net']);
+        $this->assertSame('10.0000', $line->fresh()->qty_pending);
+        $this->assertSame('98.50', $line->fresh()->pending_total);
+        $this->assertSame('98.50', $receipt->fresh()->pending_total);
+        $this->assertSame('985.00', $receipt->fresh()->total);
+        $this->assertSame($original, $line->fresh()->only(array_keys($original)));
+    }
+
+    public static function ferrymasV2ReservationCases(): array
+    {
+        return [
+            'sin descuento adicional' => [null, '869.74', '869.74', '0.00', '0.56'],
+            'reparte veinticinco centavos' => ['0.25', '889.49', '869.50', '0.24', '0.80'],
+        ];
+    }
+
+    public function test_v2_confirmed_fel_cancellation_retries_local_finalization_without_reversing_twice(): void
+    {
+        config(['credit-reservations.commercial_invoice_v2' => true, 'digifact.cancel_invoice_enabled' => true]);
+        Http::preventStrayRequests();
+        [$business, $user] = $this->tenant(country: 'GT', modules: ['pos', 'cash_register', 'credits', 'fel_gt'], role: 'owner', allowManualPrice: true, allowInvoices: true, enableCredits: true);
+        $this->felSettings($business)->update(['token' => 'cached-token', 'token_expires_at' => now()->addHour()]);
+        $this->setConfirmedFelBranchLocation($business);
+        $product = $this->product($business, stock: 10, salePrice: 10);
+        $this->actingAs($user)->post(route('credits.receipts.store'), $this->creditPayload($product, 10))->assertSessionHasNoErrors();
+        $line = CreditReceiptLine::query()->sole();
+        $customer = $line->receipt()->firstOrFail()->customer()->firstOrFail();
+        $this->openCashRegister($business, $user);
+        $this->mockRealIntentPayload($this->successfulIntentCertification('FEL-CANCEL-V2'));
+        $payload = $this->salePayload($product, quantity: 4, total: 36, documentType: 'invoice',
+            customer: $customer->only(['id', 'name', 'doc_type', 'doc_number', 'country']),
+            itemOverrides: ['credit_line_id' => $line->id, 'reservation_commercial' => ['unit_price' => '9.00']])
+            + ['reservation_invoice_version' => 2];
+        $payload['reservation_preview_fingerprint'] = $this->reservationPreviewFingerprint($payload);
+        $this->post(route('sales.store'), $payload)->assertSessionHasNoErrors();
+
+        $sale = Sale::query()->sole();
+        $allocation = CreditReceiptLineInvoice::query()->sole();
+        $terms = $allocation->definitive_commercial;
+        $this->assertSame('40.00', $allocation->amount);
+        $this->assertSame('36.00', $terms['net']);
+        $this->assertSame('36.00', $sale->total);
+        $this->assertSame('60.00', $line->fresh()->pending_total);
+
+        Http::fake(['*CancelFelGT' => Http::response(['Codigo' => '1', 'Autorizacion' => $sale->fel_uuid])]);
+        $session = CashRegisterSession::query()->where('business_id', $business->id)->sole();
+        $session->update(['status' => 'closed']);
+        $cancel = ['idempotency_key' => 'v2-fel-cancel-retry', 'reason' => 'Corrección de prueba'];
+        $this->post(route('sales.cancel', $sale), $cancel)->assertSessionHasErrors('cash_register');
+        $cancellation = FelCancellationRequest::query()->sole();
+        $this->assertSame(FelCancellationRequest::CONFIRMED, $cancellation->status);
+        $this->assertNull($cancellation->finalized_at);
+        $this->assertNull($allocation->fresh()->reversed_at);
+        $this->assertSame('completed', $sale->fresh()->status);
+        $this->assertSame('6.0000', $line->fresh()->qty_pending);
+        $this->assertSame('60.00', $line->fresh()->pending_total);
+
+        $session->update(['status' => 'open']);
+        $this->post(route('sales.cancel', $sale), $cancel)->assertSessionHasNoErrors();
+        $reversedAt = $allocation->fresh()->reversed_at;
+        $this->post(route('sales.cancel', $sale), array_replace($cancel, ['idempotency_key' => 'v2-fel-cancel-replay']))->assertSessionHasNoErrors();
+
+        $this->assertNotNull($reversedAt);
+        $this->assertEquals($reversedAt, $allocation->fresh()->reversed_at);
+        $this->assertSame('cancelled', $sale->fresh()->status);
+        $this->assertNotNull($cancellation->fresh()->finalized_at);
+        $this->assertSame('10.0000', $line->fresh()->qty_pending);
+        $this->assertSame('0.0000', $line->fresh()->qty_invoiced);
+        $this->assertSame('100.00', $line->fresh()->pending_total);
+        $this->assertSame('100.00', $line->receipt()->firstOrFail()->pending_total);
+        $this->assertSame('40.00', $allocation->fresh()->amount);
+        $this->assertSame($terms, $allocation->fresh()->definitive_commercial);
+        $this->assertSame('-36.00', CashMovement::query()->where('type', 'sale_cash_cancel')->sole()->amount);
+        $this->assertSame('4.0000', StockMovement::query()->where('type', 'sale_cancel')->sole()->quantity);
+        Http::assertSentCount(1);
+    }
+
+    public function test_v2_reservation_enforces_the_manual_price_floor_after_combined_discounts(): void
+    {
+        config(['credit-reservations.commercial_invoice_v2' => true]);
+        [$business, $user] = $this->tenant(modules: ['pos', 'cash_register', 'credits', 'discounts'], role: 'owner', allowManualPrice: true, enableCredits: true);
+        $business->tenantSetting()->firstOrFail()->update([
+            'manual_price_percentage_mode' => ManualPricePolicy::MODE_PRICE_DISCOUNT,
+            'manual_price_max_discount_percent' => 10,
+        ]);
+        $product = $this->product($business, stock: 10, salePrice: 10);
+        $reservation = $this->creditPayload($product, 1);
+        $reservation['discount'] = ['type' => 'fixed', 'value' => '0.20', 'reason' => 'Original'];
+        $this->actingAs($user)->post(route('credits.receipts.store'), $reservation)->assertSessionHasNoErrors();
+        $line = CreditReceiptLine::query()->sole();
+        $customer = $line->receipt()->firstOrFail()->customer()->firstOrFail();
+        $this->openCashRegister($business, $user);
+        $payload = $this->salePayload($product, quantity: 1, total: 8.90, customer: $customer->only(['id', 'name', 'doc_type', 'doc_number', 'country']),
+            discount: ['type' => 'fixed', 'value' => '0.30', 'reason' => 'Adicional'],
+            itemOverrides: ['credit_line_id' => $line->id, 'reservation_commercial' => [
+                'unit_price' => '9.50',
+                'line_discount' => ['type' => 'fixed', 'value' => '0.10', 'reason' => 'Descuento de línea'],
+            ]]) + ['reservation_invoice_version' => 2];
+        $preview = ['reservation_invoice_version' => 2, 'customer_id' => $customer->id, 'items' => $payload['items'], 'discount' => $payload['discount']];
+        $aboveMinimum = $this->postJson(route('credits.invoice-preview'), array_replace($preview, ['discount' => null]))->assertOk()
+            ->assertJsonPath('data.totals.net', '9.20');
+        $this->postJson(route('credits.invoice-preview'), $preview)->assertUnprocessable()
+            ->assertJsonValidationErrors(['items' => ManualPricePolicy::INVALID_PRICE_MESSAGE]);
+        $payload['reservation_preview_fingerprint'] = $aboveMinimum->json('data.fingerprint');
+        $this->postJson(route('sales.store'), $payload)->assertUnprocessable()
+            ->assertJsonValidationErrors(['items' => ManualPricePolicy::INVALID_PRICE_MESSAGE]);
+        $this->assertDatabaseCount('sales', 0);
+        $this->assertDatabaseCount('credit_receipt_line_invoice', 0);
+        $this->assertSame('9.80', $line->fresh()->pending_total);
+        $payload['discount']['value'] = '0.20';
+        $payload['payments'][0]['amount'] = '9.00';
+
+        $payload['idempotency_key'] = 'test-sale-'
+            .str_replace('.', '-', uniqid('', true));
+
+        $validPreview = $this->postJson(
+            route('credits.invoice-preview'),
+            array_replace($preview, ['discount' => $payload['discount']])
+        )->assertOk()
+            ->assertJsonPath('data.totals.net', '9.00');
+
+        $payload['reservation_preview_fingerprint'] = $validPreview->json('data.fingerprint');
+        $this->post(route('sales.store'), $payload)
+            ->assertRedirect()
+            ->assertSessionHasNoErrors();
+
+        $this->assertDatabaseCount('sales', 1);
+        $this->assertSame('9.00', Sale::query()->sole()->total);
+    }
+
+    public function test_v2_restoring_price_and_line_discount_recovers_the_unmodified_preview(): void
+    {
+        config(['credit-reservations.commercial_invoice_v2' => true]);
+        [$business, $user] = $this->tenant(modules: ['pos', 'credits', 'discounts'], role: 'owner', allowManualPrice: true, enableCredits: true);
+        $product = $this->product($business, stock: 10, salePrice: 10);
+        $reservation = $this->creditPayload($product, 2);
+        $reservation['items'][0]['line_discount_amount'] = '2.00';
+        $reservation['items'][0]['line_discount_reason'] = 'Descuento original';
+        $this->actingAs($user)->post(route('credits.receipts.store'), $reservation)->assertSessionHasNoErrors();
+        $line = CreditReceiptLine::query()->sole();
+        $customer = $line->receipt()->firstOrFail()->customer()->firstOrFail();
+        $preview = [
+            'reservation_invoice_version' => 2, 'customer_id' => $customer->id,
+            'items' => [['product_id' => $product->id, 'quantity' => 1, 'credit_line_id' => $line->id]],
+        ];
+        $original = $this->postJson(route('credits.invoice-preview'), $preview)->assertOk()
+            ->assertJsonPath('data.lines.0.definitive.unit_price', '10.00')
+            ->assertJsonPath('data.lines.0.definitive.line_discount', '1.00')
+            ->assertJsonPath('data.totals.net', '9.00')->json('data.fingerprint');
+
+        $preview['items'][0]['reservation_commercial'] = [
+            'unit_price' => '11.00',
+            'line_discount' => ['type' => 'percent', 'value' => '20.00', 'reason' => 'Sustitución'],
+        ];
+        $changed = $this->postJson(route('credits.invoice-preview'), $preview)->assertOk()
+            ->assertJsonPath('data.lines.0.definitive.line_discount', '2.20')
+            ->assertJsonPath('data.totals.net', '8.80')->json('data.fingerprint');
+        $this->assertNotSame($original, $changed);
+
+        unset($preview['items'][0]['reservation_commercial']['unit_price']);
+        $preview['items'][0]['reservation_commercial']['line_discount']['value'] = '0.00';
+        $this->postJson(route('credits.invoice-preview'), $preview)->assertOk()
+            ->assertJsonPath('data.lines.0.definitive.unit_price', '10.00')
+            ->assertJsonPath('data.lines.0.definitive.line_discount', '0.00')
+            ->assertJsonPath('data.totals.net', '10.00');
+        unset($preview['items'][0]['reservation_commercial']);
+        $this->postJson(route('credits.invoice-preview'), $preview)->assertOk()
+            ->assertJsonPath('data.fingerprint', $original)->assertJsonPath('data.totals.net', '9.00');
+        $this->assertSame('18.00', $line->fresh()->pending_total);
+        $this->assertDatabaseCount('stock_movements', 0);
+    }
+
+    public function test_v2_credit_checkout_rejects_missing_and_stale_preview_after_catalog_repricing(): void
+    {
+        config(['credit-reservations.commercial_invoice_v2' => true]);
+        [$business, $user] = $this->tenant(modules: ['pos', 'credits'], role: 'owner', enableCredits: true);
+        $product = $this->product($business, stock: 10, salePrice: 10);
+        $extra = $this->product($business, name: 'Producto de catálogo', stock: 10, salePrice: 20);
+        $this->actingAs($user)->post(route('credits.receipts.store'), $this->creditPayload($product, 4))->assertSessionHasNoErrors();
+        $line = CreditReceiptLine::query()->sole();
+        $customer = $line->receipt()->firstOrFail()->customer()->firstOrFail();
+        $payload = array_replace($this->salePayload($product, quantity: 1, total: 30,
+            customer: $customer->only(['id', 'name', 'doc_type', 'doc_number', 'country']),
+            items: [
+                ['product' => $product, 'quantity' => 1, 'credit_line_id' => $line->id],
+                ['product' => $extra, 'quantity' => 1],
+            ]), ['reservation_invoice_version' => 2, 'payment_condition' => 'credit', 'payments' => []]);
+        $this->postJson(route('sales.store'), $payload)->assertUnprocessable()
+            ->assertJsonValidationErrors('reservation_preview_fingerprint');
+        $payload['reservation_preview_fingerprint'] = $this->reservationPreviewFingerprint($payload);
+        $this->assertSame($payload['reservation_preview_fingerprint'], $this->reservationPreviewFingerprint($payload));
+
+        ProductPrice::query()->where('product_id', $extra->id)->update(['price' => '21.00']);
+        $this->postJson(route('sales.store'), $payload)->assertUnprocessable()
+            ->assertJsonValidationErrors('reservation_preview_fingerprint');
+        $this->postJson(route('sales.store'), $payload)->assertUnprocessable()
+            ->assertJsonValidationErrors('reservation_preview_fingerprint');
+        foreach (['sales', 'sale_payments', 'cash_movements', 'stock_movements', 'customer_account_movements', 'fiscal_document_intents', 'credit_receipt_line_invoice'] as $table) {
+            $this->assertDatabaseCount($table, 0);
+        }
+        $this->assertSame('40.00', $line->fresh()->pending_total);
+
+        $newFingerprint = $this->reservationPreviewFingerprint($payload);
+        $this->assertNotSame($payload['reservation_preview_fingerprint'], $newFingerprint);
+        $payload['reservation_preview_fingerprint'] = $newFingerprint;
+        $payload['idempotency_key'] .= '-reviewed';
+        $this->post(route('sales.store'), $payload)->assertSessionHasNoErrors();
+        $this->assertSame('31.00', Sale::query()->sole()->credit_balance);
+        $this->assertSame('10.00', CreditReceiptLineInvoice::query()->sole()->amount);
+    }
+
+    public function test_v2_checkout_rejects_preview_when_another_sale_consumes_original_reservation_balance(): void
+    {
+        config(['credit-reservations.commercial_invoice_v2' => true]);
+        Http::preventStrayRequests();
+        [$business, $user] = $this->tenant(modules: ['pos', 'credits', 'cash_register', 'fel_gt'], role: 'owner', allowInvoices: true, enableCredits: true);
+        $this->felSettings($business);
+        $this->setConfirmedFelBranchLocation($business);
+        $digifact = Mockery::mock(DigifactInvoiceService::class);
+        $digifact->shouldReceive('buildIntentPayload', 'certifyIntent')->never();
+        $this->app->instance(DigifactInvoiceService::class, $digifact);
+        $product = $this->product($business, stock: 10, salePrice: 10);
+        $this->actingAs($user)->post(route('credits.receipts.store'), $this->creditPayload($product, 4))->assertSessionHasNoErrors();
+        $line = CreditReceiptLine::query()->sole();
+        $customer = $line->receipt()->firstOrFail()->customer()->firstOrFail();
+        $this->openCashRegister($business, $user);
+        $payload = $this->salePayload($product, quantity: 1, total: 10,
+            customer: $customer->only(['id', 'name', 'doc_type', 'doc_number', 'country']),
+            itemOverrides: ['credit_line_id' => $line->id]);
+        $v2 = array_replace($payload, [
+            'reservation_invoice_version' => 2,
+            'idempotency_key' => 'v2-consumption-stale-preview',
+            'document_type' => 'invoice',
+        ]);
+        $v2['reservation_preview_fingerprint'] = $this->reservationPreviewFingerprint($v2);
+
+        $this->post(route('sales.store'), $payload)->assertSessionHasNoErrors();
+        $this->postJson(route('sales.store'), $v2)->assertUnprocessable()
+            ->assertJsonValidationErrors('reservation_preview_fingerprint');
+        $this->assertDatabaseCount('sales', 1);
+        $this->assertDatabaseCount('sale_payments', 1);
+        $this->assertDatabaseCount('credit_receipt_line_invoice', 1);
+        $this->assertDatabaseCount('fiscal_document_intents', 0);
+        $this->assertSame('3.0000', $line->fresh()->qty_pending);
+        $this->assertSame('30.00', $line->fresh()->pending_total);
+    }
+
+    public function test_v2_fiscal_intent_recovers_with_frozen_final_money_and_original_reservation_money(): void
+    {
+        config(['credit-reservations.commercial_invoice_v2' => true]);
+        [$business, $user] = $this->tenant(country: 'GT', modules: ['pos', 'cash_register', 'credits', 'fel_gt'], role: 'owner', allowManualPrice: true, allowInvoices: true, enableCredits: true);
+        $this->felSettings($business);
+        $this->setConfirmedFelBranchLocation($business);
+        $product = $this->product($business, stock: 20, salePrice: 10);
+        $this->actingAs($user)->post(route('credits.receipts.store'), $this->creditPayload($product, 10))->assertSessionHasNoErrors();
+        $line = CreditReceiptLine::query()->sole();
+        $customer = $line->receipt()->firstOrFail()->customer()->firstOrFail();
+        $this->openCashRegister($business, $user);
+        $session = CashRegisterSession::query()->where('business_id', $business->id)->sole();
+        $calls = 0;
+        $this->mockRealIntentPayload(function () use ($session, &$calls): array {
+            $calls++;
+            $session->update(['status' => 'closed']);
+            return ($this->successfulIntentCertification('UUID-CREDIT-V2'))();
+        });
+        $payload = $this->salePayload($product, quantity: 4, total: 44, documentType: 'invoice',
+            customer: $customer->only(['id', 'name', 'doc_type', 'doc_number', 'country']),
+            itemOverrides: ['credit_line_id' => $line->id, 'reservation_commercial' => ['unit_price' => '11.00']])
+            + ['reservation_invoice_version' => 2];
+        $payload['payments'] = [['method' => 'cash', 'amount' => 40], ['method' => 'card', 'amount' => 4]];
+        $payload['reservation_preview_fingerprint'] = $this->reservationPreviewFingerprint($payload);
+        $this->from(route('sales.create'))->post(route('sales.store'), $payload)->assertSessionHasErrors('document_type');
+        $intent = FiscalDocumentIntent::query()->sole();
+        $this->assertSame(FiscalDocumentIntent::CERTIFIED, $intent->status);
+        $this->assertSame(2, data_get($intent->operation_payload, 'credit_reservation_invoice_plan.version'));
+        $this->assertSame('40.00', data_get($intent->operation_payload, 'credit_reservation_invoice_plan.lines.0.original.net'));
+        $this->assertSame('44.00', data_get($intent->operation_payload, 'credit_reservation_invoice_plan.lines.0.definitive.net'));
+        $this->assertEquals(44, data_get($intent->fiscal_payload, 'Items.0.Totals.TotalItem'));
+        $this->assertDatabaseCount('credit_receipt_line_invoice', 0);
+
+        config(['credit-reservations.commercial_invoice_v2' => false]);
+        $product->update(['sale_price' => 25]);
+        $session->update(['status' => 'open']);
+        $service = app(FiscalDocumentIntentService::class);
+        $service->retryFinalization($intent);
+        $service->retryFinalization($intent->refresh());
+        $this->assertSame(FiscalDocumentIntent::FINALIZED, $intent->fresh()->status);
+        $sale = Sale::query()->sole();
+        $this->assertSame('44.00', $sale->total);
+        $this->assertSame(['40.00', '4.00'], $sale->payments()->orderBy('id')->pluck('amount')->all());
+        $this->assertSame('40.00', CreditReceiptLineInvoice::query()->sole()->amount);
+        $this->assertSame('60.00', $line->fresh()->pending_total);
+        $this->assertSame(1, $calls);
+    }
+
+    public function test_v2_ambiguous_fel_keeps_the_reservation_held_and_replays_without_a_second_certification(): void
+    {
+        config(['credit-reservations.commercial_invoice_v2' => true]);
+        [$business, $user] = $this->tenant(country: 'GT', modules: ['pos', 'cash_register', 'credits', 'fel_gt'], role: 'owner', allowManualPrice: true, allowInvoices: true, enableCredits: true);
+        $this->felSettings($business);
+        $this->setConfirmedFelBranchLocation($business);
+        $product = $this->product($business, stock: 20, salePrice: 10);
+        $this->actingAs($user)->post(route('credits.receipts.store'), $this->creditPayload($product, 10))->assertSessionHasNoErrors();
+        $line = CreditReceiptLine::query()->sole();
+        $customer = $line->receipt()->firstOrFail()->customer()->firstOrFail();
+        $this->openCashRegister($business, $user);
+        $calls = 0;
+        $this->mockRealIntentPayload(function () use (&$calls) {
+            $calls++;
+            throw new FelException('Respuesta ambigua simulada');
+        });
+        $payload = $this->salePayload($product, quantity: 4, total: 36, documentType: 'invoice',
+            customer: $customer->only(['id', 'name', 'doc_type', 'doc_number', 'country']),
+            itemOverrides: ['credit_line_id' => $line->id, 'reservation_commercial' => ['unit_price' => '9.00']])
+            + ['reservation_invoice_version' => 2];
+        $payload['reservation_preview_fingerprint'] = $this->reservationPreviewFingerprint($payload);
+        $this->from(route('sales.create'))->post(route('sales.store'), $payload)->assertSessionHas('warning');
+        $intent = FiscalDocumentIntent::query()->sole();
+        $this->assertSame(FiscalDocumentIntent::UNKNOWN, $intent->status);
+        config(['credit-reservations.commercial_invoice_v2' => false]);
+        $this->post(route('sales.store'), $payload)->assertSessionHas('warning');
+        config(['credit-reservations.commercial_invoice_v2' => true]);
+        $second = array_replace($payload, ['idempotency_key' => 'v2-ordinary-blocked-by-fel', 'document_type' => 'receipt']);
+        $this->post(route('sales.store'), $second)->assertSessionHasErrors('items');
+        $this->assertDatabaseCount('fiscal_document_intents', 1);
+        $this->assertDatabaseCount('sales', 0);
+        $this->assertDatabaseCount('credit_receipt_line_invoice', 0);
+        $this->assertSame('100.00', $line->fresh()->pending_total);
+        $this->assertSame(1, $calls);
+    }
+
     public function test_ordinary_credit_reservation_invoice_uses_the_discount_snapshot_and_persists_its_allocation(): void
     {
+        config(['credit-reservations.commercial_invoice_v2' => false]);
         [$business, $user] = $this->tenant(modules: ['pos', 'cash_register', 'credits', 'discounts'], role: 'owner', enableCredits: true);
         $product = $this->product($business, stock: 10, salePrice: 58.45);
         $reservation = $this->creditPayload($product, 1);
@@ -5954,7 +6694,7 @@ class CriticalPosFelFlowTest extends TestCase
         $this->assertDatabaseCount('cash_movements', 0);
         $this->assertDatabaseCount('stock_movements', 0);
         $this->assertSame(10.0, (float) ProductBranchStock::query()->where('product_id', $product->id)->value('stock'));
-        $this->assertSame(2, $line->refresh()->qty_pending);
+        $this->assertSame('2.0000', $line->refresh()->qty_pending);
         $this->assertSame($receipt->customer_id, $receipt->refresh()->customer_id);
         $this->assertSame('Cliente no titular', $otherCustomer->refresh()->name);
     }
@@ -6003,7 +6743,7 @@ class CriticalPosFelFlowTest extends TestCase
         $this->assertDatabaseCount('cash_movements', 0);
         $this->assertDatabaseCount('stock_movements', 0);
         $this->assertSame('CF personalizado original', $customer->refresh()->name);
-        $this->assertSame(1, $line->refresh()->qty_pending);
+        $this->assertSame('1.0000', $line->refresh()->qty_pending);
         $this->assertSame(10.0, (float) ProductBranchStock::query()->where('product_id', $product->id)->value('stock'));
     }
 
@@ -6035,7 +6775,7 @@ class CriticalPosFelFlowTest extends TestCase
             ->assertSessionHasErrors('customer.doc_number');
 
         $this->assertDatabaseCount('sales', 0);
-        $this->assertSame(1, $line->refresh()->qty_pending);
+        $this->assertSame('1.0000', $line->refresh()->qty_pending);
         $this->assertFalse((bool) $customer->refresh()->is_final_consumer);
     }
 
@@ -6067,7 +6807,7 @@ class CriticalPosFelFlowTest extends TestCase
 
         $this->assertDatabaseCount('sales', 0);
         $this->assertSame('GT', $customer->refresh()->country);
-        $this->assertSame(1, $line->refresh()->qty_pending);
+        $this->assertSame('1.0000', $line->refresh()->qty_pending);
     }
 
     public function test_credit_reservation_checkout_allows_its_owner_and_additional_normal_products(): void
@@ -6101,7 +6841,7 @@ class CriticalPosFelFlowTest extends TestCase
             ->assertSessionHasNoErrors();
 
         $this->assertDatabaseCount('sales', 1);
-        $this->assertSame(0, $line->refresh()->qty_pending);
+        $this->assertSame('0.0000', $line->refresh()->qty_pending);
         $this->assertSame(9.0, (float) ProductBranchStock::query()->where('product_id', $reservedProduct->id)->value('stock'));
         $this->assertSame(4.0, (float) ProductBranchStock::query()->where('product_id', $normalProduct->id)->value('stock'));
     }
@@ -6110,29 +6850,16 @@ class CriticalPosFelFlowTest extends TestCase
     {
         [$business, $user] = $this->tenant(modules: ['pos', 'cash_register', 'credits'], role: 'owner', enableCredits: true);
         $product = $this->product($business, stock: 10, salePrice: 100);
-        $customer = Customer::query()->create([
-            'business_id' => $business->id,
-            'name' => 'Cliente histórico',
-            'doc_type' => 'NIT',
-            'doc_number' => '12345678',
-            'country' => 'GT',
-            'name_locked' => false,
-            'tax_lookup_verified_at' => null,
-        ]);
-        $reservation = $this->creditPayload($product, 2);
-        $reservation['customer'] = [
-            'id' => $customer->id,
-            'name' => $customer->name,
-            'doc_type' => 'NIT',
-            'doc_number' => '12345678',
-            'country' => 'GT',
-        ];
-        $this->actingAs($user)->post(route('credits.receipts.store'), $reservation)->assertSessionHasNoErrors();
-
-        $line = CreditReceiptLine::query()->sole();
-        $this->assertNull($customer->refresh()->tax_lookup_verified_at);
-        $this->assertFalse((bool) $customer->name_locked);
+        $branch = BranchInventory::defaultBranchForBusiness($business);
+        $line = $this->creditReservation($business, $branch, $product, 2);
+        $receipt = $line->receipt()->firstOrFail();
+        $customer = $receipt->customer()->firstOrFail();
+        $customer->update(['name' => 'Cliente histórico', 'doc_number' => '12345678']);
+        $receipt->update(['customer_name' => $customer->name, 'customer_doc_number' => $customer->doc_number]);
+        $this->assertNull($customer->fresh()->tax_lookup_verified_at);
+        $this->assertFalse((bool) $customer->fresh()->name_locked);
         $this->verifiedNitLookup($business, $customer->name, '12345678');
+        Http::preventStrayRequests();
         $this->openCashRegister($business, $user);
 
         $this->actingAs($user)
@@ -6157,7 +6884,7 @@ class CriticalPosFelFlowTest extends TestCase
         $this->assertSame($customer->id, $sale->customer_id);
         $this->assertSame('NIT', $sale->customer_doc_type);
         $this->assertSame('12345678', $sale->customer_doc_number);
-        $this->assertSame(0, $line->refresh()->qty_pending);
+        $this->assertSame('0.0000', $line->refresh()->qty_pending);
         $this->assertNotNull($customer->refresh()->tax_lookup_verified_at);
         $this->assertTrue((bool) $customer->name_locked);
     }
@@ -6166,31 +6893,20 @@ class CriticalPosFelFlowTest extends TestCase
     {
         [$business, $user] = $this->tenant(modules: ['pos', 'cash_register', 'credits'], role: 'owner', enableCredits: true);
         $product = $this->product($business, stock: 10, salePrice: 100);
-        $customer = Customer::query()->create([
-            'business_id' => $business->id,
-            'name' => 'Cliente histórico ambiguo',
-            'doc_type' => 'NIT',
-            'doc_number' => '12345678',
-            'country' => 'GT',
-            'name_locked' => false,
-            'tax_lookup_verified_at' => null,
-        ]);
-        $reservation = $this->creditPayload($product, 1);
-        $reservation['customer'] = [
-            'id' => $customer->id,
-            'name' => $customer->name,
-            'doc_type' => 'NIT',
-            'doc_number' => '12345678',
-            'country' => 'GT',
-        ];
-        $this->actingAs($user)->post(route('credits.receipts.store'), $reservation)->assertSessionHasNoErrors();
-        $reservation['idempotency_key'] = 'test-credit-ambiguous-'.uniqid();
-        $this->actingAs($user)->post(route('credits.receipts.store'), $reservation)->assertSessionHasNoErrors();
-
-        $lines = CreditReceiptLine::query()->orderBy('id')->get();
-        CreditReceipt::query()->findOrFail($lines->last()->credit_receipt_id)->update([
-            'customer_doc_number' => '87654321',
-        ]);
+        $branch = BranchInventory::defaultBranchForBusiness($business);
+        $line = $this->creditReservation($business, $branch, $product, 1);
+        $receipt = $line->receipt()->firstOrFail();
+        $customer = $receipt->customer()->firstOrFail();
+        $customer->update(['name' => 'Cliente histórico', 'doc_number' => '12345678']);
+        $receipt->update(['customer_name' => $customer->name, 'customer_doc_number' => $customer->doc_number]);
+        $this->assertNull($customer->fresh()->tax_lookup_verified_at);
+        $this->assertFalse((bool) $customer->fresh()->name_locked);
+        $otherReceipt = $receipt->replicate();
+        $otherReceipt->fill(['receipt_number' => 2, 'customer_doc_number' => '87654321'])->save();
+        $otherLine = $line->replicate();
+        $otherLine->fill(['credit_receipt_id' => $otherReceipt->id])->save();
+        $lines = collect([$line, $otherLine]);
+        Http::preventStrayRequests();
         $this->openCashRegister($business, $user);
 
         $this->actingAs($user)
@@ -6216,8 +6932,8 @@ class CriticalPosFelFlowTest extends TestCase
         $this->assertDatabaseCount('sales', 0);
         $this->assertDatabaseCount('fiscal_document_intents', 0);
         $this->assertSame(10.0, (float) ProductBranchStock::query()->where('product_id', $product->id)->value('stock'));
-        $this->assertSame(1, $lines->first()->refresh()->qty_pending);
-        $this->assertSame(1, $lines->last()->refresh()->qty_pending);
+        $this->assertSame('1.0000', $lines->first()->refresh()->qty_pending);
+        $this->assertSame('1.0000', $lines->last()->refresh()->qty_pending);
     }
 
     public function test_credit_permissions_are_enforced(): void
@@ -6375,9 +7091,9 @@ class CriticalPosFelFlowTest extends TestCase
             'fel_establishment_code' => '10',
             'fel_establishment_name' => 'Sucursal Principal FEL',
             'fel_address' => '1 avenida 1-01',
-            'fel_postal_code' => '01010',
-            'fel_municipality' => 'Guatemala',
-            'fel_department' => 'Guatemala',
+            'fel_postal_code' => GuatemalaPostalCodes::forLocation('Huehuetenango', 'Huehuetenango'),
+            'fel_municipality' => 'Huehuetenango',
+            'fel_department' => 'Huehuetenango',
             'fel_country' => 'GT',
         ]);
 
@@ -6436,10 +7152,12 @@ class CriticalPosFelFlowTest extends TestCase
     {
         [$business] = $this->tenant(country: 'GT', modules: ['fel_gt'], allowInvoices: true);
         $settings = $this->felSettings($business);
-        $sale = $this->invoiceSale($business);
+        $sale = $this->invoiceSale($business, $this->setConfirmedFelBranchLocation($business));
         $builder = app(DigifactNucJsonBuilder::class);
 
         $sale->update([
+            'customer_department' => 'Huehuetenango',
+            'customer_municipality' => 'Huehuetenango',
             'customer_doc_type' => 'CUI',
             'customer_doc_number' => '2249256361307',
             'customer_name' => 'Emanuel Alejandro López López',
@@ -6990,7 +7708,7 @@ class CriticalPosFelFlowTest extends TestCase
 
         $this->actingAs($user)
             ->post(route('sales.store'), $missingCustomer)
-            ->assertSessionHasErrors('customer.doc_number');
+            ->assertSessionHasErrors(['customer.id' => 'Para una venta al crédito debes identificar un cliente distinto de Consumidor Final.']);
         $this->assertDatabaseCount('sales', 0);
 
         $cfCustomer = $this->salePayload($product, quantity: 1, total: 100, customer: [
@@ -7004,7 +7722,7 @@ class CriticalPosFelFlowTest extends TestCase
 
         $this->actingAs($user)
             ->post(route('sales.store'), $cfCustomer)
-            ->assertSessionHasErrors('customer.doc_number');
+            ->assertSessionHasErrors(['customer.id' => 'Para una venta al crédito debes identificar un cliente distinto de Consumidor Final.']);
         $this->assertDatabaseCount('sales', 0);
     }
 
@@ -7220,11 +7938,7 @@ class CriticalPosFelFlowTest extends TestCase
         $this->actingAs($user)->post(route('credits.receipts.store'), $this->creditPayload($product, 2))->assertSessionHasNoErrors();
         $line = CreditReceiptLine::query()->firstOrFail();
 
-        $payload = $this->salePayload($product, quantity: 2, total: 200, customer: [
-            'name' => 'Cliente crédito',
-            'doc_type' => 'NIT',
-            'doc_number' => '57289085',
-        ], itemOverrides: ['credit_line_id' => $line->id]);
+        $payload = $this->salePayload($product, quantity: 2, total: 200, customer: $line->receipt()->firstOrFail()->customer()->firstOrFail()->only(['id', 'name', 'doc_type', 'doc_number', 'country']), itemOverrides: ['credit_line_id' => $line->id]);
         $payload['payment_condition'] = 'credit';
         $payload['payments'] = [];
 
@@ -7233,7 +7947,7 @@ class CriticalPosFelFlowTest extends TestCase
 
         $this->assertTrue($sale->is_credit_sale);
         $this->assertDatabaseHas('customer_account_movements', ['sale_id' => $sale->id, 'type' => 'charge', 'amount' => 200]);
-        $this->assertSame(0, CreditReceiptLine::query()->firstOrFail()->qty_pending);
+        $this->assertSame('0.0000', $line->fresh()->qty_pending);
     }
 
     public function test_credit_reservation_invoiced_as_paid_sale_does_not_create_receivable_charge(): void
@@ -7246,18 +7960,14 @@ class CriticalPosFelFlowTest extends TestCase
         $line = CreditReceiptLine::query()->firstOrFail();
         $this->openCashRegister($business, $user);
 
-        $payload = $this->salePayload($product, quantity: 2, total: 200, customer: [
-            'name' => 'Cliente crédito',
-            'doc_type' => 'NIT',
-            'doc_number' => '57289085',
-        ], itemOverrides: ['credit_line_id' => $line->id]);
+        $payload = $this->salePayload($product, quantity: 2, total: 200, customer: $line->receipt()->firstOrFail()->customer()->firstOrFail()->only(['id', 'name', 'doc_type', 'doc_number', 'country']), itemOverrides: ['credit_line_id' => $line->id]);
 
         $this->actingAs($user)->post(route('sales.store'), $payload)->assertSessionHasNoErrors();
 
         $sale = Sale::query()->firstOrFail();
         $this->assertFalse($sale->is_credit_sale);
         $this->assertDatabaseMissing('customer_account_movements', ['sale_id' => $sale->id, 'type' => 'charge']);
-        $this->assertSame(0, CreditReceiptLine::query()->firstOrFail()->qty_pending);
+        $this->assertSame('0.0000', $line->fresh()->qty_pending);
     }
 
     public function test_fel_reconciliation_found_without_local_sale_requires_manual_review(): void
@@ -7928,7 +8638,7 @@ class CriticalPosFelFlowTest extends TestCase
         $this->actingAs($user)
             ->get(route('sales.products.search', ['q' => $product->code]))
             ->assertOk()
-            ->assertJsonPath('products.0.available_stock', 0);
+            ->assertJsonPath('products.0.available_stock', '0');
 
         $source = file_get_contents(resource_path('js/Pages/Sales/POS.tsx'));
         $this->assertStringContainsString('const disabledByStock = !allow_negative_stock && outOfStock;', $source);
@@ -9005,6 +9715,16 @@ class CriticalPosFelFlowTest extends TestCase
             ],
             'discount' => $discount,
         ];
+    }
+
+    private function reservationPreviewFingerprint(array $salePayload): string
+    {
+        return $this->postJson(route('credits.invoice-preview'), [
+            'reservation_invoice_version' => 2,
+            'customer_id' => $salePayload['customer']['id'],
+            'items' => $salePayload['items'],
+            'discount' => $salePayload['discount'] ?? null,
+        ])->assertOk()->json('data.fingerprint');
     }
 
     private function creditPayload(Product $product, int $quantity): array

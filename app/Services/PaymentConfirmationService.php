@@ -2,6 +2,7 @@
 
 namespace App\Services;
 
+use App\Models\Branch;
 use App\Models\Business;
 use App\Models\CustomerCreditPayment;
 use App\Models\PaymentConfirmation;
@@ -10,9 +11,12 @@ use App\Models\Sale;
 use App\Models\SalePayment;
 use App\Models\SupplierPayment;
 use App\Models\TenantSetting;
+use App\Models\User;
 use App\Support\AccountsReceivable;
+use App\Support\BranchInventory;
 use App\Support\CheckoutPaymentMethods;
 use Illuminate\Database\Eloquent\Builder;
+use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
 
 class PaymentConfirmationService
@@ -35,6 +39,44 @@ class PaymentConfirmationService
     public static function methods(string $country, string $type): array
     {
         return CheckoutPaymentMethods::forOperation($country, $type);
+    }
+
+    public function branchesFor(User $user, int $businessId, ?bool $branchesEnabled = null): Collection
+    {
+        return ($branchesEnabled ?? BranchInventory::branchesEnabled($businessId))
+            ? app(BranchAccessService::class)->authorizedBranches($user, $businessId)
+            : Branch::query()->where('business_id', $businessId)->orderByRaw("CASE WHEN code = 'MAIN' THEN 0 ELSE 1 END")
+                ->orderByDesc('is_active')->orderBy('id')->limit(1)->get();
+    }
+
+    public function scopedRecords(int $businessId, Collection $branches): Builder
+    {
+        return PaymentConfirmation::query()->where('business_id', $businessId)->whereIn('branch_id', $branches->pluck('id'));
+    }
+
+    public function availableForMenu(User $user, int $businessId, string $country, ?TenantSetting $settings, array $modules): bool
+    {
+        $operations = [
+            'sale' => in_array('pos', $modules, true),
+            'purchase' => in_array('purchases', $modules, true),
+            'customer_payment' => in_array('credits', $modules, true) && $settings?->enable_credit_sales,
+            'supplier_payment' => (bool) $settings?->supplier_payables_enabled,
+        ];
+        if ($operations['customer_payment'] && $settings?->defer_customer_check_payments
+            && in_array('check', array_column(self::methods($country, 'customer_payment'), 'id'), true)) {
+            return true;
+        }
+        if ($settings?->payment_confirmations_enabled) {
+            foreach (array_keys(array_filter($operations)) as $type) {
+                if (array_intersect($settings->payment_confirmation_methods[$type] ?? [], array_column(self::methods($country, $type), 'id'))) {
+                    return true;
+                }
+            }
+        }
+
+        $branchesEnabled = in_array('branches', $modules, true) && $settings?->use_branches;
+
+        return $this->scopedRecords($businessId, $this->branchesFor($user, $businessId, $branchesEnabled))->exists();
     }
 
     public function documentLinks(string $type, int $business, ?int $branch, array $ids): array

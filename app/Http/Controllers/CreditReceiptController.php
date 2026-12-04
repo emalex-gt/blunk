@@ -605,6 +605,9 @@ class CreditReceiptController extends Controller
     public function invoicePreview(Request $request, CreditReservationInvoiceReadService $readService): JsonResponse
     {
         $this->ensureCreditsAvailable($request, Permissions::CREDITS_INVOICE);
+        if ($request->exists('reservation_invoice_version')) {
+            return app(SaleController::class)->reservationCommercialPreview($request);
+        }
         $data = $request->validate([
             'line_id' => ['required', 'integer', 'exists:credit_receipt_lines,id'],
             'quantity' => ['required', 'numeric', 'gt:0'],

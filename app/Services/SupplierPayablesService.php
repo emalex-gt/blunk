@@ -35,6 +35,12 @@ class SupplierPayablesService
         return (bool) TenantSetting::query()->where('business_id', $businessId)->value('supplier_payables_enabled');
     }
 
+    public static function readable(int $businessId): bool
+    {
+        return self::enabled($businessId)
+            || SupplierPayableAccount::query()->where('business_id', $businessId)->exists();
+    }
+
     /** The settings writer takes the exclusive business lock. */
     public static function lockConfiguration(int $businessId): void
     {

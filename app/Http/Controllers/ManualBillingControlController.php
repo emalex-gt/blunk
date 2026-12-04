@@ -8,13 +8,18 @@ use App\Models\ManualBillingControl;
 use App\Models\Product;
 use App\Models\TenantSetting;
 use App\Services\ManualBillingControlService;
+use App\Services\ManualBillingInventory;
+use App\Services\ManualBillingOpeningService;
 use App\Support\BranchInventory;
 use App\Support\CsvSpreadsheet;
 use App\Support\Permissions;
 use Illuminate\Database\Eloquent\Builder;
+use Illuminate\Http\JsonResponse;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
+use Illuminate\Pagination\LengthAwarePaginator;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Carbon;
 use Illuminate\Validation\Rule;
 use Illuminate\Validation\ValidationException;
 use Inertia\Inertia;
@@ -27,20 +32,30 @@ class ManualBillingControlController extends Controller
 
     public function index(Request $request): Response
     {
-        $branch = $this->branch();
-        $status = $this->status($request);
-        $controls = $this->controls($branch, $status)->with(['sale:id,business_number,customer_name,status', 'items'])
+        $branch = $this->branch(allowHistory: true);
+        $filters = $this->controlFilters($request);
+        $enabled = $this->enabled($branch);
+        $controls = $this->controls($branch, $filters)->with([
+            'sale:id,business_number,customer_name,customer_doc_number,status,document_type,fel_number,fel_uuid',
+            'resolver:id,name',
+        ])
             ->latest()->latest('id')->paginate(25)->withQueryString();
 
         return Inertia::render('ManualBilling/Index', [
-            'controls' => $controls, 'filters' => ['status' => $status], 'branch' => $branch->only(['id', 'name']),
+            'controls' => $controls,
+            'filters' => $filters,
+            'branch' => $branch->only(['id', 'name']),
+            'enabled' => $enabled,
+            'canConfirm' => $enabled && Permissions::userHas($request->user(), Permissions::MANUAL_BILLING_CONFIRM),
+            'canSkip' => $enabled && Permissions::userHas($request->user(), Permissions::MANUAL_BILLING_SKIP),
+            'canViewSale' => Permissions::userHas($request->user(), Permissions::SALES_VIEW),
         ]);
     }
 
     public function export(Request $request): StreamedResponse
     {
-        $branch = $this->branch();
-        $controls = $this->controls($branch, $this->status($request));
+        $branch = $this->branch(allowHistory: true);
+        $controls = $this->controls($branch, $this->controlFilters($request));
         $this->assertExportLimit($controls);
         $rows = $controls->join('sales as sale', function ($join) {
             $join->on('sale.id', '=', 'manual_billing_controls.sale_id')
@@ -76,7 +91,7 @@ class ManualBillingControlController extends Controller
             $updated = 0;
             $conflicts = 0;
             // Mantener el orden de bloqueos entre dos tandas superpuestas.
-            $controls = $this->controls($branch, 'all')->whereKey($data['ids'])->orderBy('sale_id')->get();
+            $controls = $this->controls($branch, ['status' => 'all'])->whereKey($data['ids'])->orderBy('sale_id')->get();
             foreach ($controls as $control) {
                 try {
                     $current = $service->resolve($control, $data['status'], $data['reason'] ?? null, $request->user()->id);
@@ -99,38 +114,85 @@ class ManualBillingControlController extends Controller
             : $response;
     }
 
-    public function inventory(Request $request): Response
+    public function inventory(Request $request, ManualBillingInventory $inventory): Response
     {
-        $branch = $this->branch();
-        $search = $this->inventorySearch($request);
+        $branch = $this->branch(allowHistory: true, inventory: $inventory);
+        $filters = $this->inventoryFilters($request);
+        $enabled = $this->enabled($branch);
+        $rows = $filters['tab'] === 'stock'
+            ? $this->inventoryRows($inventory, $branch, $filters)->orderBy('products.name')->orderBy('products.id')->paginate(25)->withQueryString()
+            : null;
+        $history = $filters['tab'] === 'adjustments'
+            ? $this->adjustments($branch, $filters['search'])->with(['product:id,name,code', 'creator:id,name'])->withExists('reversal')
+                ->latest()->latest('id')->paginate(25)->withQueryString()
+            : null;
 
         return Inertia::render('ManualBilling/Inventory', [
-            'rows' => $this->inventoryRows($branch, $search)->orderBy('products.name')->orderBy('products.id')->get()
-                ->map(fn (Product $row) => [
-                    'product' => $row->only(['id', 'name', 'code', 'barcode']),
-                    ...$row->only(['physical_stock', 'pending', 'confirmed', 'not_invoiced', 'adjustments_net', 'stock_control']),
-                ]),
-            'adjustments' => ManualBillingAdjustment::query()->where('business_id', $branch->business_id)
-                ->where('branch_id', $branch->id)->withExists('reversal')->latest()->latest('id')->limit(100)->get(),
+            'rows' => $rows?->getCollection()->map(fn (Product $row) => [
+                'product' => $row->only(['id', 'name', 'code', 'barcode']),
+                ...$row->only(['physical_stock', 'pending', 'confirmed', 'not_invoiced', 'confirmed_cancelled_sale',
+                    'opening_quantity', 'opening_at', 'purchases_net', 'transfers_net', 'confirmed_out', 'adjustments_net', 'stock_control', 'eligible_for_opening']),
+            ]) ?? [],
+            'adjustments' => $history?->getCollection()->map(fn (ManualBillingAdjustment $row) => $row->only([
+                'id', 'product_id', 'quantity', 'reason', 'created_at', 'reversal_of_id', 'reversal_exists', 'product', 'creator',
+            ])) ?? [],
+            'pagination' => $this->pagination($rows ?? $history),
             'branch' => $branch->only(['id', 'name']),
-            'filters' => ['search' => $search],
-            'canAdjust' => Permissions::userHas($request->user(), Permissions::MANUAL_BILLING_ADJUST),
+            'filters' => $filters,
+            'enabled' => $enabled,
+            'canAdjust' => $enabled && Permissions::userHas($request->user(), Permissions::MANUAL_BILLING_ADJUST),
+            'canOpen' => $enabled && Permissions::userHas($request->user(), Permissions::MANUAL_BILLING_OPEN),
         ]);
     }
 
-    public function exportInventory(Request $request): StreamedResponse
+    public function inventoryProducts(Request $request, ManualBillingInventory $inventory): JsonResponse
     {
-        $rows = $this->inventoryRows($this->branch(), $this->inventorySearch($request));
+        $branch = $this->branch();
+        $filters = $this->inventoryFilters($request);
+
+        return response()->json($inventory->eligibleProducts($branch)
+            ->whereIn('products.id', $inventory->openings($branch)->select('product_id'))
+            ->tap(fn (Builder $query) => $this->filterProduct($query, $filters['search']))
+            ->orderBy('name')->orderBy('id')->simplePaginate(15, ['id', 'name', 'code', 'is_active'])->withQueryString());
+    }
+
+    public function exportInventory(Request $request, ManualBillingInventory $inventory): StreamedResponse
+    {
+        $branch = $this->branch(allowHistory: true, inventory: $inventory);
+        $filters = $this->inventoryFilters($request);
+        if ($filters['tab'] === 'adjustments') {
+            $history = $this->adjustments($branch, $filters['search']);
+            $this->assertExportLimit($history);
+
+            return $this->download('ajustes-inventario-control.csv', ['Fecha', 'Producto', 'Cantidad', 'Motivo', 'Usuario', 'Compensa'],
+                $history->with(['product:id,name', 'creator:id,name'])->lazyByIdDesc(500)->take(self::EXPORT_LIMIT),
+                fn (ManualBillingAdjustment $row) => [$row->created_at, CsvSpreadsheet::safeCell($row->product?->name), $row->quantity,
+                    CsvSpreadsheet::safeCell($row->reason), CsvSpreadsheet::safeCell($row->creator?->name), $row->reversal_of_id]);
+        }
+
+        $rows = $this->inventoryRows($inventory, $branch, $filters);
         $this->assertExportLimit($rows);
 
         return $this->download('inventario-control.csv',
-            ['Producto', 'Físico', 'Pendiente', 'Ajustes', 'Virtual', 'Facturada', 'No factura'],
+            ['Producto', 'Físico', 'Pendiente', 'Apertura', 'Corte UTC', 'Compras netas', 'Traslados netos',
+                'Salidas confirmadas', 'Ajustes', 'Stock de control', 'Facturada histórica', 'No factura', 'Facturada con venta anulada'],
             $rows->lazyById(500, 'products.id', 'id')->take(self::EXPORT_LIMIT),
-            fn (Product $row) => [CsvSpreadsheet::safeCell($row->name), $row->physical_stock, $row->pending, $row->adjustments_net,
-                $row->stock_control, $row->confirmed, $row->not_invoiced]);
+            fn (Product $row) => [CsvSpreadsheet::safeCell($row->name), $row->physical_stock, $row->pending, $row->opening_quantity,
+                $row->opening_at, $row->purchases_net, $row->transfers_net, $row->confirmed_out, $row->adjustments_net, $row->stock_control,
+                $row->confirmed, $row->not_invoiced, $row->confirmed_cancelled_sale]);
     }
 
-    public function adjust(Request $request): RedirectResponse
+    public function openInventory(Request $request, ManualBillingOpeningService $openings): RedirectResponse
+    {
+        $branch = $this->branch();
+        $request->validate(['effective_at' => ['prohibited']]);
+        $row = $openings->validatedRow($request->input('product_id'), $request->input('quantity'));
+        $openings->register($branch, $request->user(), [$row], $request->input('reason'));
+
+        return back()->with('success', 'Apertura de control registrada.');
+    }
+
+    public function adjust(Request $request, ManualBillingInventory $inventory): RedirectResponse
     {
         $branch = $this->branch();
         abort_unless(Permissions::userHas($request->user(), Permissions::MANUAL_BILLING_ADJUST), 403);
@@ -142,7 +204,10 @@ class ManualBillingControlController extends Controller
         if (bccomp($quantity, '0', 4) === 0) {
             throw ValidationException::withMessages(['quantity' => 'La cantidad del ajuste debe ser distinta de cero.']);
         }
-        $product = Product::query()->where('business_id', $branch->business_id)->findOrFail($data['product_id']);
+        $product = $inventory->eligibleProducts($branch)->findOrFail($data['product_id']);
+        if (! $inventory->openings($branch)->where('product_id', $product->id)->exists()) {
+            throw ValidationException::withMessages(['product_id' => 'Registra la apertura de control de este producto antes de crear un ajuste.']);
+        }
 
         $this->saveAdjustment($branch, $product->id, $data['idempotency_key'], $quantity, $data['reason'], $request->user()->id);
 
@@ -191,55 +256,70 @@ class ManualBillingControlController extends Controller
         }
     }
 
-    private function inventoryRows(Branch $branch, string $search): Builder
+    private function inventoryRows(ManualBillingInventory $inventory, Branch $branch, array $filters): Builder
     {
-        $controls = DB::table('manual_billing_control_items as items')
-            ->join('manual_billing_controls as controls', 'controls.id', '=', 'items.manual_billing_control_id')
-            ->where('controls.business_id', $branch->business_id)->where('controls.branch_id', $branch->id)
-            ->select('items.product_id')->selectRaw("
-                SUM(items.quantity) FILTER (WHERE controls.status = 'pending') AS pending,
-                SUM(items.quantity) FILTER (WHERE controls.status = 'confirmed') AS confirmed,
-                SUM(items.quantity) FILTER (WHERE controls.status = 'not_invoiced') AS not_invoiced
-            ")->groupBy('items.product_id');
-        $adjustments = DB::table('manual_billing_adjustments')->where('business_id', $branch->business_id)
-            ->where('branch_id', $branch->id)->select('product_id')->selectRaw('SUM(quantity) AS net')->groupBy('product_id');
-
-        return Product::query()->where('products.business_id', $branch->business_id)
-            ->leftJoinSub($controls, 'controls', 'controls.product_id', '=', 'products.id')
-            ->leftJoinSub($adjustments, 'adjustments', 'adjustments.product_id', '=', 'products.id')
-            ->leftJoin('product_branch_stocks as stock', function ($join) use ($branch) {
-                $join->on('stock.product_id', '=', 'products.id')->on('stock.business_id', '=', 'products.business_id')
-                    ->where('stock.branch_id', $branch->id);
-            })
-            ->where(fn ($query) => $query->whereNotNull('controls.product_id')->orWhereNotNull('adjustments.product_id'))
-            ->when($search !== '', fn ($query) => $query->where(fn ($match) => $match
-                ->where('products.name', 'ilike', "%{$search}%")->orWhere('products.code', 'ilike', "%{$search}%")
-                ->orWhere('products.barcode', 'ilike', "%{$search}%")))
-            ->select(['products.id', 'products.name', 'products.code', 'products.barcode'])
-            ->selectRaw('
-                ROUND(COALESCE(stock.stock, 0), 4) AS physical_stock,
-                ROUND(COALESCE(controls.pending, 0), 4) AS pending,
-                ROUND(COALESCE(controls.confirmed, 0), 4) AS confirmed,
-                ROUND(COALESCE(controls.not_invoiced, 0), 4) AS not_invoiced,
-                ROUND(COALESCE(adjustments.net, 0), 4) AS adjustments_net,
-                ROUND(COALESCE(stock.stock, 0) + COALESCE(controls.pending, 0) + COALESCE(adjustments.net, 0), 4) AS stock_control
-            ');
+        return $this->filterProduct($inventory->rows($branch), $filters['search'])
+            ->when($filters['state'] === 'pending', fn ($query) => $query->where('controls.pending', '>', 0))
+            ->when($filters['state'] === 'adjusted', fn ($query) => $query->whereNotNull('adjustments.product_id'));
     }
 
-    private function controls(Branch $branch, string $status): Builder
+    private function adjustments(Branch $branch, string $search): Builder
     {
+        return ManualBillingAdjustment::query()->where('business_id', $branch->business_id)->where('branch_id', $branch->id)
+            ->when($search !== '', fn ($query) => $query->whereHas('product', fn (Builder $products) => $this->filterProduct($products, $search)));
+    }
+
+    private function filterProduct(Builder $query, string $search): Builder
+    {
+        return $query->when($search !== '', fn ($query) => $query->where(fn ($match) => $match
+            ->where('products.name', 'ilike', "%{$search}%")->orWhere('products.code', 'ilike', "%{$search}%")
+            ->orWhere('products.barcode', 'ilike', "%{$search}%")));
+    }
+
+    private function controls(Branch $branch, array $filters): Builder
+    {
+        $timezone = filled($filters['from'] ?? null) || filled($filters['to'] ?? null)
+            ? tenantTimezone($branch->business_id)
+            : null;
+
         return ManualBillingControl::query()
             ->where('manual_billing_controls.business_id', $branch->business_id)
             ->where('manual_billing_controls.branch_id', $branch->id)
-            ->when($status !== 'all', fn ($query) => $query->where('manual_billing_controls.status', $status));
+            ->whereHas('sale', fn (Builder $sales) => $sales->where('sales.business_id', $branch->business_id)->where('sales.branch_id', $branch->id))
+            ->when($filters['status'] !== 'all', fn ($query) => $query->where('manual_billing_controls.status', $filters['status']))
+            ->when($filters['from'] ?? '', fn ($query, $date) => $query
+                ->where('manual_billing_controls.created_at', '>=', Carbon::parse($date, $timezone)->startOfDay()->utc()))
+            ->when($filters['to'] ?? '', fn ($query, $date) => $query
+                ->where('manual_billing_controls.created_at', '<', Carbon::parse($date, $timezone)->startOfDay()->addDay()->utc()))
+            ->when($filters['customer'] ?? '', fn ($query, $customer) => $query->whereHas('sale', fn ($sales) => $sales->where(fn ($match) => $match
+                ->where('customer_name', 'ilike', "%{$customer}%")->orWhere('customer_doc_number', 'ilike', "%{$customer}%"))))
+            ->when($filters['document'] ?? '', fn ($query, $document) => $query->whereHas('sale', fn ($sales) => $sales->where(fn ($match) => $match
+                ->whereRaw('CAST(business_number AS text) = ?', [preg_replace('/^V-?/i', '', $document)])
+                ->orWhere('fel_number', 'ilike', "%{$document}%")->orWhere('fel_uuid', 'ilike', "%{$document}%"))))
+            ->when($filters['product'] ?? '', fn ($query, $product) => $query->whereRaw("EXISTS (
+                SELECT 1 FROM json_array_elements(CASE WHEN json_typeof(manual_billing_controls.snapshot->'items') = 'array'
+                    THEN manual_billing_controls.snapshot->'items' ELSE '[]'::json END) AS item
+                WHERE item->>'product_name' ILIKE ?
+            )", ["%{$product}%"]));
     }
 
-    private function branch(): Branch
+    private function branch(bool $allowHistory = false, ?ManualBillingInventory $inventory = null): Branch
     {
         $business = currentBusinessId();
-        abort_unless(TenantSetting::query()->where('business_id', $business)->value('manual_billing_control_enabled'), 404);
+        $branch = BranchInventory::activeBranch($business);
+        if ($this->enabled($branch)) {
+            return $branch;
+        }
 
-        return BranchInventory::activeBranch($business);
+        abort_unless($allowHistory && ($this->controls($branch, ['status' => 'all'])->exists()
+            || $this->adjustments($branch, '')->exists() || $inventory?->openings($branch)->exists()), 404);
+
+        return $branch;
+    }
+
+    private function enabled(Branch $branch): bool
+    {
+        return (bool) TenantSetting::query()->where('business_id', $branch->business_id)->value('manual_billing_control_enabled');
     }
 
     private function assertInBranch(ManualBillingAdjustment|ManualBillingControl $record, Branch $branch): void
@@ -247,14 +327,51 @@ class ManualBillingControlController extends Controller
         abort_unless((int) $record->business_id === (int) $branch->business_id && (int) $record->branch_id === (int) $branch->id, 403);
     }
 
-    private function status(Request $request): string
+    private function controlFilters(Request $request): array
     {
-        return $request->validate(['status' => ['sometimes', Rule::in(['pending', 'confirmed', 'not_invoiced', 'cancelled', 'all'])]])['status'] ?? 'pending';
+        $filters = $request->validate([
+            'status' => ['sometimes', Rule::in(['pending', 'confirmed', 'not_invoiced', 'cancelled', 'all'])],
+            'from' => ['nullable', 'date_format:Y-m-d'],
+            'to' => ['nullable', 'date_format:Y-m-d', Rule::when($request->filled('from'), 'after_or_equal:from')],
+            'customer' => ['nullable', 'string', 'max:200'],
+            'product' => ['nullable', 'string', 'max:200'],
+            'document' => ['nullable', 'string', 'max:200'],
+        ]);
+
+        return [
+            'status' => $filters['status'] ?? 'pending',
+            'from' => $filters['from'] ?? '',
+            'to' => $filters['to'] ?? '',
+            'customer' => trim($filters['customer'] ?? ''),
+            'product' => trim($filters['product'] ?? ''),
+            'document' => trim($filters['document'] ?? ''),
+        ];
     }
 
-    private function inventorySearch(Request $request): string
+    private function inventoryFilters(Request $request): array
     {
-        return trim($request->validate(['search' => ['nullable', 'string', 'max:200']])['search'] ?? '');
+        $filters = $request->validate([
+            'search' => ['nullable', 'string', 'max:200'],
+            'tab' => ['sometimes', Rule::in(['stock', 'adjustments'])],
+            'state' => ['sometimes', Rule::in(['all', 'pending', 'adjusted'])],
+        ]);
+
+        return [
+            'search' => trim($filters['search'] ?? ''),
+            'tab' => $filters['tab'] ?? 'stock',
+            'state' => $filters['state'] ?? 'all',
+        ];
+    }
+
+    private function pagination(LengthAwarePaginator $page): array
+    {
+        return [
+            'current_page' => $page->currentPage(),
+            'last_page' => $page->lastPage(),
+            'prev_page_url' => $page->previousPageUrl(),
+            'next_page_url' => $page->nextPageUrl(),
+            'total' => $page->total(),
+        ];
     }
 
     private function adjustmentRules(): array

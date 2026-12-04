@@ -47,6 +47,9 @@ final class CreditReservationInvoicePlanService
             }
 
             $contract = $this->reader->lineContract($line);
+            if (! in_array($contract['snapshot_version'], [null, 0, 1], true)) {
+                $this->fail('lines', 'La versión del snapshot de la reserva no es compatible.');
+            }
             if ($contract['snapshot_version'] === 1) {
                 if ($contract['commercial']['monetary_allocation_state'] !== 'complete') {
                     $this->fail('lines', 'La reserva tiene un snapshot comercial incompleto y no puede facturarse todavía.');

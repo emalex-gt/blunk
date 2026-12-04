@@ -15,6 +15,7 @@ use App\Models\Sale;
 use App\Models\SaleItem;
 use App\Models\StockReservation;
 use App\Services\Credits\CreditReservationFiscalHoldService;
+use App\Services\Credits\CreditReservationCommercialInvoice;
 use App\Services\Credits\CreditReservationInvoiceAllocationService;
 use App\Services\Credits\CreditReservationInvoicePlanService;
 use App\Services\Fel\FelException;
@@ -82,6 +83,9 @@ class FiscalDocumentIntentService
                     $this->throwPendingDuplicate($duplicate);
                 }
                 $fiscalPayload = $this->invoiceService->buildIntentPayload($sale, $internalReference);
+                if (data_get($operationPayload, 'credit_reservation_invoice_plan.version') === CreditReservationCommercialInvoice::VERSION) {
+                    $this->assertReservationFiscalPayload($sale, $sale->items, $fiscalPayload);
+                }
                 $cashSessionId = $operationPayload['cash_register_session_id'] ?? null;
                 $creditCustomerId = ! empty($snapshot['sale']['is_credit_sale']) ? ($snapshot['sale']['customer_id'] ?? null) : null;
                 $creditHold = $creditCustomerId ? (float) ($snapshot['sale']['total'] ?? 0) : 0;
@@ -703,6 +707,8 @@ class FiscalDocumentIntentService
             'credit_line_associations' => $operationPayload['credit_line_associations'] ?? null,
             'credit_line_ids' => $operationPayload['credit_line_ids'] ?? [],
             'credit_reservation_invoice_plan' => $operationPayload['credit_reservation_invoice_plan'] ?? null,
+            ...(data_get($operationPayload, 'credit_reservation_invoice_plan.version') === CreditReservationCommercialInvoice::VERSION
+                ? ['reservation_invoice_version' => CreditReservationCommercialInvoice::VERSION] : []),
             'commercial_finalization_authorized' => (bool) ($operationPayload['commercial_finalization_authorized'] ?? false),
             'draft_id' => $operationPayload['draft_id'] ?? null,
         ];
@@ -715,8 +721,20 @@ class FiscalDocumentIntentService
      */
     private function prepareCreditReservationFiscalPlan(Sale $sale, array $operationPayload): array
     {
+        $supplied = $operationPayload['credit_reservation_invoice_plan'] ?? null;
+        if ($supplied !== null && (! is_array($supplied) || ! isset($supplied['version']))) {
+            throw ValidationException::withMessages(['items' => 'El plan fiscal de reserva no contiene una versión válida.']);
+        }
+        $version = $supplied['version'] ?? 1;
+        if (! in_array($version, [1, CreditReservationCommercialInvoice::VERSION], true)) {
+            throw ValidationException::withMessages(['items' => 'Versión del plan fiscal de reserva no admitida.']);
+        }
+        $v2 = $version === CreditReservationCommercialInvoice::VERSION;
         $byItemIndex = data_get($operationPayload, 'credit_line_associations.by_item_index');
         if (! is_array($byItemIndex)) {
+            if ($v2) {
+                throw ValidationException::withMessages(['items' => 'El plan fiscal v2 no contiene asociaciones de reserva.']);
+            }
             return $operationPayload;
         }
 
@@ -734,8 +752,12 @@ class FiscalDocumentIntentService
         }
 
         if ($requested === []) {
+            if ($v2) {
+                throw ValidationException::withMessages(['items' => 'El plan fiscal v2 no contiene reservas.']);
+            }
             return $operationPayload;
         }
+        $v2Lines = $v2 ? $this->indexedReservationV2Lines($supplied, count($requested)) : [];
 
         $plan = app(CreditReservationInvoicePlanService::class)->prepare(
             (int) $sale->business_id,
@@ -761,8 +783,24 @@ class FiscalDocumentIntentService
                 ]);
             }
 
-            if ($line['commercial_mode'] === 'snapshot') {
+            if ($v2 && $line['commercial_mode'] === 'snapshot') {
+                $frozen = $v2Lines[$request['item_index']] ?? [];
+                if (($frozen['commercial_contract_version'] ?? null) !== CreditReservationCommercialInvoice::VERSION
+                    || (int) ($frozen['credit_line_id'] ?? 0) !== (int) $line['credit_line_id']
+                    || (int) ($frozen['product_id'] ?? 0) !== (int) $item->product_id
+                    || ProductQuantityPolicy::compare($frozen['quantity'] ?? null, $line['quantity']) !== 0) {
+                    throw ValidationException::withMessages(['items' => 'La asociación del plan fiscal v2 no coincide con la reserva.']);
+                }
+                CreditReservationCommercialInvoice::assertOriginal($frozen, $line);
+                CreditReservationCommercialInvoice::assertMatchesSaleItem($frozen, $item);
+                $line = array_diff_key($line, array_flip(CreditReservationCommercialInvoice::ORIGINAL_FIELDS)) + [
+                    'commercial_contract_version' => $version, 'original' => $frozen['original'], 'definitive' => $frozen['definitive'],
+                ];
+            } elseif ($line['commercial_mode'] === 'snapshot') {
                 $this->assertSnapshotPlanMatchesSaleItem($line, $item);
+            } elseif ($v2 && (($v2Lines[$request['item_index']]['commercial_mode'] ?? null) !== 'historical'
+                || (int) ($v2Lines[$request['item_index']]['credit_line_id'] ?? 0) !== (int) $line['credit_line_id'])) {
+                throw ValidationException::withMessages(['items' => 'La asociación histórica del plan fiscal v2 no coincide con la reserva.']);
             }
 
             $durableLines[] = [...$line, 'item_index' => $request['item_index']];
@@ -775,7 +813,7 @@ class FiscalDocumentIntentService
         );
 
         $operationPayload['credit_reservation_invoice_plan'] = [
-            'version' => 1,
+            'version' => $version,
             'lines' => $durableLines,
             'totals' => $plan['totals'],
         ];
@@ -787,6 +825,56 @@ class FiscalDocumentIntentService
             ->all();
 
         return $operationPayload;
+    }
+
+    private function indexedReservationV2Lines(array $contract, int $count): array
+    {
+        if (! is_array($contract['lines'] ?? null) || count($contract['lines']) !== $count) {
+            throw ValidationException::withMessages(['items' => 'El plan fiscal v2 contiene un conjunto incompleto de líneas.']);
+        }
+        $indexed = [];
+        foreach ($contract['lines'] as $line) {
+            $index = $line['item_index'] ?? null;
+            if (! is_array($line) || ! is_int($index) || $index < 0 || isset($indexed[$index])) {
+                throw ValidationException::withMessages(['items' => 'El orden de líneas del plan fiscal v2 no es válido.']);
+            }
+            $indexed[$index] = $line;
+        }
+
+        return $indexed;
+    }
+
+    private function assertReservationFiscalPayload(Sale $sale, $items, array $payload): void
+    {
+        $fiscalItems = $payload['Items'] ?? [];
+        $grand = data_get($payload, 'Totals.GrandTotal.InvoiceTotal');
+        $grandTax = data_get($payload, 'Totals.TotalTaxes.TotalTax.0.Amount');
+        $sum = '0.00';
+        $sumTax = '0.0000';
+        foreach ($items->values() as $index => $item) {
+            $fiscalItem = $fiscalItems[$index] ?? [];
+            $taxable = data_get($fiscalItem, 'Taxes.Tax.0.TaxableAmount');
+            $tax = data_get($fiscalItem, 'Taxes.Tax.0.Amount');
+            $values = [
+                [$fiscalItem['Qty'] ?? null, $item->quantity, ProductQuantityPolicy::SCALE],
+                [$fiscalItem['Price'] ?? null, $item->unit_price, 2],
+                [data_get($fiscalItem, 'Discounts.Discount.0.Amount'), $item->discount_amount, 2],
+                [data_get($fiscalItem, 'Totals.TotalItem'), $item->total_after_discount, 2],
+                [is_numeric($taxable) && is_numeric($tax) ? bcadd((string) $taxable, (string) $tax, 4) : null, $item->total_after_discount, 4],
+            ];
+            foreach ($values as [$actual, $expected, $scale]) {
+                if (! is_numeric($actual) || ! is_numeric($expected) || bccomp((string) $actual, (string) $expected, $scale) !== 0) {
+                    throw ValidationException::withMessages(['items' => 'Los importes definitivos no coinciden con el documento FEL.']);
+                }
+            }
+            $sum = bcadd($sum, (string) $item->total_after_discount, 2);
+            $sumTax = bcadd($sumTax, (string) $tax, 4);
+        }
+        if (count($fiscalItems) !== count($items) || ! is_numeric($grand)
+            || ! is_numeric($grandTax) || bccomp((string) $grandTax, bcadd($sumTax, '0.005', 2), 2) !== 0
+            || bccomp((string) $sale->total, $sum, 2) !== 0 || bccomp((string) $grand, $sum, 2) !== 0) {
+            throw ValidationException::withMessages(['items' => 'El total del plan v2 no coincide con el documento FEL.']);
+        }
     }
 
     /** @param array<string, mixed> $planLine */
@@ -1121,6 +1209,9 @@ class FiscalDocumentIntentService
         $saleItems = $sale->items()->orderBy('id')->get()->values();
         $creditLineAssociations = $this->creditLineAssociationsForItems($payload, $saleItems);
         $creditReservationPlans = $this->creditReservationPlansForItems($payload, $saleItems, $creditLineAssociations);
+        if (data_get($payload, 'credit_reservation_invoice_plan.version') === CreditReservationCommercialInvoice::VERSION) {
+            $this->assertReservationFiscalPayload($sale, $saleItems, $intent->fiscal_payload);
+        }
         $products = [];
         $creditLines = [];
         $requestedByProduct = [];
@@ -1160,7 +1251,7 @@ class FiscalDocumentIntentService
             }
 
             $creditLine = CreditReceiptLine::query()
-                ->with('receipt:id,customer_id')
+                ->with('receipt:id,customer_id,snapshot_version')
                 ->where('business_id', $sale->business_id)
                 ->where('branch_id', $sale->branch_id)
                 ->where('product_id', $saleItem->product_id)
@@ -1177,6 +1268,10 @@ class FiscalDocumentIntentService
                 || (int) $creditLine->receipt?->customer_id !== (int) $sale->customer_id
                 || bccomp($requestedByCreditLine[$creditLineId], (string) $creditLine->qty_pending, ProductQuantityPolicy::SCALE) > 0) {
                 throw \Illuminate\Validation\ValidationException::withMessages(['items' => 'La cantidad acumulada de la reserva ya no está disponible para finalizar la venta.']);
+            }
+            if (data_get($payload, 'credit_reservation_invoice_plan.version') === CreditReservationCommercialInvoice::VERSION
+                && ((int) $creditLine->receipt?->snapshot_version === 1) !== (($creditReservationPlans[$itemIndex]['commercial_mode'] ?? null) === 'snapshot')) {
+                throw ValidationException::withMessages(['items' => 'El modo comercial del plan v2 no coincide con la reserva.']);
             }
 
             $creditLines[$itemIndex] = ['line' => $creditLine, 'quantity' => $creditQuantity];
@@ -1289,11 +1384,23 @@ class FiscalDocumentIntentService
     private function creditReservationPlansForItems(array $payload, $saleItems, array $associations): array
     {
         $contract = $payload['credit_reservation_invoice_plan'] ?? null;
+        if (isset($payload['reservation_invoice_version'])
+            && ($contract['version'] ?? null) !== $payload['reservation_invoice_version']) {
+            throw new \LogicException('La intención fiscal no contiene el plan de reserva congelado para su versión.');
+        }
         if ($contract === null) {
             return [];
         }
-        if (! is_array($contract) || ($contract['version'] ?? null) !== 1 || ! is_array($contract['lines'] ?? null)) {
+        if (! is_array($contract) || ! in_array($contract['version'] ?? null, [1, CreditReservationCommercialInvoice::VERSION], true) || ! is_array($contract['lines'] ?? null)) {
             throw new \LogicException('La intención fiscal contiene un plan comercial de reserva inválido.');
+        }
+        $v2 = $contract['version'] === CreditReservationCommercialInvoice::VERSION;
+        if ($v2) {
+            $count = count(array_filter($associations, fn ($association) => ! empty($association['credit_line_id'])));
+            if ($count === 0) {
+                throw new \LogicException('La intención fiscal v2 requiere una asociación de reserva.');
+            }
+            $this->indexedReservationV2Lines($contract, $count);
         }
 
         $plans = [];
@@ -1319,7 +1426,19 @@ class FiscalDocumentIntentService
                 throw new \LogicException('El plan comercial fiscal no coincide con las líneas de reserva.');
             }
             if (($plan['commercial_mode'] ?? null) === 'snapshot') {
-                $this->assertSnapshotPlanMatchesSaleItem($plan, $item);
+                if ($v2) {
+                    if (($plan['commercial_contract_version'] ?? null) !== CreditReservationCommercialInvoice::VERSION) {
+                        throw new \LogicException('Falta la versión comercial en una línea de reserva fiscal.');
+                    }
+                    CreditReservationCommercialInvoice::assertMatchesSaleItem($plan, $item);
+                } else {
+                    if (isset($plan['commercial_contract_version']) && $plan['commercial_contract_version'] !== 1) {
+                        throw new \LogicException('Un plan fiscal v1 no admite otra versión de línea.');
+                    }
+                    $this->assertSnapshotPlanMatchesSaleItem($plan, $item);
+                }
+            } elseif ($v2 && ($plan['commercial_mode'] ?? null) !== 'historical') {
+                throw new \LogicException('El modo de una línea de reserva fiscal v2 no es válido.');
             }
         }
 

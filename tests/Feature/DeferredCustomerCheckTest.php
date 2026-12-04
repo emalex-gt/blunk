@@ -253,11 +253,11 @@ class DeferredCustomerCheckTest extends PaymentConfirmationTestCase
 
     private function defer(bool $enabled = true, bool $administrative = false): void
     {
-        $this->put(route('payment-confirmations.settings.save'), [
-            'enabled' => $administrative,
+        \App\Models\TenantSetting::query()->where('business_id', currentBusinessId())->firstOrFail()->update([
+            'payment_confirmations_enabled' => $administrative,
             'defer_customer_check_payments' => $enabled,
-            'methods' => $administrative ? ['sale' => ['check'], 'purchase' => ['check']] : [],
-        ])->assertRedirect()->assertSessionHasNoErrors();
+            'payment_confirmation_methods' => $administrative ? ['sale' => ['check'], 'purchase' => ['check']] : [],
+        ]);
     }
 
     private function payAmount(Customer $customer, string $amount, string $key, string $method): void

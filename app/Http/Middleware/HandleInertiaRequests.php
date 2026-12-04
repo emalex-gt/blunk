@@ -3,10 +3,12 @@
 namespace App\Http\Middleware;
 
 use App\Models\Business;
+use App\Models\ManualBillingAdjustment;
+use App\Models\ManualBillingControl;
+use App\Services\SupplierPayablesService;
 use App\Models\MaintenanceAnnouncement;
 use App\Services\BranchAccessService;
 use App\Support\BranchInventory;
-use App\Support\Permissions;
 use App\Models\TenantFelSetting;
 use App\Models\TenantSetting;
 use Illuminate\Http\Request;
@@ -87,13 +89,14 @@ class HandleInertiaRequests extends Middleware
         }
 
         $businessId = $user ? currentBusinessId() : null;
+        $permissions = fn () => once(fn () => $user?->permissions() ?? []);
 
         return array_merge(parent::share($request), [
             'auth' => [
                 'user' => $user
                     ? $user->only('id', 'name', 'email', 'business_id', 'role', 'is_super_admin', 'is_active')
                     : null,
-                'permissions' => fn () => $user?->permissions() ?? [],
+                'permissions' => $permissions,
             ],
 
             'current_business_id' => fn () => $businessId,
@@ -184,7 +187,7 @@ class HandleInertiaRequests extends Middleware
                 ? Business::query()->with('latestSubscription')->find($businessId)?->latestSubscription?->status
                 : null,
             'enabled_modules' => fn () => $user && $businessId ? enabled_modules($businessId) : [],
-            'features' => fn () => $user && $businessId ? $this->tenantFeatures($businessId) : $this->guestFeatures(),
+            'features' => fn () => $user && $businessId ? $this->tenantFeatures($businessId, $permissions()) : $this->guestFeatures(),
             'branches_enabled' => fn () => $user && $businessId ? BranchInventory::branchesEnabled($businessId) : false,
             'branch_can_switch' => fn () => $user && $businessId ? BranchInventory::canSwitchBranches($user) : false,
             'active_branch' => function () use ($businessId, $user) {
@@ -301,6 +304,10 @@ class HandleInertiaRequests extends Middleware
         return [
             'enable_credit_sales' => false,
             'supplier_payables_enabled' => false,
+            'supplier_payables_readable' => false,
+            'manual_billing_readable' => false,
+            'payment_confirmations_readable' => false,
+            'manual_billing_inventory_readable' => false,
             'enable_credit_reservations' => false,
             'reserve_stock_on_credit_reservations' => false,
             'fel_enabled' => false,
@@ -317,7 +324,7 @@ class HandleInertiaRequests extends Middleware
     /**
      * @return array<string, bool>
      */
-    private function tenantFeatures(int $businessId): array
+    private function tenantFeatures(int $businessId, array $permissions): array
     {
         $modules = enabled_modules($businessId);
         $hasModule = fn (string $module): bool => in_array($module, $modules, true);
@@ -332,10 +339,31 @@ class HandleInertiaRequests extends Middleware
             : null;
 
         $creditReservationsEnabled = $hasModule('credits') && (bool) ($settings?->enable_credit_reservations);
+        $manualBillingReadable = $hasModule('pos') && (bool) $settings?->manual_billing_control_enabled;
+        $inventoryOpenings = false;
+        if (! $manualBillingReadable && $hasModule('pos') && in_array('manual_billing.view', $permissions, true)) {
+            $branch = BranchInventory::branchesEnabled($businessId)
+                ? $this->authorizedBranches(auth()->user(), $businessId)
+                : collect([BranchInventory::defaultBranch($businessId)]);
+            $preferred = (int) (session('active_branch_id') ?: auth()->user()?->current_branch_id);
+            $activeBranch = $branch->firstWhere('id', $preferred) ?? $branch->first();
+            $branchId = $activeBranch?->id;
+            $manualBillingReadable = $branchId && (
+                ManualBillingControl::query()->where('business_id', $businessId)->where('branch_id', $branchId)->exists()
+                || ManualBillingAdjustment::query()->where('business_id', $businessId)->where('branch_id', $branchId)->exists()
+            );
+            $inventoryOpenings = ! $manualBillingReadable && $activeBranch
+                && app(\App\Services\ManualBillingInventory::class)->openings($activeBranch)->exists();
+        }
 
         return [
             'enable_credit_sales' => $hasModule('credits') && (bool) ($settings?->enable_credit_sales),
             'supplier_payables_enabled' => (bool) ($settings?->supplier_payables_enabled),
+            'supplier_payables_readable' => $settings?->supplier_payables_enabled || SupplierPayablesService::readable($businessId),
+            'manual_billing_readable' => (bool) $manualBillingReadable,
+            'payment_confirmations_readable' => in_array('payment_confirmations.view', $permissions, true)
+                && app(\App\Services\PaymentConfirmationService::class)->availableForMenu(auth()->user(), $businessId, $business?->country ?? 'GT', $settings, $modules),
+            'manual_billing_inventory_readable' => $manualBillingReadable || $inventoryOpenings,
             'enable_credit_reservations' => $creditReservationsEnabled,
             'reserve_stock_on_credit_reservations' => $creditReservationsEnabled && (bool) ($settings?->reserve_stock_on_credit_reservations ?? true),
             'fel_enabled' => $hasModule('fel_gt') && (bool) ($felSettings?->enabled) && (bool) ($felSettings?->isConfigured()),

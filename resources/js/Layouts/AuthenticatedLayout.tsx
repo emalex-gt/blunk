@@ -9,6 +9,7 @@ type NavItem = {
     label: string;
     href: string;
     active: boolean;
+    group?: string;
 };
 
 type DropdownKey = 'management' | 'reports' | 'settings';
@@ -29,6 +30,10 @@ type NavigationBrand = {
 type TenantFeatures = {
     enable_credit_sales?: boolean;
     supplier_payables_enabled?: boolean;
+    supplier_payables_readable?: boolean;
+    manual_billing_readable?: boolean;
+    payment_confirmations_readable?: boolean;
+    manual_billing_inventory_readable?: boolean;
     enable_credit_reservations?: boolean;
     reserve_stock_on_credit_reservations?: boolean;
     fel_enabled?: boolean;
@@ -97,12 +102,6 @@ export default function Authenticated({
         hasModule('inventory') && can('inventory.view') ? { label: t('nav.stock'), href: route('stock.index'), active: route().current('stock.*') } : null,
         hasModule('branches') && can('inventory.transfers.view') ? { label: 'Traslados', href: route('inventory.transfers.index'), active: route().current('inventory.transfers.*') } : null,
         hasModule('cash_register') && can('cash_register.view') ? { label: 'Caja', href: route('cash-register.index'), active: route().current('cash-register.*') } : null,
-        creditSalesEnabled && can('credits.accounts.view') ? { label: 'Cuentas por cobrar', href: route('credits.accounts.index'), active: route().current('credits.accounts.*') } : null,
-        features.supplier_payables_enabled && can('supplier_payables.view') ? { label: 'Cuentas por pagar', href: route('supplier-payables.index'), active: route().current('supplier-payables.*') } : null,
-        creditSalesEnabled && (can('credits.payments.view') || can('credits.payments.create')) ? { label: 'Abonos', href: route('credits.payments.index'), active: route().current('credits.payments.*') } : null,
-        can('payment_confirmations.view') ? { label: 'Confirmaciones de pagos', href: route('payment-confirmations.index'), active: route().current('payment-confirmations.index') || route().current('payment-confirmations.show') } : null,
-        can('payment_confirmations.configure') ? { label: 'Configurar confirmaciones', href: route('payment-confirmations.settings'), active: route().current('payment-confirmations.settings') } : null,
-        creditReservationsEnabled && canViewCredits ? { label: 'Reservas pendientes', href: route('credits.index'), active: route().current('credits.index') || route().current('credits.customers.*') || route().current('credits.receipts.*') } : null,
         hasModule('routes') && can('routes.work') ? { label: 'Mis rutas', href: route('routes.mobile.zones'), active: route().current('routes.mobile.*') } : null,
         hasModule('routes') && can('routes.manage') ? { label: 'Rutas', href: route('routes.zones.index'), active: route().current('routes.zones.*') } : null,
         hasModule('routes') && can('routes.pre_sales.admin_view') ? { label: 'Operación de rutas', href: route('routes.global-operations.index'), active: route().current('routes.global-operations.*') } : null,
@@ -110,10 +109,18 @@ export default function Authenticated({
         hasModule('routes') && can('routes.pre_sales.admin_view') ? { label: 'Preparaciones', href: route('routes.preparation-batches.index'), active: route().current('routes.preparation-batches.*') } : null,
         hasModule('routes') && can('routes.pre_sales.admin_view') ? { label: 'Lotes de ventas de ruta', href: route('routes.delivery-batches.index'), active: route().current('routes.delivery-batches.*') } : null,
         hasModule('routes') && can('routes.pre_sales.admin_view') ? { label: 'Jornadas cerradas', href: route('routes.work-days.closed'), active: route().current('routes.work-days.*') } : null,
+        features.payment_confirmations_readable && can('payment_confirmations.view') ? { label: 'Confirmaciones', href: route('payment-confirmations.index'), active: route().current('payment-confirmations.*') } : null,
+        hasModule('credits') && can('credits.accounts.view') ? { group: 'Créditos de Clientes', label: 'Cuentas por cobrar', href: route('credits.accounts.index'), active: route().current('credits.accounts.*') } : null,
+        hasModule('credits') && (can('credits.payments.view') || (creditSalesEnabled && can('credits.payments.create'))) ? { group: 'Créditos de Clientes', label: 'Abonos de clientes', href: route('credits.payments.index'), active: route().current('credits.payments.*') } : null,
+        creditReservationsEnabled && canViewCredits ? { group: 'Créditos de Clientes', label: 'Reservas de crédito', href: route('credits.index'), active: route().current('credits.index') || route().current('credits.customers.*') || route().current('credits.receipts.*') } : null,
+        features.supplier_payables_readable && can('supplier_payables.view') ? { group: 'Créditos a Proveedores', label: 'Cuentas por pagar', href: route('supplier-payables.index'), active: route().current('supplier-payables.index') || route().current('supplier-payables.statement') || route().current('supplier-payables.charges.*') } : null,
+        features.supplier_payables_readable && can('supplier_payables.view') ? { group: 'Créditos a Proveedores', label: 'Abonos a proveedores', href: route('supplier-payables.payments.index'), active: route().current('supplier-payables.payments.*') } : null,
+        features.manual_billing_readable && can('manual_billing.view') ? { group: 'Control de facturación', label: 'Control manual de facturación', href: route('manual-billing.index'), active: route().current('manual-billing.index') } : null,
+        features.manual_billing_inventory_readable && can('manual_billing.view') ? { group: 'Control de facturación', label: 'Inventario de control', href: route('manual-billing.inventory'), active: route().current('manual-billing.inventory') } : null,
     ].filter(Boolean) as NavItem[];
 
     const reportItems: NavItem[] = [
-        features.supplier_payables_enabled && can('supplier_payables.reports') ? { label: 'Antigüedad de cuentas por pagar', href: route('supplier-payables.reports.aging'), active: route().current('supplier-payables.reports.*') } : null,
+        features.supplier_payables_readable && can('supplier_payables.reports') ? { label: 'Antigüedad de cuentas por pagar', href: route('supplier-payables.reports.aging'), active: route().current('supplier-payables.reports.*') } : null,
         hasModule('reports') && can('reports.sales.view') ? { label: 'Ventas', href: route('reports.sales'), active: route().current('reports.sales') } : null,
         hasModule('reports') && can('reports.inventory.view') ? { label: 'Inventario', href: route('reports.inventory'), active: route().current('reports.inventory') } : null,
         hasModule('reports') && can('reports.inventory_adjustments.view') ? { label: 'Ajustes de inventario', href: route('reports.inventory-adjustments'), active: route().current('reports.inventory-adjustments*') } : null,
@@ -131,6 +138,7 @@ export default function Authenticated({
         hasModule('reports') && can('reports.sales_detailed.view') ? { label: 'Ventas detalladas', href: route('reports.sales-detailed'), active: route().current('reports.sales-detailed') } : null,
         hasModule('reports') && can('reports.products_sold_detailed.view') ? { label: 'Productos vendidos detallado', href: route('reports.products-sold-detailed'), active: route().current('reports.products-sold-detailed') } : null,
         hasModule('reports') && can('reports.products_sold_summary.view') ? { label: 'Productos vendidos resumido', href: route('reports.products-sold-summary'), active: route().current('reports.products-sold-summary') } : null,
+        hasModule('routes') && can('routes.reports.sap.view') ? { label: 'Reporte SAP de rutas', href: route('routes.reports.sap'), active: route().current('routes.reports.sap*') } : null,
     ].filter(Boolean) as NavItem[];
 
     const managementActive = managementItems.some((item) => item.active);
@@ -538,12 +546,15 @@ function HomeNavLink({ active }: { active: boolean }) {
 }
 
 function MobileMenuLink({ item, close }: { item: NavItem; close: () => void }) {
-    return <Link href={item.href} onClick={close} className={`mx-3 flex min-h-11 items-center rounded-lg px-3 text-sm ${item.active ? 'bg-orange-500/15 font-semibold text-orange-300' : 'text-slate-200 hover:bg-slate-800'}`}>{item.label}</Link>;
+    return <Link href={item.href} onClick={close} aria-current={item.active ? 'page' : undefined} className={`mx-3 flex min-h-11 items-center rounded-lg px-3 text-sm ${item.active ? 'bg-orange-500/15 font-semibold text-orange-300' : 'text-slate-200 hover:bg-slate-800'}`}>{item.label}</Link>;
 }
 
 function MobileMenuGroup({ label, items, open, setOpen, close }: { label: string; items: NavItem[]; open: boolean; setOpen: () => void; close: () => void }) {
     if (items.length === 0) return null;
-    return <section className="border-t border-slate-800 py-1"><button type="button" aria-expanded={open} onClick={setOpen} className="flex min-h-11 w-full items-center justify-between px-6 text-left text-xs font-semibold uppercase tracking-wide text-slate-400">{label}<span>{open ? '−' : '+'}</span></button>{open && items.map((item) => <MobileMenuLink key={item.label} item={item} close={close} />)}</section>;
+    return <section className="border-t border-slate-800 py-1"><button type="button" aria-expanded={open} onClick={setOpen} className="flex min-h-11 w-full items-center justify-between px-6 text-left text-xs font-semibold uppercase tracking-wide text-slate-400">{label}<span>{open ? '−' : '+'}</span></button>{open && items.map((item, index) => <div key={item.href}>
+        {item.group && item.group !== items[index - 1]?.group && <p className="mx-6 mt-2 text-xs font-semibold text-slate-400">{item.group}</p>}
+        <MobileMenuLink item={item} close={close} />
+    </div>)}</section>;
 }
 
 function TopNavDropdown({
@@ -596,11 +607,13 @@ function TopNavDropdown({
             </button>
 
             {isOpen && (
-                <div className="absolute left-0 z-50 mt-2 min-w-48 rounded-xl border border-slate-200 bg-white py-2 shadow-lg">
-                    {items.map((item) => (
+                <div className="absolute left-0 z-50 mt-2 max-h-[72vh] min-w-56 overflow-y-auto rounded-xl border border-slate-200 bg-white py-2 shadow-lg">
+                    {items.map((item, index) => (
+                        <div key={item.href}>
+                        {item.group && item.group !== items[index - 1]?.group && <p className="mt-1 border-t border-slate-100 px-4 pt-2 text-xs font-semibold text-slate-500">{item.group}</p>}
                         <Link
-                            key={item.label}
                             href={item.href}
+                            aria-current={item.active ? 'page' : undefined}
                             onClick={() => setOpenDropdown(null)}
                             className={[
                                 'block px-4 py-2 text-sm transition-colors duration-150 hover:bg-orange-50 hover:text-orange-700',
@@ -609,6 +622,7 @@ function TopNavDropdown({
                         >
                             {item.label}
                         </Link>
+                        </div>
                     ))}
                 </div>
             )}

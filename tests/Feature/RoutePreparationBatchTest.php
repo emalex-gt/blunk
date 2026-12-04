@@ -2,22 +2,29 @@
 
 namespace Tests\Feature;
 
+use App\Models\Brand;
 use App\Models\Business;
+use App\Models\Branch;
 use App\Models\CashRegisterSession;
 use App\Models\Customer;
 use App\Models\PreSale;
 use App\Models\PreSaleItem;
 use App\Models\Product;
 use App\Models\ProductBranchStock;
+use App\Models\Purchase;
+use App\Models\RoutePreparationBatch;
 use App\Models\RouteWorkDay;
 use App\Models\RouteZone;
 use App\Models\Sale;
 use App\Models\StockMovement;
 use App\Models\StockReservation;
+use App\Models\Supplier;
 use App\Models\TenantSetting;
 use App\Models\TenantModule;
 use App\Models\User;
 use App\Services\Routes\RoutePreparationBatchService;
+use App\Services\Routes\RoutePreparationDocuments;
+use App\Services\BranchAccessService;
 use App\Services\Routes\RoutePreSalePreparationService;
 use App\Support\BranchInventory;
 use App\Support\Permissions;
@@ -26,6 +33,8 @@ use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\ValidationException;
 use Inertia\Testing\AssertableInertia as Assert;
+use PhpOffice\PhpSpreadsheet\Cell\DataType;
+use PhpOffice\PhpSpreadsheet\IOFactory;
 use Tests\TestCase;
 
 class RoutePreparationBatchTest extends TestCase
@@ -38,6 +47,152 @@ class RoutePreparationBatchTest extends TestCase
 
         $this->withoutVite();
         Permissions::syncDefaults();
+    }
+
+    public function test_preparation_reports_share_order_and_keep_per_seller_products_and_totals(): void
+    {
+        [, , $user, $preSale] = $this->preSale('invoice');
+        $result = app(RoutePreparationBatchService::class)->prepareAll($preSale->workDay, $user, 'document-order-by-seller');
+        $batch = RoutePreparationBatch::query()->findOrFail($result->resultId);
+        $snapshot = $batch->document_snapshot;
+        $base = $snapshot['orders'][0];
+        $product = $base['lines'][0];
+        $snapshot['orders'] = [
+            [...$base, 'pre_sale_id' => 3, 'seller' => ['id' => 2000, 'name' => 'Vendedor común'],
+                'visit_order' => 1, 'total_amount' => '40.00', 'lines' => [[...$product, 'prepared_quantity' => '2.5000']]],
+            [...$base, 'pre_sale_id' => 2, 'seller' => ['id' => 1000, 'name' => 'Vendedor común'],
+                'visit_order' => 8, 'total_amount' => '20.00', 'lines' => [[...$product, 'prepared_quantity' => '2']]],
+            [...$base, 'pre_sale_id' => 1, 'seller' => ['id' => 1000, 'name' => 'Vendedor común'],
+                'visit_order' => 1, 'total_amount' => '50.00', 'lines' => [[...$product, 'prepared_quantity' => '10']]],
+        ];
+        $batch->document_snapshot = $snapshot;
+        $document = app(RoutePreparationDocuments::class)->document($batch);
+        $this->assertSame([1000, 2000], array_column(array_column($document['groups'], 'seller'), 'id'));
+        $this->assertSame(['70.00', '40.00'], array_column($document['groups'], 'total'));
+        $this->assertSame('12.0000', $document['groups'][0]['products'][0]['quantity']);
+        $this->assertSame('2.5000', $document['groups'][1]['products'][0]['quantity']);
+        $this->assertSame(1, $document['groups'][0]['client_count']);
+        $this->assertSame('1020', RoutePreparationDocuments::quantity('1020'));
+        $this->assertSame('1020', RoutePreparationDocuments::quantity('1020.0000'));
+
+        foreach (['consolidated', 'receipts'] as $name) {
+            $html = view("pdf.route-preparation-batches.{$name}", compact('batch', 'document'))->render();
+            preg_match_all('/data-order="(\d+)"/', $html, $matches);
+            $this->assertSame(['1', '2', '3'], $matches[1]);
+            if ($name === 'receipts') {
+                $this->assertStringContainsString('<td class="right">2.5</td>', $html);
+            }
+        }
+        $products = view('pdf.route-preparation-batches.products', compact('batch', 'document'))->render();
+        $this->assertStringContainsString('>12</td>', $products);
+        $this->assertStringContainsString('>2.5</td>', $products);
+    }
+
+    public function test_sap_report_filters_original_order_lines_and_exports_the_same_numeric_values(): void
+    {
+        [$business, $branch, $owner, $order, $line, $product] = $this->preSale('invoice');
+        $branchId = $branch->id;
+        $otherBranch = Branch::query()->create(['business_id' => $business->id, 'name' => 'Sucursal restringida', 'code' => 'RESTRINGIDA', 'is_active' => true]);
+        TenantModule::query()->create(['business_id' => $business->id, 'module' => 'branches', 'is_enabled' => true]);
+        app(BranchAccessService::class)->replaceAccess($owner, false, [$branchId], $branchId);
+        $product->update(['code' => '000710', 'name' => 'Producto comercial']);
+        $order->customer->update(['commercial_name' => 'Tienda de prueba', 'municipality' => 'Uspantán', 'department' => 'Quiché']);
+        $sale = Sale::query()->create([
+            'business_id' => $business->id, 'branch_id' => $branchId, 'customer_id' => $order->customer_id,
+            'total' => '47.00', 'payment_status' => 'paid', 'amount_paid' => '47.00', 'credit_balance' => '0.00',
+            'is_credit_sale' => false, 'payment_method' => 'cash', 'document_type' => 'receipt', 'created_by' => $owner->id,
+        ]);
+        $order->update(['status' => PreSale::STATUS_CONVERTED, 'submitted_at' => '2026-06-15 06:00:00', 'converted_sale_id' => $sale->id]);
+        $line->update(['quantity' => '2.5000', 'picked_quantity' => '1.0000', 'unit_price' => '20.00', 'discount' => '3.00', 'total' => '47.00']);
+        $unassociated = Product::query()->create(['business_id' => $business->id, 'name' => 'Producto sin compras', 'code' => '0009']);
+        $order->items()->create(['business_id' => $business->id, 'product_id' => $unassociated->id,
+            'quantity' => '1', 'unit_price' => '5.00', 'total' => '5.00']);
+        $batch = RoutePreparationBatch::query()->create([
+            'business_id' => $business->id, 'branch_id' => $branchId, 'route_work_day_id' => $order->route_work_day_id,
+            'status' => 'completed', 'document_snapshot_version' => 1,
+            'document_snapshot' => ['version' => 1, 'batch' => ['zone' => ['name' => 'Ruta histórica']], 'orders' => [[
+                'pre_sale_id' => $order->id,
+                'lines' => [['pre_sale_item_id' => $line->id, 'product' => ['id' => $product->id, 'name' => 'Producto histórico', 'code' => '000710']]],
+            ]]],
+        ]);
+        $batch->preSales()->create(['pre_sale_id' => $order->id, 'status' => 'prepared']);
+        $product->update(['code' => 'ACTUAL', 'name' => 'Producto renombrado']);
+
+        $purchase = function (string $name, string $date, string $status, Branch $scope) use ($business, $product): Supplier {
+            $supplier = Supplier::query()->create(['business_id' => $business->id, 'name' => $name]);
+            $document = Purchase::query()->create(['business_id' => $business->id, 'branch_id' => $scope->id,
+                'supplier_id' => $supplier->id, 'status' => $status, 'total' => 20]);
+            $document->forceFill(['created_at' => $date])->save();
+            $document->items()->create(['business_id' => $business->id, 'product_id' => $product->id,
+                'product_name' => $product->name, 'quantity' => 2, 'unit_cost' => 10, 'previous_cost' => 10,
+                'new_average_cost' => 10, 'total' => 20]);
+
+            return $supplier;
+        };
+        $purchase('Proveedor anterior', '2026-05-01', 'completed', $branch);
+        $purchase('Proveedor empate anterior', '2026-05-03', 'completed', $branch);
+        $supplier = $purchase('=Proveedor vigente', '2026-05-03', 'completed', $branch);
+        $purchase('Proveedor anulado', '2026-06-25', 'cancelled', $branch);
+        $purchase('Proveedor restringido', '2026-06-26', 'completed', $otherBranch);
+
+        foreach ([
+            [PreSale::STATUS_DRAFT, '2026-06-15 12:00:00', $branchId],
+            [PreSale::STATUS_CANCELLED, '2026-06-15 12:00:00', $branchId],
+            [PreSale::STATUS_SUBMITTED, '2026-06-15 05:59:59', $branchId],
+            [PreSale::STATUS_SUBMITTED, '2026-06-16 06:00:00', $branchId],
+            [PreSale::STATUS_PICKED, '2026-06-16 05:59:59', $otherBranch->id],
+            [PreSale::STATUS_PICKED, '2026-06-16 05:59:59', $branchId],
+        ] as [$status, $date, $scopeId]) {
+            $copy = $order->replicate();
+            $copy->fill(['status' => $status, 'submitted_at' => $date, 'branch_id' => $scopeId, 'converted_sale_id' => null])->save();
+            $copy->items()->create(['business_id' => $business->id, 'product_id' => $unassociated->id,
+                'quantity' => 1, 'unit_price' => 5, 'total' => 5]);
+        }
+        [$foreignBusiness, $foreignBranch, , $foreignOrder] = $this->preSale('invoice');
+        $foreignOrder->update(['submitted_at' => '2026-06-15 12:00:00']);
+        $this->assertNotSame($business->id, $foreignBusiness->id);
+
+        $filters = ['from' => '2026-06-15', 'to' => '2026-06-15'];
+        $this->actingAs($owner->fresh())->get(route('routes.reports.sap', $filters))->assertOk()
+            ->assertInertia(fn (Assert $page) => $page->component('Routes/Reports/Sap')->where('rows.total', 3));
+        $this->get(route('routes.reports.sap', $filters + ['supplier' => 'none']))->assertOk()
+            ->assertInertia(fn (Assert $page) => $page->where('rows.total', 2)->where('rows.data.0.1', 'Sin proveedor'));
+        $selected = $filters + ['supplier' => $supplier->id];
+        $this->get(route('routes.reports.sap', $selected))->assertOk()
+            ->assertInertia(fn (Assert $page) => $page->where('rows.total', 1)->where('rows.data.0.4', '000710')
+                ->where('rows.data.0.5', '2.5')->where('rows.data.0.6', 'UNIDADES')->where('rows.data.0.7', '0.00')
+                ->where('rows.data.0.8', 'Producto histórico')->where('rows.data.0.10', '47.00')
+                ->where('rows.data.0.12', 'Ruta histórica')->where('rows.data.0.14', (string) $order->customer_id));
+
+        $download = $this->get(route('routes.reports.sap.export', $selected))->assertOk()->assertDownload('reporte-sap.xlsx');
+        $workbook = IOFactory::load($download->baseResponse->getFile()->getPathname());
+        $sheet = $workbook->getActiveSheet();
+        $this->assertSame(['No.', 'Proveedor', 'Casa', 'Fechapedido', 'Cod Prod', 'Cantidad', 'Presentacion', 'Tot Fard',
+            'Producto', 'Precio', 'Total Q', 'Numero Pedido', 'Ruta', 'Vendedor', 'Codigo Cliente', 'Cliente', 'Municipio', 'Departamento'],
+            $sheet->rangeToArray('A1:R1')[0]);
+        $this->assertSame('A2', $sheet->getFreezePane());
+        $this->assertSame('A1:R2', $sheet->getAutoFilter()->getRange());
+        $this->assertSame('15/06/2026', $sheet->getCell('D2')->getFormattedValue());
+        $this->assertSame('000710', $sheet->getCell('E2')->getValue());
+        $this->assertSame(DataType::TYPE_STRING, $sheet->getCell('B2')->getDataType());
+        $this->assertSame(DataType::TYPE_STRING, $sheet->getCell('E2')->getDataType());
+        $this->assertSame($supplier->name, $sheet->getCell('B2')->getValue());
+        foreach (['F2', 'H2', 'J2', 'K2'] as $cell) {
+            $this->assertSame(DataType::TYPE_NUMERIC, $sheet->getCell($cell)->getDataType());
+        }
+        $this->assertEquals(2.5, $sheet->getCell('F2')->getValue());
+        $this->assertEquals(0, $sheet->getCell('H2')->getValue());
+        $this->assertEquals(47, $sheet->getCell('K2')->getValue());
+        $workbook->disconnectWorksheets();
+
+        foreach ([$otherBranch, $foreignBranch] as $forbidden) {
+            $this->get(route('routes.reports.sap', $filters + ['branch_id' => $forbidden->id]))->assertForbidden();
+            $this->get(route('routes.reports.sap.export', $filters + ['branch_id' => $forbidden->id]))->assertForbidden();
+        }
+        $cashier = User::factory()->create(['business_id' => $business->id, 'is_active' => true]);
+        Permissions::assignRole($cashier, 'cashier');
+        $this->actingAs($cashier)->get(route('routes.reports.sap', $filters))->assertForbidden();
+        $this->get(route('routes.reports.sap.export', $filters))->assertForbidden();
     }
 
     public function test_route_preparation_schema_preserves_compatible_defaults(): void
@@ -154,8 +309,13 @@ class RoutePreparationBatchTest extends TestCase
     {
         [$business, , $user, $preSale, $item, $product] = $this->preSale('invoice');
         $this->actingAs($user);
-        $preSale->customer->update(['name' => 'Cliente histórico', 'phone' => '11111111', 'address' => 'Dirección histórica']);
-        $product->update(['name' => 'Producto histórico', 'code' => 'HIST-CODIGO']);
+        $preSale->customer->update([
+            'name' => 'Cliente histórico', 'phone' => '11111111', 'address' => 'Dirección histórica',
+            'address_reference' => 'Referencia histórica',
+        ]);
+        $preSale->update(['notes' => 'Nota histórica del pedido']);
+        $brand = Brand::query()->create(['business_id' => $business->id, 'name' => 'Marca histórica']);
+        $product->update(['name' => 'Producto histórico', 'code' => '000710', 'brand_id' => $brand->id]);
 
         $result = app(RoutePreparationBatchService::class)->prepareAll($preSale->workDay, $user, 'route-preparation-document-snapshot-key');
         $batch = \App\Models\RoutePreparationBatch::query()->findOrFail($result->resultId);
@@ -166,8 +326,12 @@ class RoutePreparationBatchTest extends TestCase
         $this->assertSame('20.00', $batch->document_snapshot['orders'][0]['lines'][0]['unit_price']);
         $this->assertSame('3.0000', $batch->document_snapshot['orders'][0]['lines'][0]['prepared_quantity']);
 
-        $preSale->customer->update(['name' => 'Cliente actualizado', 'phone' => '55555555', 'address' => 'Dirección nueva']);
+        $preSale->customer->update([
+            'name' => 'Cliente actualizado', 'phone' => '55555555', 'address' => 'Dirección nueva',
+            'address_reference' => 'Referencia actualizada',
+        ]);
         $product->update(['name' => 'Producto actualizado', 'code' => 'NUEVO-CODIGO']);
+        $brand->update(['name' => 'Marca actualizada']);
         $item->update(['unit_price' => 99, 'discount' => 12, 'picked_quantity' => 1]);
         $user->update(['name' => 'Vendedor actualizado']);
         $sale = Sale::query()->create([
@@ -175,7 +339,7 @@ class RoutePreparationBatchTest extends TestCase
             'total' => '60.00', 'payment_status' => 'paid', 'amount_paid' => '60.00', 'credit_balance' => '0.00',
             'is_credit_sale' => false, 'payment_method' => 'cash', 'document_type' => 'receipt', 'created_by' => $user->id,
         ]);
-        $preSale->update(['status' => PreSale::STATUS_CONVERTED, 'converted_sale_id' => $sale->id]);
+        $preSale->update(['status' => PreSale::STATUS_CONVERTED, 'converted_sale_id' => $sale->id, 'notes' => 'Nota actualizada']);
 
         $html = view('pdf.route-preparation-batches.receipts', [
             'batch' => $batch,
@@ -185,15 +349,28 @@ class RoutePreparationBatchTest extends TestCase
         $this->assertStringNotContainsString('Cliente actualizado', $html);
         $this->assertStringContainsString('Producto histórico', $html);
         $this->assertStringNotContainsString('Producto actualizado', $html);
-        $this->assertStringContainsString('20.00', $html);
+        $this->assertStringContainsString('<strong>Teléfono:</strong> 11111111', $html);
+        $this->assertStringContainsString('<strong>Referencia:</strong> Referencia histórica', $html);
+        $this->assertStringContainsString('<strong>Notas del pedido:</strong> Nota histórica del pedido', $html);
+        $this->assertStringContainsString('<td>000710</td>', $html);
+        $this->assertStringContainsString('<td>Marca histórica</td>', $html);
+        foreach (['55555555', 'Referencia actualizada', 'NUEVO-CODIGO', 'Marca actualizada', 'Nota actualizada', 'Vendedor actualizado'] as $liveValue) {
+            $this->assertStringNotContainsString($liveValue, $html);
+        }
+        preg_match_all('/<th scope="col"[^>]*>([^<]+)<\/th>/', $html, $columns);
+        $this->assertSame(['Cantidad', 'Nombre', 'Código', 'Marca', 'Precio', 'Subtotal'], $columns[1]);
+        $this->assertStringContainsString('<td class="right">3</td>', $html);
+        $this->assertStringContainsString('<td class="right">Q 20.00</td>', $html);
+        $this->assertStringContainsString('<td class="right">Q 60.00</td>', $html);
+        $this->assertStringContainsString('<td class="right"><strong>Q 60.00</strong></td>', $html);
 
         $pdf = $this->get(route('routes.preparation-batches.documents.receipts', $batch))
             ->assertOk()
             ->getContent();
 
         $this->assertSame(1, preg_match('/\\/MediaBox\\s*\\[\\s*0(?:\\.0+)?\\s+0(?:\\.0+)?\\s+([0-9.]+)\\s+([0-9.]+)\\s*\\]/', $pdf, $matches));
-        $this->assertEqualsWithDelta(612.0, (float) $matches[1], 0.1);
-        $this->assertEqualsWithDelta(396.0, (float) $matches[2], 0.1);
+        $this->assertEqualsWithDelta(396.0, (float) $matches[1], 0.1);
+        $this->assertEqualsWithDelta(612.0, (float) $matches[2], 0.1);
 
         $replay = app(RoutePreparationBatchService::class)->prepareAll($preSale->workDay, $user->fresh(), 'route-preparation-document-snapshot-key');
         $this->assertTrue($replay->replayed);
@@ -220,14 +397,18 @@ class RoutePreparationBatchTest extends TestCase
 
     public function test_preparation_documents_are_available_only_to_the_active_tenant_branch(): void
     {
-        [, , $user, $preSale] = $this->preSale('invoice');
+        [$business, , $user, $preSale] = $this->preSale('invoice');
         $this->actingAs($user);
         $result = app(RoutePreparationBatchService::class)->prepareAll($preSale->workDay, $user, 'route-prepare-all-documents-key');
+        $other = Branch::query()->create(['business_id' => $business->id, 'name' => 'Otra sucursal', 'code' => 'RUT-OTRA', 'is_active' => true]);
+        $outside = RoutePreparationBatch::query()->findOrFail($result->resultId)->replicate();
+        $outside->fill(['branch_id' => $other->id])->save();
 
         foreach (['consolidated', 'receipts', 'products'] as $document) {
             $this->get(route("routes.preparation-batches.documents.{$document}", $result->resultId))
                 ->assertOk()
                 ->assertHeader('content-type', 'application/pdf');
+            $this->get(route("routes.preparation-batches.documents.{$document}", $outside))->assertForbidden();
         }
     }
 

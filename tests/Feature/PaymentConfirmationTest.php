@@ -182,17 +182,35 @@ class PaymentConfirmationTest extends PaymentConfirmationTestCase
         ]);
         $this->get(route('payment-confirmations.show', $record))->assertOk()->assertInertia(fn (Assert $page) => $page
             ->component('PaymentConfirmations/Show')
-            ->where('record.original_url', route('supplier-payables.payments.print', $payment))
-            ->where('record.financial_status', null));
+            ->where('record.original_url', route('supplier-payables.statement', ['supplier' => $payment->supplier_id, 'tab' => 'payments']))
+            ->where('record.financial_status', 'completed'));
 
         $financial = fn () => array_map(fn (string $table) => DB::table($table)->orderBy('id')->get()->toJson(), [
             'supplier_payable_accounts', 'supplier_payable_charges', 'supplier_payments',
             'supplier_payment_allocations', 'supplier_payable_movements', 'cash_movements',
         ]);
         $before = $financial();
-        $this->transition($record, 'observe', 0, 'Revisar el cheque')->assertSessionHasNoErrors();
+        $show = route('payment-confirmations.show', $record);
+        $return = route('supplier-payables.statement', ['supplier' => $payment->supplier_id, 'tab' => 'payments', 'payment_page' => 2], false);
+        $this->get($show.'?'.http_build_query(['return_to' => $return]))->assertOk()
+            ->assertInertia(fn (Assert $page) => $page->where('return_url', $return));
+        $central = route('payment-confirmations.index', ['payment_method' => 'check', 'page' => 2], false);
+        $confirmationContext = route('payment-confirmations.show', ['confirmation' => $record->id, 'return_to' => $central], false);
+        $this->get(route('supplier-payables.statement', [
+            'supplier' => $payment->supplier_id, 'tab' => 'payments', 'return_to' => $confirmationContext,
+        ]))->assertOk()->assertInertia(fn (Assert $page) => $page->where('returnUrl', $confirmationContext));
+        $this->get($confirmationContext)->assertOk()
+            ->assertInertia(fn (Assert $page) => $page->where('return_url', $central));
+        $wrongSupplier = route('supplier-payables.statement', $payment->supplier_id + 1, false);
+        $this->get($show.'?'.http_build_query(['return_to' => $wrongSupplier]))->assertOk()
+            ->assertInertia(fn (Assert $page) => $page->where('return_url', null));
+        $this->from('https://example.test')->patch(route('payment-confirmations.update', $record), [
+            'action' => 'observe', 'version' => 0, 'reason' => 'Revisar el cheque', 'return_to' => '//example.test',
+        ])->assertRedirect($show)->assertSessionHasNoErrors();
         $this->assertSame($before, $financial());
-        $this->transition($record, 'confirm', 1)->assertSessionHasNoErrors();
+        $this->patch(route('payment-confirmations.update', $record), [
+            'action' => 'confirm', 'version' => 1, 'return_to' => $return,
+        ])->assertRedirect($return)->assertSessionHasNoErrors();
         $this->assertSame($before, $financial());
         $this->transition($record, 'reverse', 2, 'Corregir revisión')->assertSessionHasNoErrors();
         $this->assertSame($before, $financial());
@@ -234,9 +252,12 @@ class PaymentConfirmationTest extends PaymentConfirmationTestCase
         $owner = User::factory()->create(['business_id' => $business->id, 'role' => 'owner', 'is_active' => true]);
         Permissions::assignRole($owner, 'owner');
         app(BranchAccessService::class)->replaceAccess($owner, false, [$branch->id], $branch->id);
-        $this->actingAs($owner)->get(route('payment-confirmations.index'))->assertForbidden();
-        $this->get(route('payment-confirmations.settings'))->assertForbidden();
-        Permissions::assignDirectPermissions($owner, ['payment_confirmations.view']);
+        $this->actingAs($owner)->get(route('payment-confirmations.index'))->assertOk();
+        $this->get('/payment-confirmations/settings')->assertNotFound();
+        $reader = User::factory()->create(['business_id' => $business->id, 'is_active' => true]);
+        Permissions::assignDirectPermissions($reader, ['payment_confirmations.view']);
+        app(BranchAccessService::class)->replaceAccess($reader, false, [$branch->id], $branch->id);
+        $this->actingAs($reader);
         $this->patch(route('payment-confirmations.update', $record), ['action' => 'confirm', 'version' => 0])->assertForbidden();
 
         $this->actingAs($user)->get(route('payment-confirmations.show', $outsideRecord))->assertNotFound();
@@ -246,6 +267,90 @@ class PaymentConfirmationTest extends PaymentConfirmationTestCase
             ->assertSessionHas('success', '1 confirmadas, 0 omitidas, 2 rechazadas.');
         $this->assertSame('pending', $outsideRecord->refresh()->status);
         $this->assertSame('pending', $secondaryRecord->refresh()->status);
+    }
+
+    public function test_confirmation_menu_availability_uses_effective_settings_and_authorized_history(): void
+    {
+        [$business, $branch, $owner, $product] = $this->tenant();
+        $settings = TenantSetting::query()->where('business_id', $business->id)->sole();
+        $assertAvailability = fn (bool $visible) => $this->get(route('payment-confirmations.index'))->assertOk()
+            ->assertInertia(fn (Assert $page) => $page->where('features.payment_confirmations_readable', $visible));
+        $assertAvailability(false);
+        $this->configure(['customer_payment' => ['mercadopago']]);
+        $assertAvailability(false);
+        $settings->refresh()->update(['payment_confirmations_enabled' => false, 'defer_customer_check_payments' => true]);
+        $assertAvailability(true);
+
+        $settings->update(['defer_customer_check_payments' => false]);
+        $this->configure(['customer_payment' => ['transfer']]);
+        $assertAvailability(true);
+        $customer = $this->customer($business);
+        $this->creditSale($business, $branch, $owner, $customer, $product);
+        $this->pay($customer, 'menu-history-credit');
+        $record = PaymentConfirmation::query()->sole();
+        $settings->refresh()->update(['payment_confirmations_enabled' => false]);
+        $assertAvailability(true);
+        $this->patch(route('payment-confirmations.update', $record), ['action' => 'confirm', 'version' => 0])->assertSessionHasNoErrors();
+        $this->assertSame('confirmed', $record->fresh()->status);
+        $assertAvailability(true);
+
+        $secondary = Branch::query()->create(['business_id' => $business->id, 'name' => 'Sin confirmaciones', 'code' => 'SIN-CONF', 'is_active' => true]);
+        TenantModule::query()->create(['business_id' => $business->id, 'module' => 'branches', 'is_enabled' => true, 'enabled_at' => now()]);
+        $settings->update(['use_branches' => true]);
+        app(BranchAccessService::class)->replaceAccess($owner, false, [$secondary->id], $secondary->id);
+        $this->actingAs($owner->fresh());
+        $assertAvailability(false);
+
+        $cashier = User::factory()->create(['business_id' => $business->id, 'is_active' => true]);
+        Permissions::assignRole($cashier, 'cashier');
+        app(BranchAccessService::class)->replaceAccess($cashier, false, [$branch->id], $branch->id);
+        $this->actingAs($cashier->fresh())->get(route('payment-confirmations.index'))->assertForbidden();
+    }
+
+    public function test_confirmations_appear_before_the_management_group_headings_in_both_navigation_renderers(): void
+    {
+        $layout = file_get_contents(resource_path('js/Layouts/AuthenticatedLayout.tsx'));
+        $standalone = "features.payment_confirmations_readable && can('payment_confirmations.view') ? { label: 'Confirmaciones'";
+        $this->assertStringContainsString($standalone, $layout);
+        $this->assertLessThan(strpos($layout, "group: 'Créditos de Clientes'"), strpos($layout, $standalone));
+        $this->assertSame(2, substr_count($layout, 'items={managementItems}'));
+        $this->assertSame(2, substr_count($layout, 'item.group !== items[index - 1]?.group'));
+    }
+
+    public function test_credit_presentation_settings_are_only_saved_by_super_admin_for_the_selected_tenant(): void
+    {
+        [$other] = $this->tenant();
+        [$business, , $owner] = $this->tenant();
+        Permissions::assignDirectPermissions($owner, ['payment_confirmations.configure']);
+        $url = route('super-admin.tenants.update', $business);
+        $payload = [
+            'name' => $business->name, 'country' => 'GT', 'is_active' => true,
+            'max_users' => 10, 'receipt_format' => 'ticket', 'allow_receipts' => true, 'modules' => ['pos', 'credits'],
+            'payment_confirmations_enabled' => false, 'defer_customer_check_payments' => true,
+            'payment_confirmation_methods' => ['customer_payment' => ['bank_transfer'], 'supplier_payment' => ['check']],
+            'credit_statement_view' => 'notebook', 'credit_notebook_colors' => ['payment' => '#047857'],
+        ];
+        $this->put($url, $payload)->assertForbidden();
+        $this->put('/payment-confirmations/settings', ['enabled' => true])->assertNotFound();
+        $this->assertFalse((bool) $business->tenantSetting()->firstOrFail()->defer_customer_check_payments);
+
+        $superAdmin = User::factory()->create(['is_super_admin' => true, 'is_active' => true, 'role' => 'super_admin']);
+        $this->actingAs($superAdmin)->put($url, $payload)->assertRedirect()->assertSessionHasNoErrors();
+        $settings = $business->tenantSetting()->firstOrFail();
+        $this->assertTrue($settings->defer_customer_check_payments);
+        $this->assertFalse($settings->payment_confirmations_enabled);
+        $this->assertSame(['transfer'], $settings->payment_confirmation_methods['customer_payment']);
+        $this->assertSame(['check'], $settings->payment_confirmation_methods['supplier_payment']);
+        $this->assertSame(['payment' => '#047857'], $settings->credit_notebook_colors);
+        $this->assertFalse((bool) $other->tenantSetting()->firstOrFail()->defer_customer_check_payments);
+        $this->assertNull($other->tenantSetting()->firstOrFail()->credit_notebook_colors);
+
+        $this->from(route('super-admin.tenants.edit', $business))
+            ->put($url, [...$payload, 'credit_notebook_colors' => ['payment' => 'url(externo)']])
+            ->assertSessionHasErrors('credit_notebook_colors.payment');
+        $this->assertSame(['payment' => '#047857'], $settings->fresh()->credit_notebook_colors);
+        $this->put($url, [...$payload, 'credit_notebook_colors' => null])->assertSessionHasNoErrors();
+        $this->assertNull($settings->fresh()->credit_notebook_colors);
     }
 
     public function test_historical_import_preserves_evidence_with_unknown_actor_without_financial_effects(): void

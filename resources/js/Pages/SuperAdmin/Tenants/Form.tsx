@@ -1,6 +1,7 @@
 import InputError from '@/Components/InputError';
 import TextInput from '@/Components/TextInput';
 import SuperAdminLayout from '@/Layouts/SuperAdminLayout';
+import { types as confirmationTypes, type Method } from '@/Pages/PaymentConfirmations/Shared';
 import { Link, router, useForm } from '@inertiajs/react';
 import { FormEvent, ReactNode, useState } from 'react';
 
@@ -89,6 +90,10 @@ export default function Form({
         route_cash_custody_policy?: 'collector_custody_until_settlement' | 'immediate_branch_register';
         enable_credit_sales?: boolean;
         credit_statement_view?: 'standard' | 'notebook';
+        payment_confirmations_enabled?: boolean;
+        payment_confirmation_methods?: Record<string, string[]>;
+        defer_customer_check_payments?: boolean;
+        confirmation_catalogs?: Record<string, Record<string, Method[]>>;
         manual_billing_control_enabled?: boolean;
         enable_credit_reservations?: boolean;
         supplier_payables_enabled?: boolean;
@@ -137,6 +142,11 @@ export default function Form({
         route_cash_custody_policy: settings.route_cash_custody_policy ?? 'collector_custody_until_settlement',
         enable_credit_sales: settings.enable_credit_sales ?? false,
         credit_statement_view: settings.credit_statement_view ?? 'standard',
+        payment_confirmations_enabled: settings.payment_confirmations_enabled ?? false,
+        payment_confirmation_methods: Object.fromEntries(Object.keys(confirmationTypes).map(type =>
+            [type, settings.payment_confirmation_methods?.[type]?.length ? settings.payment_confirmation_methods[type] : null],
+        )) as Record<string, string[] | null>,
+        defer_customer_check_payments: settings.defer_customer_check_payments ?? false,
         manual_billing_control_enabled: settings.manual_billing_control_enabled ?? false,
         enable_credit_reservations: settings.enable_credit_reservations ?? false,
         supplier_payables_enabled: settings.supplier_payables_enabled ?? false,
@@ -245,7 +255,15 @@ export default function Form({
                             <select
                                 className={inputClass}
                                 value={data.country}
-                                onChange={(e) => setData('country', e.target.value)}
+                                onChange={(event) => {
+                                    const country = event.target.value;
+                                    const catalog = settings.confirmation_catalogs?.[country];
+                                    const selected = Object.fromEntries(Object.entries(data.payment_confirmation_methods).map(([type, methods]) => {
+                                        const next = methods?.filter(method => catalog?.[type]?.some(option => option.id === method)) ?? [];
+                                        return [type, next.length ? next : null];
+                                    }));
+                                    setData(current => ({ ...current, country, payment_confirmation_methods: selected }));
+                                }}
                             >
                                 {countryOptions.map((country) => (
                                     <option key={country.value} value={country.value}>
@@ -442,6 +460,44 @@ export default function Form({
                         <InputError message={errors.supplier_payables_enabled} className="mt-2" />
                     </div>
 
+                    {data.modules.includes('pos') && <div className="mt-6"><Toggle checked={data.manual_billing_control_enabled}
+                        onChange={(checked) => setData('manual_billing_control_enabled', checked)} label="Control manual de facturación"
+                        description="Crea controles administrativos para productos marcados al finalizar una venta." /></div>}
+
+                    <section className="mt-6 rounded-xl border border-slate-200 p-4">
+                        <h3 className="mb-3 text-base font-semibold">Confirmaciones de pagos</h3>
+                        <div className="grid gap-4 md:grid-cols-2">
+                            <Toggle checked={data.payment_confirmations_enabled}
+                                onChange={checked => setData('payment_confirmations_enabled', checked)}
+                                label="Confirmación administrativa" description="Genera controles para los métodos seleccionados en operaciones nuevas." />
+                            <Toggle checked={data.defer_customer_check_payments}
+                                onChange={checked => setData('defer_customer_check_payments', checked)}
+                                label="Aplicación diferida de cheques de clientes"
+                                description="El abono por cheque se aplica al saldo al confirmar, incluso con el control general desactivado." />
+                        </div>
+                        <InputError message={errors.defer_customer_check_payments} className="mt-2" />
+                        <details className="mt-4 rounded-lg border border-slate-200 p-3">
+                            <summary className="cursor-pointer text-sm font-semibold">Métodos por tipo de operación</summary>
+                            <div className="mt-3 grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
+                                {Object.entries(settings.confirmation_catalogs?.[data.country] ?? {}).map(([type, options]) => (
+                                    <fieldset key={type} className="rounded-lg bg-slate-50 px-3 pb-3">
+                                        <legend className="px-1 text-sm font-semibold">{confirmationTypes[type]}</legend>
+                                        {options.map(method => {
+                                            const selected = data.payment_confirmation_methods[type] ?? [];
+                                            return <label key={method.id} className="flex items-center gap-2 py-1 text-sm">
+                                                <input type="checkbox" checked={selected.includes(method.id)} onChange={event => {
+                                                    const next = event.target.checked ? [...selected, method.id] : selected.filter(id => id !== method.id);
+                                                    setData('payment_confirmation_methods', { ...data.payment_confirmation_methods, [type]: next.length ? next : null });
+                                                }} className="rounded border-slate-300 text-orange-600" />{method.label}
+                                            </label>;
+                                        })}
+                                        <InputError message={formErrors[`payment_confirmation_methods.${type}`]} />
+                                    </fieldset>
+                                ))}
+                            </div>
+                        </details>
+                    </section>
+
                     {data.modules.includes('credits') && (
                         <div className="mt-6 rounded-xl border border-orange-100 bg-orange-50/60 p-4">
                             <div className="mb-4">
@@ -464,7 +520,6 @@ export default function Form({
                                     </select>
                                 </Field>
                             </div>
-                            <div className="mt-3"><Toggle checked={data.manual_billing_control_enabled} onChange={(checked) => setData('manual_billing_control_enabled', checked)} label="Control manual de facturación" description="Registra una revisión administrativa para productos marcados al finalizar ventas." /></div>
                             <div className="mt-3">
                                 <Toggle
                                     checked={data.enable_credit_reservations}

@@ -169,6 +169,8 @@ final class CreditReservationFiscalHoldService
             return [];
         }
 
+        // Both invoice plan versions retain the same line identity. A hold
+        // protects quantities independently of either monetary dimension.
         return collect(data_get($payload, 'credit_reservation_invoice_plan.lines', []))
             ->pluck('credit_line_id')
             ->merge((array) data_get($payload, 'credit_line_ids', []))

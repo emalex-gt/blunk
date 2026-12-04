@@ -11,7 +11,6 @@ class RouteGlobalPreparationDocuments
     {
     }
 
-    /** @return array{batch_ids:array<int,int>,sellers:array<int,array<string,mixed>>,legacy:bool} */
     public function forBatches(int $businessId, int $branchId, array $batchIds): array
     {
         $ids = array_values(array_unique(array_map('intval', $batchIds)));
@@ -20,39 +19,45 @@ class RouteGlobalPreparationDocuments
             ->where('status', RoutePreparationBatch::STATUS_COMPLETED)->orderBy('id')->get();
         if ($batches->count() !== count($ids)) throw ValidationException::withMessages(['batch_ids' => 'Uno de los lotes no pertenece a la sucursal actual o no está completado.']);
 
-        $groups = []; $legacy = false;
-        foreach ($batches as $batch) {
-            $source = $this->documents->document($batch);
-            $legacy = $legacy || $source['legacy'];
+        $timezone = tenantTimezone($businessId);
+        $sources = $batches->map(fn (RoutePreparationBatch $batch) => $this->documents->source($batch));
+        if (count($ids) === 1) {
+            return $this->documents->assemble($sources->first(), $timezone) + ['batch_ids' => $ids];
+        }
+
+        $orders = [];
+        foreach ($batches as $index => $batch) {
+            $source = $sources[$index];
+            $batchInfo = $source['snapshot']['batch'] ?? [];
             foreach ($source['snapshot']['orders'] ?? [] as $order) {
-                $seller = $order['seller'] ?? null;
-                if (! $seller || ! isset($seller['id'])) throw ValidationException::withMessages(['batch_ids' => 'Un lote no conserva vendedor documental.']);
-                $sellerId = (int) $seller['id'];
-                $groups[$sellerId] ??= ['seller' => ['id' => $sellerId, 'name' => $seller['name'] ?? '-'], 'orders' => [], 'products' => []];
-                $items = array_map(fn (array $line) => (object) [
-                    'product' => (object) ($line['product'] ?? []), 'picked_quantity' => $line['prepared_quantity'] ?? '0',
-                    'unit_price' => $line['unit_price'] ?? '0', 'discount' => $line['discount'] ?? '0', 'quantity' => $line['prepared_quantity'] ?? '0',
-                    'line_total' => $line['line_total'] ?? '0',
-                ], $order['lines'] ?? []);
-                $groups[$sellerId]['orders'][] = [
-                    'batch_id' => (int) $batch->id, 'work_day_id' => (int) ($order['work_day_id'] ?? $batch->route_work_day_id),
-                    'pre_sale_id' => (int) $order['pre_sale_id'], 'customer' => (object) ($order['customer'] ?? []),
-                    'total' => $order['total_amount'] ?? '0', 'items' => $items,
+                $orders[] = $order + [
+                    'document_batch' => $batchInfo + ['id' => $batch->id],
+                    'document_legacy' => $source['legacy'],
                 ];
-                foreach ($order['lines'] ?? [] as $line) {
-                    $product = $line['product'] ?? []; $key = (int) ($product['id'] ?? 0);
-                    $groups[$sellerId]['products'][$key] ??= ['product' => (object) $product, 'brand' => $product['brand'] ?? null, 'quantity' => '0.0000'];
-                    $groups[$sellerId]['products'][$key]['quantity'] = bcadd($groups[$sellerId]['products'][$key]['quantity'], (string) ($line['prepared_quantity'] ?? '0'), 4);
-                }
             }
         }
-        ksort($groups);
-        foreach ($groups as &$group) {
-            usort($group['orders'], fn (array $a, array $b) => [mb_strtolower((string) ($a['customer']->commercial_name ?: $a['customer']->name ?: '')), $a['pre_sale_id']] <=> [mb_strtolower((string) ($b['customer']->commercial_name ?: $b['customer']->name ?: '')), $b['pre_sale_id']]);
-            $group['products'] = array_values($group['products']);
-            usort($group['products'], fn (array $a, array $b) => [mb_strtolower((string) $a['brand']), mb_strtolower((string) ($a['product']->name ?? ''))] <=> [mb_strtolower((string) $b['brand']), mb_strtolower((string) ($b['product']->name ?? ''))]);
-        } unset($group);
+        $document = $this->documents->assemble([
+            'batch_ids' => $ids,
+            'snapshot' => ['orders' => $orders],
+            'country' => $sources->first()['country'],
+            'legacy' => $sources->contains('legacy', true),
+        ], $timezone);
+        foreach ($document['groups'] as &$group) {
+            $batchesForSeller = collect($group['orders'])->pluck('document_batch')->unique('id');
+            $labels = fn (string $field) => $batchesForSeller->pluck($field)->filter()->unique()->implode(' · ') ?: null;
+            $group['batch_label'] = ($batchesForSeller->count() === 1 ? 'Lote #' : 'Lotes #')
+                .$batchesForSeller->pluck('id')->sort()->implode(', #');
+            $group['document_batch'] = [
+                'business' => ['name' => $labels('business.name')],
+                'branch' => ['name' => $labels('branch.name')],
+                'zone' => ['name' => $labels('zone.name')],
+                'work_day' => ['work_date' => $labels('work_day.work_date')],
+            ];
+            $group['prepared_at'] = $batchesForSeller->pluck('prepared_at')->filter()
+                ->map(fn (string $value) => $this->documents->date($value, $timezone))->unique()->implode(' · ') ?: null;
+        }
+        unset($group);
 
-        return ['batch_ids' => $ids, 'sellers' => array_values($groups), 'legacy' => $legacy];
+        return $document;
     }
 }

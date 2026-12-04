@@ -16,9 +16,11 @@ use App\Models\ManualBillingControl;
 use App\Models\Product;
 use App\Models\ProductBranchStock;
 use App\Models\Sale;
+use App\Models\StockMovement;
 use App\Models\TenantSetting;
 use App\Models\User;
 use App\Services\ManualBillingControlService;
+use App\Services\ManualBillingInventory;
 use App\Services\BranchAccessService;
 use App\Support\AccountsReceivable;
 use App\Support\BranchInventory;
@@ -366,6 +368,7 @@ class CreditManualControlNewTest extends TestCase
         [$sale, $product] = $this->manualSale($business, $branch, $customer);
         app(ManualBillingControlService::class)->capture($sale);
         $stock = ProductBranchStock::query()->create(['business_id' => $business->id, 'branch_id' => $branch->id, 'product_id' => $product->id, 'stock' => 7]);
+        $this->openControlStock($branch, $product, $user, '8.0000');
         $this->get(route('manual-billing.inventory'))->assertOk()->assertInertia(fn (Assert $page) => $page
             ->component('ManualBilling/Inventory')->where('rows.0.stock_control', '8.0000'));
 
@@ -414,7 +417,8 @@ class CreditManualControlNewTest extends TestCase
     public function test_virtual_adjustment_requires_a_nonzero_amount_and_matching_payload_and_can_stand_alone(): void
     {
         [$business, $branch, $user] = $this->context(true);
-        $product = Product::query()->create(['business_id' => $business->id, 'name' => '=Ajuste aislado', 'sale_price' => 10]);
+        $product = Product::query()->create(['business_id' => $business->id, 'name' => '=Ajuste aislado', 'sale_price' => 10, 'requires_manual_billing_control' => true]);
+        $this->openControlStock($branch, $product, $user, '0.0000');
         $payload = ['product_id' => $product->id, 'quantity' => '-1.2500', 'reason' => 'Regularización', 'idempotency_key' => 'standalone-adjustment'];
         foreach (['0', '-0', '00.0000', '0.0', '-000.0000', '+0.00'] as $zero) {
             $this->post(route('manual-billing.adjust'), array_replace($payload, ['quantity' => $zero]))->assertSessionHasErrors('quantity');
@@ -432,7 +436,8 @@ class CreditManualControlNewTest extends TestCase
         $this->assertDatabaseCount('manual_billing_controls', 0);
         $this->assertDatabaseCount('manual_billing_adjustments', 1);
         $csv = $this->get(route('manual-billing.inventory.export'))->assertDownload('inventario-control.csv')->streamedContent();
-        $this->assertStringContainsString("\"'=Ajuste aislado\",0.0000,0.0000,-1.2500,-1.2500", $csv);
+        $cells = str_getcsv(explode("\n", trim($csv))[1], escape: '');
+        $this->assertSame(["'=Ajuste aislado", '0.0000', '0.0000', '-1.2500', '-1.2500'], [$cells[0], $cells[1], $cells[2], $cells[8], $cells[9]]);
 
         $otherBranch = Branch::query()->create(['business_id' => $business->id, 'name' => 'Privada', 'code' => 'PRIV', 'is_active' => true]);
         TenantModule::query()->create(['business_id' => $business->id, 'module' => 'branches', 'is_enabled' => true]);
@@ -502,6 +507,424 @@ class CreditManualControlNewTest extends TestCase
 
         $unprivileged = User::factory()->create(['business_id' => $business->id, 'is_active' => true]);
         $this->actingAs($unprivileged)->get(route('manual-billing.export'))->assertForbidden();
+    }
+
+    public function test_manual_billing_filters_search_the_snapshot_and_remain_available_in_read_only_mode(): void
+    {
+        [$business, $branch, $user, $customer] = $this->context(true);
+        [$sale, $product] = $this->manualSale($business, $branch, $customer);
+        $sale->update(['business_number' => 100001]);
+        $control = app(ManualBillingControlService::class)->capture($sale);
+        $product->update(['name' => 'Nombre actual distinto']);
+        [$otherSale] = $this->manualSale($business, $branch, $customer);
+        $otherSale->update(['business_number' => 100002]);
+        app(ManualBillingControlService::class)->capture($otherSale);
+
+        $filters = [
+            'customer' => $customer->doc_number, 'product' => 'Marcado', 'document' => 'V-'.$sale->business_number,
+            'from' => today(tenantTimezone($business))->toDateString(), 'to' => today(tenantTimezone($business))->toDateString(), 'status' => 'pending',
+        ];
+        $this->get(route('manual-billing.index', $filters))->assertInertia(fn (Assert $page) => $page
+            ->has('controls.data', 1)->where('controls.data.0.id', $control->id)
+            ->where('controls.data.0.snapshot.items.0.product_name', 'Marcado')->where('filters.document', $filters['document']));
+        $csv = $this->get(route('manual-billing.export', $filters + ['page' => 2]))
+            ->assertDownload('controles-facturacion.csv')->streamedContent();
+        $this->assertStringContainsString('V-'.$sale->business_number.',', $csv);
+        $this->assertStringNotContainsString('V-'.$otherSale->business_number.',', $csv);
+
+        $business->tenantSetting()->update(['manual_billing_control_enabled' => false]);
+        $this->get(route('manual-billing.index', $filters))->assertInertia(fn (Assert $page) => $page
+            ->has('controls.data', 1)->where('enabled', false)->where('canConfirm', false)->where('canSkip', false));
+        $this->post(route('manual-billing.resolve', $control), ['status' => 'confirmed'])->assertNotFound();
+        $this->assertSame('pending', $control->refresh()->status);
+    }
+
+    public function test_manual_billing_list_and_csv_share_the_exclusive_tenant_midnight_cutoff(): void
+    {
+        [$business, $branch, , $customer] = $this->context(true);
+        $controls = [];
+        // June 15 in Guatemala runs from June 15 06:00 UTC to June 16 06:00 UTC.
+        foreach (['2026-06-15 05:59:59', '2026-06-15 06:00:00', '2026-06-16 05:59:59', '2026-06-16 06:00:00'] as $index => $utc) {
+            [$sale] = $this->manualSale($business, $branch, $customer);
+            $sale->update(['business_number' => 100101 + $index]);
+            $control = app(ManualBillingControlService::class)->capture($sale);
+            $control->forceFill(['created_at' => $utc])->save();
+            $controls[] = $control;
+        }
+
+        $filters = ['from' => '2026-06-15', 'to' => '2026-06-15'];
+        $this->get(route('manual-billing.index', $filters))->assertOk()->assertInertia(fn (Assert $page) => $page
+            ->has('controls.data', 2)->where('controls.data.0.id', $controls[2]->id)->where('controls.data.1.id', $controls[1]->id));
+        $csv = $this->get(route('manual-billing.export', $filters))->assertDownload('controles-facturacion.csv')->streamedContent();
+        $this->assertStringContainsString('V-100102,', $csv);
+        $this->assertStringContainsString('V-100103,', $csv);
+        $this->assertStringNotContainsString('V-100101,', $csv);
+        $this->assertStringNotContainsString('V-100104,', $csv);
+    }
+
+    public function test_manual_inventory_selector_and_adjustment_history_are_independent_of_current_stock_rows(): void
+    {
+        [$business, $branch, $owner] = $this->context(true);
+        [$foreignBusiness] = $this->context(true);
+        $foreign = Product::query()->create(['business_id' => $foreignBusiness->id, 'name' => 'Selector 99 privado', 'requires_manual_billing_control' => true]);
+        $unmarked = Product::query()->create(['business_id' => $business->id, 'name' => 'Selector 00 ajeno']);
+        $otherBranch = Branch::query()->create(['business_id' => $business->id, 'name' => 'Otra sucursal', 'code' => 'OTRA', 'is_active' => true]);
+        $otherProduct = Product::query()->create(['business_id' => $business->id, 'name' => 'Selector 98 privado', 'requires_manual_billing_control' => true]);
+        TenantModule::query()->create(['business_id' => $business->id, 'module' => 'branches', 'is_enabled' => true]);
+        $business->tenantSetting()->firstOrFail()->update(['use_branches' => true, 'products_shared_across_branches' => false]);
+        app(BranchAccessService::class)->replaceAccess($owner, false, [$branch->id], $branch->id);
+        DB::table('product_branches')->insert(['business_id' => $business->id, 'branch_id' => $otherBranch->id, 'product_id' => $otherProduct->id, 'is_active' => true]);
+        for ($i = 1; $i <= 16; $i++) {
+            $candidate = Product::query()->create(['business_id' => $business->id, 'name' => sprintf('Selector %02d', $i), 'requires_manual_billing_control' => true]);
+            DB::table('product_branches')->insert(['business_id' => $business->id, 'branch_id' => $branch->id, 'product_id' => $candidate->id, 'is_active' => true]);
+        }
+        $this->actingAs($owner->fresh())->get(route('manual-billing.inventory'))->assertInertia(fn (Assert $page) => $page
+            ->has('rows', 16)->where('rows.0.stock_control', null));
+        $this->getJson(route('manual-billing.inventory.products', ['search' => 'Selector']))->assertOk()->assertJsonCount(0, 'data');
+        $this->post(route('manual-billing.adjust'), [
+            'product_id' => $candidate->id, 'quantity' => '1.1250', 'reason' => 'Sin apertura',
+            'idempotency_key' => 'selector-no-apertura',
+        ])->assertSessionHasErrors('product_id');
+        $this->assertDatabaseCount('manual_billing_adjustments', 0);
+        foreach (Product::query()->where('business_id', $business->id)->where('requires_manual_billing_control', true)
+            ->where('id', '<>', $otherProduct->id)->get() as $eligible) {
+            $this->openControlStock($branch, $eligible, $owner, '0.0000');
+        }
+        $this->getJson(route('manual-billing.inventory.products', ['search' => 'Selector']))->assertOk()->assertJsonCount(15, 'data');
+        $this->getJson(route('manual-billing.inventory.products', ['search' => 'Selector', 'page' => 2]))
+            ->assertOk()->assertJsonCount(1, 'data')->assertJsonPath('data.0.id', $candidate->id);
+
+        $payload = [
+            'product_id' => $candidate->id, 'quantity' => '1.1250', 'reason' => 'Corrección de prueba', 'idempotency_key' => 'selector-ajuste-01',
+        ];
+        foreach ([$foreign, $unmarked, $otherProduct] as $ineligible) {
+            $this->post(route('manual-billing.adjust'), array_replace($payload, ['product_id' => $ineligible->id]))->assertNotFound();
+        }
+        $this->post(route('manual-billing.adjust'), $payload)->assertSessionHasNoErrors();
+        $candidate->update(['requires_manual_billing_control' => false]);
+
+        $filters = ['tab' => 'adjustments', 'search' => 'Selector 16'];
+        $this->get(route('manual-billing.inventory', $filters))->assertInertia(fn (Assert $page) => $page
+            ->has('rows', 0)->has('adjustments', 1)->where('pagination.total', 1)
+            ->where('adjustments.0.product.id', $candidate->id)->where('adjustments.0.creator.id', $owner->id));
+        $csv = $this->get(route('manual-billing.inventory.export', $filters))->assertDownload('ajustes-inventario-control.csv')->streamedContent();
+        $this->assertStringContainsString('Selector 16', $csv);
+        $this->assertStringContainsString('1.1250', $csv);
+        $this->post(route('manual-billing.adjustments.reverse', ManualBillingAdjustment::query()->sole()), [
+            'reason' => 'Reversión histórica', 'idempotency_key' => 'selector-reverse-01',
+        ])->assertSessionHasNoErrors();
+    }
+
+    public function test_control_stock_uses_audited_opening_and_only_eligible_business_events(): void
+    {
+        [$business, $branch, $owner, $customer] = $this->context(true);
+        [$sale, $product] = $this->manualSale($business, $branch, $customer);
+        $service = app(ManualBillingControlService::class);
+        $inventory = app(ManualBillingInventory::class);
+        $control = $service->capture($sale);
+        $nonInvoiced = $this->sale($business, $branch, $customer, 10);
+        $nonInvoiced->items()->create($sale->items()
+            ->where('product_id', $product->id)->sole()
+            ->only([
+                'business_id',
+                'product_id',
+                'product_name',
+                'quantity',
+                'unit_price',
+                'unit_cost',
+                'total',
+                'total_cost',
+                'profit_amount',
+            ]));
+        $nonInvoicedControl = $service->capture($nonInvoiced);
+        $other = Branch::query()->create(['business_id' => $business->id, 'name' => 'Destino', 'code' => 'DEST', 'is_active' => true]);
+        $this->openControlStock($branch, $product, $owner, '10.0000');
+        $this->openControlStock($other, $product, $owner, '2.0000');
+
+        $record = function (Branch $scope, string $type, string $quantity) use ($product, $owner): StockMovement {
+            return StockMovement::query()->create([
+                'business_id' => $scope->business_id, 'branch_id' => $scope->id, 'product_id' => $product->id,
+                'type' => $type, 'quantity' => $quantity, 'created_by' => $owner->id,
+            ]);
+        };
+        $record($branch, 'purchase', '50')->forceFill(['created_at' => now()->subDays(2)])->save();
+        $record($branch, 'purchase', '4.25');
+        $record($branch, 'purchase', '1.25');
+        $record($branch, 'purchase_cancellation', '-1.25');
+        $record($branch, 'transfer_out', '-2');
+        $record($other, 'transfer_in', '2');
+        $record($branch, 'adjustment', '9');
+        $record($branch, 'adjustment', '-5');
+        $record($branch, 'sale', '-1');
+        $this->get(route('manual-billing.inventory'))->assertInertia(fn (Assert $page) => $page
+            ->where('rows.0.opening_quantity', '10.0000')->where('rows.0.purchases_net', '4.2500')
+            ->where('rows.0.pending', '2.0000')->where('rows.0.stock_control', '12.2500'));
+        $this->assertSame('4.0000', $inventory->rows($other)->whereKey($product->id)->sole()->stock_control);
+
+        $this->post(route('manual-billing.resolve', $nonInvoicedControl), ['status' => 'not_invoiced', 'reason' => 'Documento interno'])
+            ->assertSessionHasNoErrors();
+        for ($i = 0; $i < 2; $i++) {
+            $this->post(route('manual-billing.resolve', $control), ['status' => 'confirmed'])->assertSessionHasNoErrors();
+        }
+        $sale->update(['status' => 'cancelled']);
+        $service->cancel($sale);
+        $this->get(route('manual-billing.inventory'))->assertInertia(fn (Assert $page) => $page
+            ->where('rows.0.stock_control', '11.2500')->where('rows.0.not_invoiced', '1.0000')
+            ->where('rows.0.confirmed_out', '1.0000')->where('rows.0.confirmed_cancelled_sale', '1.0000'));
+
+        $record($branch, 'transfer_cancellation_in', '2');
+        $record($other, 'transfer_cancellation_out', '-2');
+        $this->get(route('manual-billing.inventory'))->assertInertia(fn (Assert $page) => $page
+            ->where('rows.0.stock_control', '13.2500')->where('rows.0.transfers_net', '0.0000'));
+        $csv = $this->get(route('manual-billing.inventory.export'))->assertDownload('inventario-control.csv')->streamedContent();
+        $cells = str_getcsv(explode("\n", trim($csv))[1], escape: '');
+        $this->assertSame(['Marcado', '13.2500', '1.0000'], [$cells[0], $cells[9], $cells[12]]);
+        $this->assertSame('2.0000', $inventory->rows($other)->whereKey($product->id)->sole()->stock_control);
+    }
+
+    public function test_notebook_preserves_sale_details_balances_and_carry_forward_in_view_and_export(): void
+    {
+        [$business, $branch, $owner, $customer] = $this->context();
+        $business->tenantSetting()->firstOrFail()->update(['credit_statement_view' => 'notebook']);
+        $account = CustomerCreditAccount::query()->create([
+            'business_id' => $business->id, 'branch_id' => $branch->id, 'customer_id' => $customer->id, 'current_balance' => 80,
+        ]);
+        [$sale, $product] = $this->manualSale($business, $branch, $customer);
+        $sale->forceFill(['created_at' => '2026-07-02 18:00:00', 'total' => '80.00', 'payment_status' => 'paid'])->save();
+        $sale->items()->where('product_id', $product->id)->sole()->update([
+            'product_name' => 'Producto histórico', 'quantity' => '2.1250', 'unit_price' => '20.00',
+            'line_discount_amount' => '2.00', 'total_after_discount' => '40.50',
+        ]);
+        $product->update(['name' => 'Producto actual']);
+
+        $movement = function (string $date, array $values) use ($business, $branch, $customer, $account, $owner): void {
+            CustomerAccountMovement::query()->create(array_replace([
+                'business_id' => $business->id, 'branch_id' => $branch->id, 'customer_id' => $customer->id,
+                'customer_credit_account_id' => $account->id, 'created_by' => $owner->id,
+                'type' => 'manual_adjustment', 'direction' => 'debit', 'amount' => '1.00', 'balance_after' => '20.00',
+            ], $values))->forceFill(['created_at' => $date])->save();
+        };
+        $movement('2026-07-01 18:00:00', ['balance_after' => '11.50']);
+        $movement('2026-07-02 18:00:00', ['type' => 'charge', 'sale_id' => $sale->id, 'amount' => '80.00', 'balance_after' => '91.50']);
+        for ($i = 1; $i <= 30; $i++) {
+            $movement('2026-07-03 18:00:00', ['balance_after' => bcadd('91.50', (string) $i, 2)]);
+        }
+        $filters = ['customer' => $customer, 'date_from' => '2026-07-02', 'date_to' => '2026-07-03'];
+        $this->get(route('credits.accounts.statement', $customer))->assertInertia(fn (Assert $page) => $page
+            ->where('movements.total', 32)->where('notebook_rows.1.kind', 'heading')
+            ->where('notebook_rows.2.quantity', '2.1250')->where('notebook_rows.3.kind', 'product')
+            ->where('notebook_rows.4.kind', 'sale')->where('notebook_rows.4.balance', '91.50'));
+        $this->get(route('credits.accounts.statement', $filters))->assertInertia(fn (Assert $page) => $page
+            ->where('opening_balance', '11.50')->where('notebook_rows.0.kind', 'heading')
+            ->where('notebook_rows.1.quantity', '2.1250')->where('notebook_rows.1.unit_price', '20.00')
+            ->where('notebook_rows.1.total', '40.50')->where('notebook_rows.1.balance', null)
+            ->where('notebook_rows.3.balance', '91.50')
+            ->where('notebook_rows.3.description', format_sale_number($sale).' · Estado actual: Pagada'));
+        $this->get(route('credits.accounts.statement', [...$filters, 'page' => 2]))->assertInertia(fn (Assert $page) => $page
+            ->where('opening_balance', '120.50')->where('notebook_rows.0.balance', '121.50'));
+        $csv = $this->get(route('credits.accounts.statement.csv', $filters))->assertDownload('cuaderno-de-creditos.csv')->streamedContent();
+        $this->assertStringContainsString('Fecha,Cantidad,Descripción,Precio,Total,Saldo', $csv);
+        $this->assertStringContainsString('2.1250,"Producto histórico · Descuento por línea: 2.00",20.00,40.50,', $csv);
+        $this->assertStringContainsString('"Saldo de arrastre",,,11.50', $csv);
+        $this->assertStringNotContainsString('Producto actual', $csv);
+        $print = $this->get(route('credits.accounts.statement.print', [...$filters, 'page' => 2]))->assertOk()
+            ->assertSee('saldo global acumulado')->assertSee($branch->name)->assertSee('Saldo de arrastre')
+            ->assertSee('Producto histórico')->assertDontSee('Producto actual')->getContent();
+        $this->assertSame(30, substr_count($print, 'Ajuste de saldo'));
+        $this->assertStringContainsString('121.50', $print);
+        [, , $otherOwner] = $this->context();
+        $this->actingAs($otherOwner)->get(route('credits.accounts.statement.print', $filters))->assertForbidden();
+    }
+
+    public function test_notebook_groups_each_payment_with_one_signed_amount_and_one_historical_balance(): void
+    {
+        [$business, $branch, $user, $customer] = $this->context();
+        $business->tenantSetting()->firstOrFail()->update([
+            'credit_statement_view' => 'notebook', 'payment_confirmations_enabled' => true,
+            'payment_confirmation_methods' => ['customer_payment' => ['transfer']],
+        ]);
+        $this->chargedSale($business, $branch, $customer, $user);
+        $payment = AccountsReceivable::recordPayment($customer, $branch->id, 25, 'transfer', 'TR-001', 'Nota del abono', $user);
+        $heading = 'Abono al crédito · '.format_credit_payment_number($payment);
+        $description = 'Transferencia · Referencia: TR-001 · Nota del abono';
+        $period = ['customer' => $customer, 'date_from' => now()->subDay()->toDateString(), 'date_to' => now()->addDay()->toDateString()];
+        $this->get(route('credits.accounts.statement', $period))->assertInertia(fn (Assert $page) => $page
+            ->where('notebook_rows.2.description', $heading)->where('notebook_rows.2.total', null)->where('notebook_rows.2.balance', null)
+            ->where('notebook_rows.3.description', $description)->where('notebook_rows.3.total', '-25.00')->where('notebook_rows.3.balance', '75.00'));
+        $this->get(route('credits.accounts.statement.print', $period))->assertOk()->assertSee($heading)->assertSee($description)
+            ->assertSee('Ver abono')->assertSee('Confirmación: Pendiente')->assertDontSee('Abono · AB-');
+        $csv = $this->get(route('credits.accounts.statement.csv', $period))->assertDownload('cuaderno-de-creditos.csv')->streamedContent();
+        $rows = array_map(fn ($line) => str_getcsv($line, escape: ''), explode("\n", trim($csv)));
+        $this->assertSame([$heading, '', '', ''], array_slice($rows[3], 2));
+        $this->assertSame([$description.' · Confirmación: Pendiente', '', '-25.00', '75.00'], array_slice($rows[4], 2));
+    }
+
+    public function test_manual_inventory_web_openings_require_permission_and_register_an_explicit_zero_in_scope(): void
+    {
+        [$business, $branch, $owner] = $this->context(true);
+        [$foreignBusiness] = $this->context(true);
+        $otherBranch = Branch::query()->create(['business_id' => $business->id, 'name' => 'Ajena', 'code' => 'OPEN-WEB', 'is_active' => true]);
+        TenantModule::query()->create(['business_id' => $business->id, 'module' => 'branches', 'is_enabled' => true, 'enabled_at' => now()]);
+        $business->tenantSetting()->firstOrFail()->update(['use_branches' => true, 'products_shared_across_branches' => false]);
+        app(BranchAccessService::class)->replaceAccess($owner, false, [$branch->id], $branch->id);
+        $product = Product::query()->create(['business_id' => $business->id, 'name' => 'Control web', 'requires_manual_billing_control' => true]);
+        $unmarked = Product::query()->create(['business_id' => $business->id, 'name' => 'Sin control']);
+        $foreign = Product::query()->create(['business_id' => $foreignBusiness->id, 'name' => 'Otro tenant', 'requires_manual_billing_control' => true]);
+        $other = Product::query()->create(['business_id' => $business->id, 'name' => 'Otra sucursal', 'requires_manual_billing_control' => true]);
+        foreach ([[$product, $branch], [$unmarked, $branch], [$other, $otherBranch]] as [$item, $scope]) {
+            DB::table('product_branches')->insert(['business_id' => $business->id, 'branch_id' => $scope->id, 'product_id' => $item->id, 'is_active' => true]);
+        }
+        $stock = ProductBranchStock::query()->create(['business_id' => $business->id, 'branch_id' => $branch->id, 'product_id' => $product->id, 'stock' => '7.0000']);
+        $viewer = User::factory()->create(['business_id' => $business->id, 'is_active' => true]);
+        Permissions::assignDirectPermissions($viewer, [Permissions::MANUAL_BILLING_VIEW, Permissions::MANUAL_BILLING_ADJUST]);
+        app(BranchAccessService::class)->replaceAccess($viewer, false, [$branch->id], $branch->id);
+        $url = route('manual-billing.inventory.open');
+        $payload = ['product_id' => $product->id, 'quantity' => '0.0000', 'reason' => 'Control inicial sin existencias'];
+        $this->actingAs($viewer->fresh())->postJson($url, $payload)->assertForbidden();
+        $this->actingAs($owner->fresh())->get(route('manual-billing.inventory'))->assertInertia(fn (Assert $page) => $page
+            ->where('canOpen', true)->where('rows.0.eligible_for_opening', true)->where('rows.0.opening_quantity', null));
+        foreach ([$foreign, $other, $unmarked] as $ineligible) {
+            $this->postJson($url, array_replace($payload, ['product_id' => $ineligible->id]))->assertUnprocessable()->assertJsonValidationErrors('product_id');
+        }
+        $this->postJson($url, array_replace($payload, ['quantity' => '0.00001']))->assertUnprocessable()->assertJsonValidationErrors('quantity');
+        $this->postJson($url, $payload + ['effective_at' => '2025-01-01'])->assertUnprocessable()->assertJsonValidationErrors('effective_at');
+        $this->assertDatabaseCount('manual_billing_inventory_openings', 0);
+
+        $this->freezeTime(function ($time) use ($url, $payload, $branch, $owner, $product): void {
+            $this->postJson($url, $payload)->assertRedirect();
+            $this->assertDatabaseHas('manual_billing_inventory_openings', [
+                'branch_id' => $branch->id, 'product_id' => $product->id, 'created_by' => $owner->id,
+                'effective_at' => $time->copy()->utc()->toDateTimeString(), 'quantity' => '0.0000',
+            ]);
+        });
+        $this->postJson($url, $payload)->assertUnprocessable()->assertJsonValidationErrors('product_id');
+        $this->get(route('manual-billing.inventory'))->assertInertia(fn (Assert $page) => $page
+            ->where('rows.0.eligible_for_opening', false)->where('rows.0.stock_control', '0.0000'));
+        $this->getJson(route('manual-billing.inventory.products'))->assertJsonPath('data.0.id', $product->id);
+        $this->assertSame('7.0000', $stock->fresh()->stock);
+        $this->assertDatabaseCount('stock_movements', 0);
+        $this->assertDatabaseCount('cash_movements', 0);
+        $business->tenantSetting()->firstOrFail()->update(['manual_billing_control_enabled' => false]);
+        $this->postJson($url, $payload)->assertNotFound();
+        $this->assertDatabaseCount('manual_billing_inventory_openings', 1);
+    }
+
+    public function test_manual_inventory_opening_command_validates_simulates_replays_and_keeps_history(): void
+    {
+        [$business, $branch, $owner] = $this->context(true);
+        [$foreignBusiness] = $this->context(true);
+        $otherBranch = Branch::query()->create(['business_id' => $business->id, 'name' => 'Restringida', 'code' => 'OPEN-RESTRICT', 'is_active' => true]);
+        app(BranchAccessService::class)->replaceAccess($owner, false, [$branch->id], $branch->id);
+        $products = collect(['Primero', 'Segundo', 'Tercero', 'Cuarto'])->map(fn ($name) => Product::query()->create([
+            'business_id' => $business->id, 'name' => $name, 'requires_manual_billing_control' => true,
+        ]));
+        $foreign = Product::query()->create(['business_id' => $foreignBusiness->id, 'name' => 'Privado', 'requires_manual_billing_control' => true]);
+        $unmarked = Product::query()->create(['business_id' => $business->id, 'name' => 'Fuera del control']);
+        $cutoff = '2026-01-01T10:00:00-06:00';
+        $args = ['branch' => $branch->id, '--actor' => $owner->id, '--reason' => 'Conteo documentado de control'];
+        $single = $args + ['product' => $products[0]->id, 'quantity' => '2.1250', 'effective-at' => $cutoff];
+        $this->artisan('manual-billing:open-inventory', $single)->assertSuccessful();
+        $this->artisan('manual-billing:open-inventory', $single)->assertSuccessful();
+        $this->artisan('manual-billing:open-inventory', array_replace($single, ['quantity' => '2.12501']))->assertFailed();
+        $this->artisan('manual-billing:open-inventory', array_replace($single, ['branch' => $otherBranch->id]))->assertFailed();
+        $this->artisan('manual-billing:open-inventory', array_replace($single, ['effective-at' => '2026-01-01T10:00:00']))->assertFailed();
+        $this->assertDatabaseHas('manual_billing_inventory_openings', [
+            'product_id' => $products[0]->id, 'effective_at' => '2026-01-01 16:00:00', 'quantity' => '2.1250',
+        ]);
+
+        $file = tempnam(sys_get_temp_dir(), 'control-opening-');
+        $batch = $args + ['--csv' => $file, '--cutoff' => $cutoff];
+        try {
+            $write = fn (string $rows) => file_put_contents($file, "product_id,quantity\n".$rows);
+            foreach ([$foreign->id, $unmarked->id, $products[1]->id, 999999999] as $invalidId) {
+                $write("{$products[1]->id},3\n{$invalidId},4\n");
+                $this->artisan('manual-billing:open-inventory', $batch)->assertFailed();
+                $this->assertDatabaseCount('manual_billing_inventory_openings', 1);
+            }
+            $write("{$products[1]->id},3\n{$products[2]->id},0.1250\n");
+            $this->artisan('manual-billing:open-inventory', $batch + ['--dry-run' => true])->assertSuccessful();
+            $this->assertDatabaseCount('manual_billing_inventory_openings', 1);
+            $this->artisan('manual-billing:open-inventory', $batch)->assertSuccessful();
+            $this->artisan('manual-billing:open-inventory', $batch)->assertSuccessful();
+            $this->assertDatabaseCount('manual_billing_inventory_openings', 3);
+            $write("{$products[3]->id},3\n{$products[2]->id},8\n");
+            $this->artisan('manual-billing:open-inventory', $batch)->assertFailed();
+            $this->assertDatabaseCount('manual_billing_inventory_openings', 3);
+        } finally {
+            unlink($file);
+        }
+
+        $business->tenantSetting()->firstOrFail()->update(['manual_billing_control_enabled' => false]);
+        $this->assertDatabaseCount('manual_billing_controls', 0);
+        $this->assertDatabaseCount('manual_billing_adjustments', 0);
+        $this->actingAs($owner->fresh())->get(route('manual-billing.inventory', ['search' => 'Primero']))->assertOk()
+            ->assertInertia(fn (Assert $page) => $page->where('enabled', false)->where('canAdjust', false)
+                ->where('features.manual_billing_inventory_readable', true)->where('rows.0.stock_control', '2.1250'));
+        $this->get(route('manual-billing.inventory.export'))->assertDownload('inventario-control.csv');
+        $this->getJson(route('manual-billing.inventory.products'))->assertNotFound();
+    }
+
+    public function test_control_inventory_reads_real_purchase_and_transfer_events_at_the_cutoff(): void
+    {
+        [$business, $branch, $owner, $customer] = $this->context(true);
+        $cutoff = now()->startOfSecond();
+        $this->travelTo($cutoff->copy()->subSecond());
+        [$sale, $product] = $this->manualSale($business, $branch, $customer);
+        $product->update(['allow_decimal_quantity' => true]);
+        $control = app(ManualBillingControlService::class)->capture($sale);
+        $to = Branch::query()->create(['business_id' => $business->id, 'name' => 'Destino', 'code' => 'REAL-TO', 'is_active' => true]);
+        foreach (['purchases', 'inventory', 'branches'] as $module) {
+            TenantModule::query()->create(['business_id' => $business->id, 'module' => $module, 'is_enabled' => true, 'enabled_at' => now()]);
+        }
+        $business->tenantSetting()->firstOrFail()->update(['use_branches' => true, 'products_shared_across_branches' => true]);
+        app(BranchAccessService::class)->replaceAccess($owner, true, [], $branch->id);
+        $this->actingAs($owner->fresh());
+        $this->openControlStock($branch, $product, $owner, '10.0000');
+        $this->openControlStock($to, $product, $owner, '2.0000');
+        DB::table('manual_billing_inventory_openings')->where('product_id', $product->id)->update(['effective_at' => $cutoff]);
+        $purchase = ['payment_method' => 'card', 'items' => [['product_id' => $product->id, 'quantity' => '3.2500', 'unit_cost' => 5]]];
+        $this->post(route('purchases.store'), $purchase + ['idempotency_key' => 'control-purchase-before'])
+            ->assertRedirect(route('purchases.index'))->assertSessionHasNoErrors();
+
+        $this->travelTo($cutoff);
+        $this->post(route('purchases.store'), $purchase + ['idempotency_key' => 'control-purchase-at'])
+            ->assertRedirect(route('purchases.index'))->assertSessionHasNoErrors();
+        $this->post(route('inventory.transfers.store'), [
+            'idempotency_key' => 'control-transfer-at', 'from_branch_id' => $branch->id, 'to_branch_id' => $to->id,
+            'items' => [['product_id' => $product->id, 'quantity' => '1.1250']],
+        ])->assertSessionHasNoErrors();
+        $inventory = app(ManualBillingInventory::class);
+        $this->assertSame('3.1250', $inventory->rows($to)->whereKey($product->id)->sole()->stock_control);
+        $this->get(route('manual-billing.inventory'))->assertInertia(fn (Assert $page) => $page
+            ->where('rows.0.purchases_net', '3.2500')->where('rows.0.transfers_net', '-1.1250')
+            ->where('rows.0.stock_control', '12.1250'));
+
+        $this->travelTo($cutoff->copy()->addSecond());
+        $this->post(route('manual-billing.resolve', $control), ['status' => 'confirmed'])->assertSessionHasNoErrors();
+        $this->get(route('manual-billing.inventory'))->assertInertia(fn (Assert $page) => $page
+            ->where('rows.0.confirmed_out', '1.0000')->where('rows.0.stock_control', '11.1250'));
+
+        $legacy = ManualBillingAdjustment::query()->create([
+            'business_id' => $business->id, 'branch_id' => $branch->id, 'product_id' => $product->id,
+            'quantity' => '0.5000', 'reason' => 'Ajuste anterior al corte', 'created_by' => $owner->id,
+            'idempotency_key' => 'control-check-old-adjustment',
+        ]);
+        $legacy->forceFill(['created_at' => $cutoff->copy()->subSecond()])->save();
+        $this->post(route('manual-billing.adjustments.reverse', $legacy), [
+            'reason' => 'Compensación posterior al corte', 'idempotency_key' => 'control-check-old-reverse',
+        ])->assertSessionHasNoErrors();
+        $this->get(route('manual-billing.inventory'))->assertInertia(fn (Assert $page) => $page
+            ->where('rows.0.adjustments_net', '-0.5000')->where('rows.0.stock_control', '10.6250'));
+        $this->travelBack();
+    }
+
+    private function openControlStock(Branch $branch, Product $product, User $actor, string $quantity): void
+    {
+        DB::table('manual_billing_inventory_openings')->insert([
+            'business_id' => $branch->business_id, 'branch_id' => $branch->id, 'product_id' => $product->id,
+            'quantity' => $quantity, 'effective_at' => now()->subDay(), 'created_at' => now(),
+            'reason' => 'Existencia inicial validada', 'created_by' => $actor->id,
+        ]);
     }
 
     private function chargedSale(Business $business, Branch $branch, Customer $customer, User $user): Sale

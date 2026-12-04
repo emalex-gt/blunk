@@ -1,7 +1,9 @@
+import { PaginationLink, reportCard, reportContent, reportPrimary, ReportTableFooter, reportTableHeader } from '@/Components/ReportLayout';
 import AuthenticatedLayout from '@/Layouts/AuthenticatedLayout';
 import { formatCurrency } from '@/utils/currency';
 import { Head, Link, router, usePage } from '@inertiajs/react';
 import { FormEvent, useState } from 'react';
+import PaymentForm, { creditInput, PaymentPrintLink, type PaymentCustomer, type PaymentFormData } from './PaymentForm';
 
 type Account = {
     id: number;
@@ -13,14 +15,17 @@ type Account = {
     customer: { id: number; name: string; doc_number: string | null };
 };
 
-type PageData = { data: Account[]; links: { url: string | null; label: string; active: boolean }[] };
+type PageData = { data: Account[]; total: number; links: PaginationLink[] };
 
-export default function Accounts({ accounts, filters }: { accounts: PageData; filters: { search?: string; status?: string; balanceStatus?: string; minBalance?: number | null } }) {
-    const country = (usePage().props.business as { country?: string } | null)?.country ?? 'GT';
-    const permissions = ((usePage().props.auth as { permissions?: string[] })?.permissions ?? []);
-    const canRegisterPayment = permissions.includes('credits.payments.create');
+export default function Accounts({ accounts, filters, payment_form }: { accounts: PageData; filters: { search?: string; status?: string; balanceStatus?: string; minBalance?: number | null }; payment_form: PaymentFormData | null }) {
+    const page = usePage();
+    const country = (page.props.business as { country?: string } | null)?.country ?? 'GT';
+    const permissions = ((page.props.auth as { permissions?: string[] })?.permissions ?? []);
     const canReadStatement = permissions.includes('credits.statement.view');
-    const canOpenPayments = permissions.includes('credits.payments.view') || canRegisterPayment;
+    const canViewPayments = permissions.includes('credits.payments.view');
+    const canPrint = canViewPayments || permissions.includes('credits.print');
+    const features = page.props.features as { enable_credit_reservations?: boolean } | undefined;
+    const [paymentCustomer, setPaymentCustomer] = useState<PaymentCustomer>();
     const [search, setSearch] = useState(filters.search ?? '');
     const [status, setStatus] = useState(filters.status ?? 'all');
     const [balanceStatus, setBalanceStatus] = useState(filters.balanceStatus ?? 'pending');
@@ -34,26 +39,28 @@ export default function Accounts({ accounts, filters }: { accounts: PageData; fi
     return (
         <AuthenticatedLayout header={<h2 className="text-xl font-semibold text-slate-900">Cuentas por cobrar</h2>}>
             <Head title="Cuentas por cobrar" />
-            <div className="mx-auto max-w-7xl space-y-5 px-4 py-6 sm:px-6 lg:px-8">
+            {payment_form && paymentCustomer && <PaymentForm config={payment_form} country={country} customer={paymentCustomer} onClose={() => setPaymentCustomer(undefined)} />}
+            <div className={reportContent}>
                 <div className="flex flex-wrap gap-2">
-                    <Link href={route('credits.index')} className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm font-semibold text-slate-700">Reservas pendientes</Link>
-                    {canOpenPayments && <Link href={route('credits.payments.index')} className="rounded-lg bg-orange-600 px-3 py-2 text-sm font-semibold text-white">Abonos</Link>}
+                    {features?.enable_credit_reservations && permissions.includes('credits.view') && <Link href={route('credits.index')} className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm font-semibold text-slate-700">Reservas pendientes</Link>}
+                    {canViewPayments && <Link href={route('credits.payments.index')} className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm font-semibold text-slate-700">Ver abonos</Link>}
+                    <PaymentPrintLink allowed={canPrint} />
                 </div>
-                <form onSubmit={submit} className="grid gap-3 rounded-xl border border-slate-200 bg-white p-4 shadow-sm md:grid-cols-[1fr_180px_180px_180px_auto]">
-                    <input value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Buscar cliente / NIT" className="rounded-lg border-slate-300 text-sm" />
-                    <select aria-label="Situación del saldo" value={balanceStatus} onChange={(event) => setBalanceStatus(event.target.value)} className="rounded-lg border-slate-300 text-sm">
+                <form onSubmit={submit} className={`${reportCard} grid gap-4 p-5 sm:grid-cols-2 lg:grid-cols-[1fr_repeat(3,minmax(0,180px))_auto]`}>
+                    <input value={search} onChange={(event) => setSearch(event.target.value)} aria-label="Cliente o NIT" placeholder="Buscar cliente / NIT" className={creditInput} />
+                    <select aria-label="Situación del saldo" value={balanceStatus} onChange={(event) => setBalanceStatus(event.target.value)} className={creditInput}>
                         <option value="pending">Con saldo pendiente</option><option value="zero">Sin saldo / Liquidadas</option><option value="all">Todas las cuentas</option>
                     </select>
-                    <select aria-label="Estado de la cuenta" value={status} onChange={(event) => setStatus(event.target.value)} className="rounded-lg border-slate-300 text-sm">
+                    <select aria-label="Estado de la cuenta" value={status} onChange={(event) => setStatus(event.target.value)} className={creditInput}>
                         <option value="all">Activas y bloqueadas</option><option value="active">Activas</option><option value="blocked">Bloqueadas</option>
                     </select>
-                    <input type="number" min="0" step="0.01" value={minBalance} onChange={(event) => setMinBalance(event.target.value)} placeholder="Saldo mínimo" className="rounded-lg border-slate-300 text-sm" />
-                    <button className="rounded-lg bg-slate-900 px-4 py-2 text-sm font-semibold text-white">Filtrar</button>
+                    <input type="number" min="0" step="0.01" value={minBalance} onChange={(event) => setMinBalance(event.target.value)} aria-label="Saldo mínimo" placeholder="Saldo mínimo" className={creditInput} />
+                    <button className={reportPrimary}>Filtrar</button>
                 </form>
-                <section className="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-sm">
+                <section className={`${reportCard} overflow-hidden`}>
                     <div className="overflow-x-auto">
                         <table className="min-w-full divide-y divide-slate-200 text-sm">
-                            <thead className="bg-slate-50 text-left text-xs font-semibold uppercase text-slate-500"><tr><th className="px-4 py-3">Cliente</th><th className="px-4 py-3">NIT</th><th className="px-4 py-3 text-right">Saldo global</th><th className="px-4 py-3 text-right">Límite</th><th className="px-4 py-3 text-right">Disponible</th><th className="px-4 py-3">Estado</th><th className="px-4 py-3">Último movimiento</th><th /></tr></thead>
+                            <thead className={reportTableHeader}><tr><th className="px-4 py-3">Cliente</th><th className="px-4 py-3">NIT</th><th className="px-4 py-3 text-right">Saldo global</th><th className="px-4 py-3 text-right">Límite</th><th className="px-4 py-3 text-right">Disponible</th><th className="px-4 py-3">Estado</th><th className="px-4 py-3">Último movimiento</th><th className="px-4 py-3 text-right">Acciones</th></tr></thead>
                             <tbody className="divide-y divide-slate-100">
                                 {accounts.data.map((account) => {
                                     const limit = account.credit_limit === null ? null : Number(account.credit_limit);
@@ -75,8 +82,8 @@ export default function Accounts({ accounts, filters }: { accounts: PageData; fi
                                         <td className="px-4 py-3">{account.is_blocked ? 'Bloqueada' : 'Activa'}</td>
                                         <td className="px-4 py-3 text-slate-500">{account.movements_max_created_at ? new Date(account.movements_max_created_at).toLocaleString() : '-'}</td>
                                         <td className="px-4 py-3 text-right"><div className="flex flex-col items-end gap-1">
-                                            {canReadStatement && <Link href={route('credits.accounts.statement', account.customer.id)} className="font-semibold text-orange-600">Estado de cuenta</Link>}
-                                            {canRegisterPayment && balance > 0 && <Link href={route('credits.payments.index', { customer_search: account.customer.doc_number ?? account.customer.name })} className="font-semibold text-emerald-600">Registrar abono</Link>}
+                                            {canReadStatement && <Link href={route('credits.accounts.statement', { customer: account.customer.id, return_to: page.url })} className="font-semibold text-orange-700">Estado de cuenta</Link>}
+                                            {payment_form && balance > 0 && <button type="button" onClick={() => setPaymentCustomer({ ...account.customer, current_balance: account.current_balance })} className="font-semibold text-orange-700">Registrar abono</button>}
                                         </div></td>
                                     </tr>;
                                 })}
@@ -84,13 +91,9 @@ export default function Accounts({ accounts, filters }: { accounts: PageData; fi
                             </tbody>
                         </table>
                     </div>
-                    <Pagination links={accounts.links} />
+                    <ReportTableFooter links={accounts.links} total={accounts.total} preserveState />
                 </section>
             </div>
         </AuthenticatedLayout>
     );
-}
-
-function Pagination({ links }: { links: PageData['links'] }) {
-    return <div className="flex flex-wrap gap-2 border-t border-slate-200 p-4">{links.map((link, index) => link.url ? <Link key={index} href={link.url} preserveState className={`rounded-lg px-3 py-1.5 text-sm ${link.active ? 'bg-orange-600 text-white' : 'border border-slate-200 text-slate-700'}`} dangerouslySetInnerHTML={{ __html: link.label }} /> : null)}</div>;
 }

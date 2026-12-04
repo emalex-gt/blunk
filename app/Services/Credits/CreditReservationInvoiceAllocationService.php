@@ -9,6 +9,7 @@ use App\Models\SaleItem;
 use App\Support\Credits;
 use App\Support\Inventory\ProductQuantityPolicy;
 use Illuminate\Support\Collection;
+use Illuminate\Validation\ValidationException;
 use LogicException;
 
 /** Persists the exact, already-authorized monetary allocation of a snapshot line. */
@@ -34,6 +35,24 @@ final class CreditReservationInvoiceAllocationService
             ->lockForUpdate()
             ->first();
         $quantity = ProductQuantityPolicy::canonical($planLine['quantity']);
+        $version = $planLine['commercial_contract_version'] ?? 1;
+        if (! in_array($version, [1, CreditReservationCommercialInvoice::VERSION], true)) {
+            throw ValidationException::withMessages(['items' => 'Versión de facturación de reserva no admitida.']);
+        }
+        $v2 = $version === CreditReservationCommercialInvoice::VERSION;
+        $original = $v2 ? ($planLine['original'] ?? []) : $planLine;
+        $commercial = [];
+        if ($v2) {
+            if ((int) $saleItem->product_id !== (int) $line->product_id
+                || ProductQuantityPolicy::compare($saleItem->quantity, $quantity) !== 0
+                || (int) $sale->business_id !== (int) $line->business_id
+                || (int) $sale->branch_id !== (int) $line->branch_id) {
+                throw ValidationException::withMessages(['items' => 'La venta no coincide con la cantidad o el alcance de la reserva.']);
+            }
+            CreditReservationCommercialInvoice::assertOriginal($planLine, $original);
+            CreditReservationCommercialInvoice::assertMatchesSaleItem($planLine, $saleItem);
+            $commercial = ['commercial_contract_version' => $version, 'definitive_commercial' => $planLine['definitive']];
+        }
         if ($existing) {
             // A repeated commercial finalization is idempotent only if it
             // refers to the exact same active allocation. Never accept a
@@ -52,12 +71,25 @@ final class CreditReservationInvoiceAllocationService
                 'amount' => 'net',
             ] as $field => $key) {
                 if ($existing->{$field} === null
-                    || bccomp((string) $existing->{$field}, (string) $planLine[$key], 2) !== 0) {
+                    || bccomp((string) $existing->{$field}, (string) $original[$key], 2) !== 0) {
                     throw new LogicException('La asignación comercial existente tiene importes distintos del plan original.');
                 }
             }
+            if (($existing->commercial_contract_version ?? 1) !== $version
+                || ($v2 && $existing->definitive_commercial != $commercial['definitive_commercial'])) {
+                throw new LogicException('La asignación existente tiene condiciones definitivas distintas.');
+            }
 
             return $existing;
+        }
+        if ($v2) {
+            $line->load([
+                'receipt:id,business_id,branch_id,customer_id,receipt_number,snapshot_version',
+                'product:id,business_id,name,allow_decimal_quantity',
+                'invoices' => fn ($query) => $query->whereNull('reversed_at')->orderBy('id')->lockForUpdate(),
+            ]);
+            $current = $this->reader->preview($line, $quantity)['commercial'];
+            CreditReservationCommercialInvoice::assertOriginal($planLine, ['unit_price' => (string) $line->unit_price] + $current);
         }
         $allocation = CreditReceiptLineInvoice::query()->create([
             'business_id' => $sale->business_id,
@@ -65,11 +97,14 @@ final class CreditReservationInvoiceAllocationService
             'sale_id' => $sale->id,
             'sale_line_id' => $saleItem->id,
             'quantity' => $quantity,
-            'amount' => $planLine['net'],
-            'subtotal_before_discount' => $planLine['gross'],
-            'line_discount_amount' => $planLine['line_discount'],
-            'general_discount_amount' => $planLine['general_discount'],
-            'total_after_discount' => $planLine['net'],
+            // Legacy rows without snapshot keep the historical sale amount;
+            // for snapshots this alias continues to mirror the original net.
+            'amount' => $original['net'],
+            'subtotal_before_discount' => $original['gross'],
+            'line_discount_amount' => $original['line_discount'],
+            'general_discount_amount' => $original['general_discount'],
+            'total_after_discount' => $original['net'],
+            ...$commercial,
         ]);
 
         $line->update([

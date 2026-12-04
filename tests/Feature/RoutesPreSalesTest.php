@@ -2048,6 +2048,11 @@ class RoutesPreSalesTest extends TestCase
         $this->assertStringContainsString('Reservando stock…', $visitSource);
         $this->assertStringNotContainsString('window.history.back()', $visitSource);
         $this->assertStringContainsString("route('routes.mobile.work-days.show', visit.route_work_day_id)", $visitSource);
+        $this->assertStringContainsString('Volver a la jornada', $visitSource);
+        $this->assertStringContainsString('draftSyncTimerRef.current !== null || draftSyncRetryRequiredRef.current', $visitSource);
+        $this->assertStringContainsString('Volver a la preventa', $visitSource);
+        $this->assertSame(1, substr_count($visitSource, 'catalogItemControls(item, index)'));
+        $this->assertStringNotContainsString('grid grid-cols-2 gap-2 landscape:hidden', $visitSource);
         $this->assertStringContainsString('¿Cerrar la jornada?', $workDaySource);
         $this->assertStringContainsString('Antes de cerrar, registra una preventa o marca sin venta cada visita. Las preventas quedarán enviadas y ya no se podrán editar.', $workDaySource);
         $this->assertStringContainsString('Sí, cerrar jornada', $workDaySource);
@@ -2815,6 +2820,76 @@ class RoutesPreSalesTest extends TestCase
         $this->assertSame(PreSale::STATUS_DRAFT, $draft->fresh()->status);
         $this->assertSame('pending', $visit->fresh()->status);
         $this->assertSame('active', StockReservation::query()->where('source_id', $draft->id)->sole()->status);
+    }
+
+    public function test_closing_with_drafts_requires_the_current_confirmation_and_is_atomic_and_idempotent(): void
+    {
+        [$business, $seller, $branch] = $this->tenant(role: 'pre_seller');
+        app(RouteBranchCollectionSettingsService::class)->save($business->id, $branch, [
+            'collection_workflow_mode' => 'per_order_collection', 'allowed_payment_methods' => ['cash'], 'primary_payment_method' => 'cash',
+        ]);
+        $visit = $this->startedVisit($business, $branch, $seller);
+        $visit->customer->update(['commercial_name' => 'Tienda del borrador']);
+        $day = $visit->workDay;
+        $product = $this->product($business, $branch, stock: 10);
+        $saveDraft = fn (RouteVisit $target, int $quantity) => $this->actingAs($seller)->patchJson(route('routes.mobile.visits.pre-sale.draft', $target), [
+            'items' => [['product_id' => $product->id, 'quantity' => $quantity]],
+        ])->assertOk();
+        $saveDraft($visit, 1);
+        [$sentVisit, $legacyVisit] = collect(['Enviada', 'Histórica'])->map(function ($name) use ($visit, $business) {
+            $other = $visit->replicate();
+            $other->customer_id = $this->customer($business, $name)->id;
+            $other->visit_order = null;
+            $other->save();
+            return $other;
+        })->all();
+        $saveDraft($sentVisit, 1);
+        $saveDraft($legacyVisit, 1);
+        $draft = PreSale::query()->where('route_visit_id', $visit->id)->sole();
+        $sent = PreSale::query()->where('route_visit_id', $sentVisit->id)->sole();
+        $legacy = PreSale::query()->where('route_visit_id', $legacyVisit->id)->sole();
+        $sent->update(['status' => PreSale::STATUS_SUBMITTED, 'submitted_at' => now()]);
+        $legacyVisit->update(['status' => 'with_pre_sale', 'finished_at' => now()]);
+
+        $readToken = function () use ($day, $visit, $draft): string {
+            $response = $this->get(route('routes.mobile.work-days.show', $day))->assertInertia(fn (Assert $page) => $page
+                ->has('closingDrafts', 1)->where('closingDrafts.0.id', $draft->id)
+                ->where('closingDrafts.0.visit_id', $visit->id)->where('closingDrafts.0.customer', $visit->customer->name)
+                ->where('closingDrafts.0.commercial_name', 'Tienda del borrador')->where('closingDrafts.0.lines', 1));
+            return $response->viewData('page')['props']['draftCloseToken'];
+        };
+        $endpoint = route('routes.mobile.work-days.close', $day);
+        $previousToken = $readToken();
+        $saveDraft($visit, 2);
+        $this->post($endpoint, ['idempotency_key' => 'close-stale-drafts-0001', 'discard_drafts' => true, 'draft_token' => $previousToken])
+            ->assertSessionHasErrors('work_day');
+        $this->assertSame('open', $day->fresh()->status);
+        $this->assertSame(PreSale::STATUS_DRAFT, $draft->fresh()->status);
+        $payload = ['discard_drafts' => true, 'draft_token' => $readToken()];
+
+        $this->mock(RouteWorkDayCompletion::class)->shouldReceive('refresh')->once()->andThrow(new \RuntimeException('Fallo durante el cierre'));
+        $this->post($endpoint, $payload + ['idempotency_key' => 'close-failed-drafts-0001'])->assertServerError();
+        $this->app->forgetInstance(RouteWorkDayCompletion::class);
+        $this->assertSame('open', $day->fresh()->status);
+        $this->assertSame('pending', $visit->fresh()->status);
+        $this->assertSame(PreSale::STATUS_DRAFT, $draft->fresh()->status);
+        $this->assertSame('active', StockReservation::query()->where('source_id', $draft->id)->sole()->status);
+        $this->assertSame(PreSale::STATUS_DRAFT, $legacy->fresh()->status);
+
+        for ($i = 0; $i < 2; $i++) {
+            $this->post($endpoint, $payload + ['idempotency_key' => 'close-discard-drafts-0001'])->assertRedirect(route('routes.mobile.zones'));
+        }
+        $this->assertSame('closed', $day->fresh()->status);
+        $this->assertSame('without_sale', $visit->fresh()->status);
+        $this->assertSame('Cierre de jornada: borrador descartado por el vendedor', $visit->fresh()->no_sale_reason);
+        $this->assertSame($seller->id, $draft->fresh()->cancelled_by);
+        $this->assertSame(PreSale::STATUS_CANCELLED, $draft->fresh()->status);
+        $this->assertSame('2.0000', $draft->items()->sole()->quantity);
+        $this->assertSame('released', StockReservation::query()->where('source_id', $draft->id)->sole()->status);
+        foreach ([$sent, $legacy] as $confirmed) {
+            $this->assertSame(PreSale::STATUS_SUBMITTED, $confirmed->fresh()->status);
+            $this->assertSame('active', StockReservation::query()->where('source_id', $confirmed->id)->sole()->status);
+        }
     }
 
     public function test_closing_a_work_day_with_all_visit_outcomes_leaves_it_closed_until_its_pre_sale_is_final(): void

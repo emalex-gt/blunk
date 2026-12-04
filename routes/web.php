@@ -176,8 +176,6 @@ Route::middleware('auth')->group(function () {
             ->controller(\App\Http\Controllers\PaymentConfirmationController::class)->group(function () {
                 Route::get('/', 'index')->middleware('permission:payment_confirmations.view')->name('index');
                 Route::get('/export', 'export')->middleware('permission:payment_confirmations.view')->name('export');
-                Route::get('/settings', 'settings')->middleware('permission:payment_confirmations.configure')->name('settings');
-                Route::put('/settings', 'saveSettings')->middleware('permission:payment_confirmations.configure')->name('settings.save');
                 Route::post('/bulk', 'bulk')->middleware(['permission:payment_confirmations.view', 'permission:payment_confirmations.confirm'])->name('bulk');
                 Route::get('/{confirmation}', 'show')->whereNumber('confirmation')->middleware('permission:payment_confirmations.view')->name('show');
                 Route::patch('/{confirmation}', 'update')->whereNumber('confirmation')->middleware('permission:payment_confirmations.view')->name('update');
@@ -207,8 +205,11 @@ Route::middleware('auth')->group(function () {
         Route::get('/manual-billing-controls/export', [ManualBillingControlController::class, 'export'])->middleware(['module:pos', 'permission:manual_billing.view'])->name('manual-billing.export');
         Route::get('/manual-billing-controls/inventory', [ManualBillingControlController::class, 'inventory'])->middleware(['module:pos', 'permission:manual_billing.view'])->name('manual-billing.inventory');
         Route::get('/manual-billing-controls/inventory/export', [ManualBillingControlController::class, 'exportInventory'])->middleware(['module:pos', 'permission:manual_billing.view'])->name('manual-billing.inventory.export');
+        Route::get('/manual-billing-controls/inventory/products', [ManualBillingControlController::class, 'inventoryProducts'])->middleware(['module:pos', 'permission:manual_billing.adjust'])->name('manual-billing.inventory.products');
         Route::post('/manual-billing-controls/bulk', [ManualBillingControlController::class, 'bulkResolve'])->middleware(['module:pos'])->name('manual-billing.bulk');
         Route::post('/manual-billing-controls/adjustments', [ManualBillingControlController::class, 'adjust'])->middleware(['module:pos','permission:manual_billing.adjust'])->name('manual-billing.adjust');
+        Route::post('/manual-billing-controls/inventory/openings', [ManualBillingControlController::class, 'openInventory'])
+            ->middleware(['module:pos', 'permission:manual_billing.view', 'permission:manual_billing.open'])->name('manual-billing.inventory.open');
         Route::post('/manual-billing-controls/adjustments/{adjustment}/reverse', [ManualBillingControlController::class, 'reverseAdjustment'])->middleware(['module:pos','permission:manual_billing.adjust'])->name('manual-billing.adjustments.reverse');
         Route::post('/manual-billing-controls/{control}', [ManualBillingControlController::class, 'resolve'])->middleware(['module:pos'])->name('manual-billing.resolve');
         Route::get('/quotations', [QuotationController::class, 'index'])->middleware(['module:pos', 'permission:quotations.view'])->name('quotations.index');
@@ -280,6 +281,9 @@ Route::middleware('auth')->group(function () {
             Route::get('/credits/accounts/{customer}/statement/csv', [AccountReceivableController::class, 'statementCsv'])
                 ->middleware('permission:credits.statement.view')
                 ->name('credits.accounts.statement.csv');
+            Route::get('/credits/accounts/{customer}/statement/print', [AccountReceivableController::class, 'printNotebook'])
+                ->middleware('permission:credits.statement.view')
+                ->name('credits.accounts.statement.print');
             Route::patch('/credits/accounts/{customer}', [AccountReceivableController::class, 'updateAccount'])
                 ->middleware('permission:credits.limits.manage')
                 ->name('credits.accounts.update');
@@ -289,6 +293,12 @@ Route::middleware('auth')->group(function () {
             Route::post('/credits/payments', [AccountReceivableController::class, 'storePayment'])
                 ->middleware('permission:credits.payments.create')
                 ->name('credits.payments.store');
+            Route::get('/credits/payments/customers', [AccountReceivableController::class, 'paymentCustomers'])
+                ->middleware('permission:credits.payments.create')
+                ->name('credits.payments.customers');
+            Route::get('/credits/payments/{payment}', [AccountReceivableController::class, 'showPayment'])
+                ->whereNumber('payment')->middleware('permission:credits.payments.view')
+                ->name('credits.payments.show');
             Route::post('/credits/accounts/{customer}/adjustments', [AccountReceivableController::class, 'storeBalanceAdjustment'])
                 ->middleware('permission:credits.balance.adjust')
                 ->name('credits.accounts.adjustments.store');
@@ -340,6 +350,10 @@ Route::middleware('auth')->group(function () {
         });
 
         Route::middleware('module:routes')->prefix('routes')->name('routes.')->group(function () {
+            Route::get('/reports/sap', [\App\Http\Controllers\RouteSapReportController::class, 'index'])
+                ->middleware('permission:routes.reports.sap.view')->name('reports.sap');
+            Route::get('/reports/sap/export', [\App\Http\Controllers\RouteSapReportController::class, 'export'])
+                ->middleware('permission:routes.reports.sap.view')->name('reports.sap.export');
             Route::get('/global-operations', [RouteGlobalOperationsController::class, 'index'])
                 ->middleware('permission:routes.pre_sales.admin_view')->name('global-operations.index');
             Route::post('/global-operations/prepare', [RouteGlobalOperationsController::class, 'prepare'])

@@ -268,6 +268,8 @@ class RouteGlobalOperationsTest extends TestCase
     public function test_global_documents_group_only_the_explicit_child_batches_by_seller(): void
     {
         [$business, $branch, $actor, $sellerA, $sellerB, $workDays] = $this->preparationExecutionFixture();
+        $sellerA->update(['name' => 'Vendedor A']);
+        $sellerB->update(['name' => 'Vendedor B']);
         $this->preparablePreSale($business, $branch, $workDays[0], $sellerA, '60.00');
         $this->preparablePreSale($business, $branch, $workDays[1], $sellerA, '40.00');
         $this->preparablePreSale($business, $branch, $workDays[2], $sellerB, '20.00');
@@ -276,10 +278,10 @@ class RouteGlobalOperationsTest extends TestCase
 
         $document = app(RouteGlobalPreparationDocuments::class)->forBatches($business->id, $branch->id, $batchIds);
 
-        $this->assertCount(2, $document['sellers']);
-        $this->assertSame($sellerA->id, $document['sellers'][0]['seller']['id']);
-        $this->assertCount(2, $document['sellers'][0]['orders']);
-        $this->assertSame($sellerB->id, $document['sellers'][1]['seller']['id']);
+        $this->assertCount(2, $document['groups']);
+        $this->assertSame($sellerA->id, $document['groups'][0]['seller']['id']);
+        $this->assertCount(2, $document['groups'][0]['orders']);
+        $this->assertSame($sellerB->id, $document['groups'][1]['seller']['id']);
         $this->assertSame($batchIds, $document['batch_ids']);
     }
 
@@ -368,45 +370,54 @@ class RouteGlobalOperationsTest extends TestCase
         $execution = app(RouteGlobalOperationsService::class)->prepareAll($actor, 'global-document-seller-id-0001');
         $document = app(RouteGlobalPreparationDocuments::class)->forBatches($business->id, $branch->id, array_column($execution['processed'], 'batch_id'));
 
-        $this->assertCount(2, $document['sellers']);
-        $this->assertSame('Vendedor repetido', $document['sellers'][0]['seller']['name']);
-        $this->assertSame('Vendedor repetido', $document['sellers'][1]['seller']['name']);
-        $this->assertNotSame($document['sellers'][0]['seller']['id'], $document['sellers'][1]['seller']['id']);
+        $this->assertCount(2, $document['groups']);
+        $this->assertSame('Vendedor repetido', $document['groups'][0]['seller']['name']);
+        $this->assertSame('Vendedor repetido', $document['groups'][1]['seller']['name']);
+        $this->assertNotSame($document['groups'][0]['seller']['id'], $document['groups'][1]['seller']['id']);
     }
 
     public function test_global_document_templates_render_seller_grouped_consolidated_products_and_half_letter_receipts(): void
     {
-        $document = [
-            'sellers' => [[
-                'seller' => ['id' => 11, 'name' => 'Carlos'],
-                'orders' => [[
-                    'batch_id' => 101, 'work_day_id' => 41, 'pre_sale_id' => 501, 'customer' => (object) ['name' => 'Cliente A', 'address' => 'Zona 1'], 'total' => 100.00,
-                    'items' => [(object) ['product' => (object) ['name' => 'Producto X', 'code' => 'X'], 'picked_quantity' => 5, 'unit_price' => 20, 'discount' => 0, 'quantity' => 5]],
-                ], [
-                    'batch_id' => 102, 'work_day_id' => 42, 'pre_sale_id' => 502, 'customer' => (object) ['name' => 'Cliente B', 'address' => 'Zona 2'], 'total' => 140.00,
-                    'items' => [(object) ['product' => (object) ['name' => 'Producto X', 'code' => 'X'], 'picked_quantity' => 7, 'unit_price' => 20, 'discount' => 0, 'quantity' => 7]],
-                ]],
-                'products' => [['product' => (object) ['name' => 'Producto X', 'code' => 'X'], 'brand' => null, 'quantity' => 12]],
-            ]],
-        ];
+        [$business, $branch, $actor, $sellerA, $sellerB, $workDays] = $this->preparationExecutionFixture();
+        $sellerA->update(['name' => 'Vendedor A']);
+        $sellerB->update(['name' => 'Vendedor B']);
+        $first = $this->preparablePreSale($business, $branch, $workDays[0], $sellerA, '100.00', '5');
+        $this->preparablePreSale($business, $branch, $workDays[1], $sellerA, '140.00', '7', $first->items()->firstOrFail()->product);
+        $this->preparablePreSale($business, $branch, $workDays[2], $sellerB, '20.00');
+        $batchIds = array_column(app(RouteGlobalOperationsService::class)->prepareAll($actor, 'global-shared-format-0001')['processed'], 'batch_id');
+        $service = app(RouteGlobalPreparationDocuments::class);
+        $document = $service->forBatches($business->id, $branch->id, array_reverse($batchIds));
+        $single = app(\App\Services\Routes\RoutePreparationDocuments::class)->document(RoutePreparationBatch::query()->findOrFail($batchIds[0]));
+        $globalSingle = $service->forBatches($business->id, $branch->id, [$batchIds[0]]);
+        foreach (['consolidated', 'products', 'receipts'] as $name) {
+            $this->assertSame(trim(view("pdf.route-preparation-batches.{$name}", ['document' => $single])->render()),
+                trim(view("pdf.route-global-preparation.{$name}", ['document' => $globalSingle])->render()));
+        }
 
         $consolidated = view('pdf.route-global-preparation.consolidated', compact('document'))->render();
         $products = view('pdf.route-global-preparation.products', compact('document'))->render();
         $receipts = view('pdf.route-global-preparation.receipts', compact('document'))->render();
-
-        $this->assertStringContainsString('VENDEDOR: Carlos', $consolidated);
-        $this->assertStringContainsString('Producto X', $products);
-        $this->assertStringContainsString('12.00', $products);
-        $this->assertStringContainsString('@page { size: 8.5in 5.5in;', $receipts);
-        $this->assertStringContainsString('.receipt + .receipt { page-break-before: always;', $receipts);
-        $this->assertStringContainsString('Vendedor: Carlos', $receipts);
-        $this->assertStringNotContainsString('overflow: hidden', $receipts);
-        $this->assertNotSame('', Pdf::loadHTML($receipts)->setPaper([0, 0, 612, 396])->output());
+        preg_match_all('/data-order="(\d+)"/', $consolidated, $orders);
+        preg_match_all('/data-order="(\d+)"/', $receipts, $receiptOrders);
+        $this->assertCount(3, $orders[1]);
+        $this->assertSame($orders[1], $receiptOrders[1]);
+        $this->assertStringContainsString('Vendedor A', $consolidated);
+        $this->assertStringContainsString('Vendedor B', $consolidated);
+        $this->assertStringContainsString('Q 240.00', $consolidated);
+        $this->assertStringContainsString('Producto pendiente', $products);
+        $this->assertStringContainsString('>12</td>', $products);
+        $this->assertStringContainsString('@page { size: 396pt 612pt;', $receipts);
+        $this->assertStringContainsString('class="next-page"', $receipts);
+        $this->assertStringContainsString('Vendedor: Vendedor A', $receipts);
+        $this->assertStringContainsString('Q 140.00', $receipts);
+        $this->assertNotSame('', Pdf::loadHTML($receipts)->setPaper([0, 0, 396, 612])->output());
     }
 
     public function test_global_documents_sum_products_per_seller_across_work_days_without_merging_sellers(): void
     {
         [$business, $branch, $actor, $sellerA, $sellerB, $workDays] = $this->preparationExecutionFixture();
+        $sellerA->update(['name' => 'Vendedor A']);
+        $sellerB->update(['name' => 'Vendedor B']);
         $first = $this->preparablePreSale($business, $branch, $workDays[0], $sellerA, '100.00', '5');
         $sharedProduct = $first->items()->firstOrFail()->product;
         $this->preparablePreSale($business, $branch, $workDays[1], $sellerA, '140.00', '7', $sharedProduct);
@@ -415,10 +426,10 @@ class RouteGlobalOperationsTest extends TestCase
 
         $document = app(RouteGlobalPreparationDocuments::class)->forBatches($business->id, $branch->id, array_column($execution['processed'], 'batch_id'));
 
-        $this->assertSame($sellerA->id, $document['sellers'][0]['seller']['id']);
-        $this->assertSame(12.0, $document['sellers'][0]['products'][0]['quantity']);
-        $this->assertSame($sellerB->id, $document['sellers'][1]['seller']['id']);
-        $this->assertSame(4.0, $document['sellers'][1]['products'][0]['quantity']);
+        $this->assertSame($sellerA->id, $document['groups'][0]['seller']['id']);
+        $this->assertSame('12.0000', $document['groups'][0]['products'][0]['quantity']);
+        $this->assertSame($sellerB->id, $document['groups'][1]['seller']['id']);
+        $this->assertSame('4.0000', $document['groups'][1]['products'][0]['quantity']);
     }
 
     public function test_global_documents_use_the_child_batch_snapshot_after_live_entities_change(): void
@@ -436,9 +447,9 @@ class RouteGlobalOperationsTest extends TestCase
 
         $document = app(RouteGlobalPreparationDocuments::class)->forBatches($business->id, $branch->id, [$batchId]);
 
-        $this->assertSame('Cliente global histórico', $document['sellers'][0]['orders'][0]['customer']->name);
-        $this->assertSame('Producto global histórico', $document['sellers'][0]['products'][0]['product']->name);
-        $this->assertNotSame('Vendedor global actualizado', $document['sellers'][0]['seller']['name']);
+        $this->assertSame('Cliente global histórico', $document['groups'][0]['orders'][0]['customer']['name']);
+        $this->assertSame('Producto global histórico', $document['groups'][0]['products'][0]['product']['name']);
+        $this->assertNotSame('Vendedor global actualizado', $document['groups'][0]['seller']['name']);
     }
 
     public function test_generate_sales_reuses_real_child_delivery_batches_without_duplicate_sales_or_picking_stock(): void
@@ -622,8 +633,8 @@ class RouteGlobalOperationsTest extends TestCase
             ->getContent();
 
         $this->assertSame(1, preg_match('/\\/MediaBox\\s*\\[\\s*0(?:\\.0+)?\\s+0(?:\\.0+)?\\s+([0-9.]+)\\s+([0-9.]+)\\s*\\]/', $pdf, $matches));
-        $this->assertEqualsWithDelta(612.0, (float) $matches[1], 0.1);
-        $this->assertEqualsWithDelta(396.0, (float) $matches[2], 0.1);
+        $this->assertEqualsWithDelta(396.0, (float) $matches[1], 0.1);
+        $this->assertEqualsWithDelta(612.0, (float) $matches[2], 0.1);
     }
 
     public function test_global_receipts_start_each_short_order_on_a_separate_page(): void
@@ -645,12 +656,14 @@ class RouteGlobalOperationsTest extends TestCase
     public function test_global_receipts_allow_a_long_order_to_flow_before_the_next_order_starts_a_new_page(): void
     {
         [$business, $branch, $actor, $sellerA, $sellerB, $workDays] = $this->preparationExecutionFixture();
-        $longOrder = $this->preparablePreSale($business, $branch, $workDays[0], $sellerA, '46.00');
+        $longOrder = $this->preparablePreSale($business, $branch, $workDays[0], $sellerA, '71.00');
         $longItem = $longOrder->items()->firstOrFail();
+        $longName = 'Producto de nombre extenso con presentación especial para verificar la continuidad del recibo';
+        $longItem->product->update(['name' => $longName]);
         $longItem->update(['unit_price' => 1, 'total' => 1]);
         ProductBranchStock::query()->where('business_id', $business->id)->where('branch_id', $branch->id)->where('product_id', $longItem->product_id)->update(['stock' => 100]);
 
-        foreach (range(1, 45) as $index) {
+        foreach (range(1, 70) as $index) {
             $item = PreSaleItem::query()->create([
                 'business_id' => $business->id,
                 'pre_sale_id' => $longOrder->id,
@@ -681,9 +694,12 @@ class RouteGlobalOperationsTest extends TestCase
             ->getContent();
 
         $this->assertGreaterThanOrEqual(3, preg_match_all('/\\/Type\\s*\\/Page(?!s)\\b/', $pdf));
-        $this->assertStringContainsString('.receipt + .receipt { page-break-before: always;', view('pdf.route-global-preparation.receipts', [
+        $html = view('pdf.route-global-preparation.receipts', [
             'document' => app(RouteGlobalPreparationDocuments::class)->forBatches($business->id, $branch->id, $batchIds),
-        ])->render());
+        ])->render();
+        $this->assertStringContainsString('.next-page { page-break-before: always;', $html);
+        $this->assertSame(71, substr_count($html, $longName));
+        $this->assertStringContainsString('Q 71.00', $html);
     }
 
     public function test_global_document_download_http_rejects_foreign_branch_and_business_batch_ids_without_partial_pdf(): void

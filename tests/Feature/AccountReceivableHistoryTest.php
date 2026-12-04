@@ -74,6 +74,30 @@ class AccountReceivableHistoryTest extends TestCase
                 ->where('movements.data.0.type', 'charge')->where('movements.data.1.type', 'payment'));
     }
 
+    public function test_filtered_payment_history_exposes_the_selected_customer_to_the_authorized_payment_form(): void
+    {
+        [$business, $branch, $owner] = $this->tenant();
+        $customer = $this->customer($business, 'Cliente del historial', '57289085');
+        $this->charge($branch, $customer, $owner, 1);
+        $url = route('credits.payments.index', ['customer_id' => $customer->id]);
+
+        $this->actingAs($owner)->get($url)->assertOk()->assertInertia(fn (Assert $page) => $page
+            ->component('Credits/Payments')->has('payment_form')
+            ->where('customer_filter.id', $customer->id)
+            ->where('customer_filter.doc_number', '57289085')
+            ->where('customer_filter.current_balance', '100.00'));
+
+        $reader = User::factory()->create(['business_id' => $business->id, 'is_active' => true]);
+        Permissions::assignDirectPermissions($reader, [Permissions::CREDITS_PAYMENTS_VIEW]);
+        $this->actingAs($reader)->get($url)->assertOk()->assertInertia(fn (Assert $page) => $page
+            ->where('payment_form', null)->where('customer_filter.id', $customer->id)
+            ->missing('customer_filter.current_balance'));
+
+        [$other] = $this->tenant();
+        $foreign = $this->customer($other, 'Cliente externo al historial', '1234567');
+        $this->actingAs($owner)->get(route('credits.payments.index', ['customer_id' => $foreign->id]))->assertNotFound();
+    }
+
     public function test_zero_balance_distinguishes_cancelled_sales_from_accounts_without_movements(): void
     {
         [$business, $branch, $user] = $this->tenant();

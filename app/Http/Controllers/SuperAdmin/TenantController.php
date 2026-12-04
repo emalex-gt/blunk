@@ -10,6 +10,7 @@ use App\Models\TenantFelSetting;
 use App\Models\TenantSetting;
 use App\Models\User;
 use App\Services\BranchAccessService;
+use App\Services\PaymentConfirmationService;
 use App\Services\Fel\Providers\Digifact\DigifactClient;
 use App\Support\BranchInventory;
 use App\Support\CloudinaryUploader;
@@ -75,6 +76,7 @@ class TenantController extends Controller
                 'route_cash_custody_policy' => 'collector_custody_until_settlement',
                 'enable_credit_sales' => false,
                 'credit_statement_view' => 'standard',
+                ...$this->creditPresentationSettings(null),
                 'manual_billing_control_enabled' => false,
                 'enable_credit_reservations' => false,
                 'supplier_payables_enabled' => false,
@@ -172,6 +174,7 @@ class TenantController extends Controller
                 'route_cash_custody_policy' => $business->tenantSetting?->route_cash_custody_policy ?? 'collector_custody_until_settlement',
                 'enable_credit_sales' => $business->tenantSetting?->enable_credit_sales ?? false,
                 'credit_statement_view' => $business->tenantSetting?->credit_statement_view ?? 'standard',
+                ...$this->creditPresentationSettings($business->tenantSetting),
                 'manual_billing_control_enabled' => $business->tenantSetting?->manual_billing_control_enabled ?? false,
                 'enable_credit_reservations' => $business->tenantSetting?->enable_credit_reservations ?? false,
                 'supplier_payables_enabled' => $business->tenantSetting?->supplier_payables_enabled ?? false,
@@ -321,6 +324,13 @@ class TenantController extends Controller
             'route_cash_custody_policy' => ['nullable', Rule::in(['collector_custody_until_settlement', 'immediate_branch_register'])],
             'enable_credit_sales' => ['nullable', 'boolean'],
             'credit_statement_view' => ['nullable', Rule::in(['standard', 'notebook'])],
+            'credit_notebook_colors' => ['sometimes', 'nullable', 'array:sale,payment,adjustment,cancellation,other'],
+            'credit_notebook_colors.*' => ['required', 'regex:/^#[0-9a-fA-F]{6}$/D'],
+            'payment_confirmations_enabled' => ['sometimes', 'required', 'boolean'],
+            'payment_confirmation_methods' => ['sometimes', 'array:'.implode(',', PaymentConfirmationService::TYPES)],
+            'payment_confirmation_methods.*' => ['nullable', 'array'],
+            'payment_confirmation_methods.*.*' => ['required', 'string'],
+            'defer_customer_check_payments' => ['sometimes', 'required', 'boolean'],
             'manual_billing_control_enabled' => ['nullable', 'boolean'],
             'enable_credit_reservations' => ['nullable', 'boolean'],
             'supplier_payables_enabled' => ['sometimes', 'required', 'boolean'],
@@ -406,7 +416,8 @@ class TenantController extends Controller
                 'route_delivery_tracking' => $validated['route_delivery_tracking'] ?? 'external',
                 'route_cash_custody_policy' => $validated['route_cash_custody_policy'] ?? 'collector_custody_until_settlement',
                 'enable_credit_sales' => in_array('credits', $modules, true) && (bool) ($validated['enable_credit_sales'] ?? false),
-                'credit_statement_view' => ($validated['credit_statement_view'] ?? 'standard') === 'notebook' ? 'notebook' : 'standard',
+                'credit_statement_view' => $validated['credit_statement_view'] ?? $business?->tenantSetting?->credit_statement_view ?? 'standard',
+                ...$this->validateCreditPresentation($validated),
                 'manual_billing_control_enabled' => in_array('pos', $modules, true) && (bool) ($validated['manual_billing_control_enabled'] ?? false),
                 'enable_credit_reservations' => in_array('credits', $modules, true) && (bool) ($validated['enable_credit_reservations'] ?? false),
                 'reserve_stock_on_credit_reservations' => (bool) ($validated['reserve_stock_on_credit_reservations'] ?? true),
@@ -454,6 +465,46 @@ class TenantController extends Controller
         $this->validateDocumentAvailability($payload, $business);
 
         return $payload;
+    }
+
+    private function creditPresentationSettings(?TenantSetting $settings): array
+    {
+        $catalogs = [];
+        foreach (['GT', 'AR'] as $country) {
+            foreach (PaymentConfirmationService::TYPES as $type) {
+                $catalogs[$country][$type] = PaymentConfirmationService::methods($country, $type);
+            }
+        }
+
+        return [
+            'payment_confirmations_enabled' => (bool) $settings?->payment_confirmations_enabled,
+            'payment_confirmation_methods' => (object) ($settings?->payment_confirmation_methods ?? []),
+            'defer_customer_check_payments' => (bool) $settings?->defer_customer_check_payments,
+            'credit_notebook_colors' => $settings?->credit_notebook_colors,
+            'confirmation_catalogs' => $catalogs,
+        ];
+    }
+
+    private function validateCreditPresentation(array $data): array
+    {
+        $attributes = array_intersect_key($data, array_flip([
+            'payment_confirmations_enabled', 'payment_confirmation_methods',
+            'defer_customer_check_payments', 'credit_notebook_colors',
+        ]));
+        $country = $data['country'] ?? 'GT';
+        foreach ($attributes['payment_confirmation_methods'] ?? [] as $type => $methods) {
+            $selected = array_values(array_unique(array_map(PaymentConfirmationService::canonicalMethod(...), $methods ?? [])));
+            if (array_diff($selected, array_column(PaymentConfirmationService::methods($country, $type), 'id'))) {
+                throw ValidationException::withMessages(["payment_confirmation_methods.$type" => 'Método inválido para esta operación y país.']);
+            }
+            $attributes['payment_confirmation_methods'][$type] = $selected;
+        }
+        if (($attributes['defer_customer_check_payments'] ?? false)
+            && ! in_array('check', array_column(PaymentConfirmationService::methods($country, 'customer_payment'), 'id'), true)) {
+            throw ValidationException::withMessages(['defer_customer_check_payments' => 'El catálogo de abonos de esta empresa no admite cheques.']);
+        }
+
+        return $attributes;
     }
 
     private function validateDocumentAvailability(array $data, ?Business $business): void

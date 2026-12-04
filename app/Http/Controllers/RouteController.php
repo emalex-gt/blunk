@@ -1064,10 +1064,17 @@ class RouteController extends Controller
         $this->authorizeSellerWorkDay($request, $workDay);
         app(RouteCashOperationGuard::class)->requireOpen((int) $workDay->business_id, (int) $workDay->branch_id);
 
+        $drafts = $visitClosure->drafts($workDay);
+
         return Inertia::render('Routes/Mobile/WorkDay', [
             'workDay' => $workDay->load(['zone:id,name', 'branch:id,name,department,municipality']),
             'routeCash' => app(RouteCashOperationGuard::class)->status((int) $workDay->business_id, (int) $workDay->branch_id),
             'autoClosePendingVisitsCount' => $visitClosure->eligiblePendingVisitsCount($workDay),
+            'draftCloseToken' => $drafts->isEmpty() ? null : $visitClosure->draftToken($workDay, $drafts),
+            'closingDrafts' => $drafts->map(fn (PreSale $draft) => [
+                'id' => $draft->id, 'visit_id' => $draft->route_visit_id, 'customer' => $draft->customer?->name,
+                'commercial_name' => $draft->customer?->commercial_name, 'lines' => $draft->items->count(), 'total' => $draft->total,
+            ]),
             'visits' => RouteVisit::query()
                 ->where('route_work_day_id', $workDay->id)
                 ->with([
@@ -1790,7 +1797,7 @@ class RouteController extends Controller
         return back()->with('success', 'Preventa marcada en preparación.');
     }
 
-    public function withoutSale(Request $request, RouteVisit $visit, StockReservationService $reservations): RedirectResponse
+    public function withoutSale(Request $request, RouteVisit $visit, RouteWorkDayVisitClosureService $visitClosure): RedirectResponse
     {
         $this->authorizeSellerVisit($request, $visit);
         $visit->loadMissing('workDay');
@@ -1838,8 +1845,8 @@ class RouteController extends Controller
                 'no_sale_reason' => $data['no_sale_reason'],
                 'no_sale_note' => $data['no_sale_note'] ?? null,
             ],
-            function () use ($visit, $data, $reservations) {
-                DB::transaction(function () use ($visit, $data, $reservations) {
+            function () use ($visit, $data, $visitClosure) {
+                DB::transaction(function () use ($visit, $data, $visitClosure) {
             $workDay = RouteWorkDay::query()
                 ->where('business_id', currentBusinessId())
                 ->whereKey($visit->route_work_day_id)
@@ -1884,21 +1891,7 @@ class RouteController extends Controller
                 ->lockForUpdate()
                 ->first();
 
-            if ($preSale) {
-                $reservations->releasePreSaleReservations($preSale);
-                $preSale->items()->delete();
-                $preSale->update([
-                    'status' => 'cancelled',
-                    'cancelled_at' => now(),
-                ]);
-            }
-
-            $visit->update([
-                'status' => 'without_sale',
-                'no_sale_reason' => $data['no_sale_reason'],
-                'no_sale_note' => $data['no_sale_note'] ?? null,
-                'finished_at' => now(),
-            ]);
+            $visitClosure->markWithoutSale($visit, $preSale, $data['no_sale_reason'], $data['no_sale_note'] ?? null);
                 });
 
                 return [
@@ -1917,7 +1910,10 @@ class RouteController extends Controller
         $this->authorizeSellerWorkDay($request, $workDay);
         $data = $request->validate([
             'idempotency_key' => ['required', 'string', 'min:8', 'max:120'],
+            'discard_drafts' => ['sometimes', 'boolean'],
+            'draft_token' => ['required_if:discard_drafts,true', 'prohibited_unless:discard_drafts,true', 'regex:/\A[a-f0-9]{64}\z/'],
         ]);
+        $draftToken = $request->boolean('discard_drafts') ? $data['draft_token'] : null;
 
         app(IdempotencyService::class)->run(
             (int) $workDay->business_id,
@@ -1931,17 +1927,33 @@ class RouteController extends Controller
                 'user_id' => $request->user()->id,
                 'operation_type' => 'route_work_day_close',
                 'work_day_id' => $workDay->id,
+                ...($draftToken === null ? [] : ['discard_drafts' => true, 'draft_token' => $draftToken]),
             ],
-            function () use ($request, $workDay, $visitClosure) {
-                DB::transaction(function () use ($request, $workDay, $visitClosure) {
+            function () use ($request, $workDay, $visitClosure, $draftToken) {
+                DB::transaction(function () use ($request, $workDay, $visitClosure, $draftToken) {
                     $lockedWorkDay = RouteWorkDay::query()
                         ->where('business_id', currentBusinessId())
+                        ->where('branch_id', $workDay->branch_id)
+                        ->where('seller_id', $request->user()->id)
                         ->whereKey($workDay->id)
                         ->lockForUpdate()
                         ->firstOrFail();
 
                     if ($lockedWorkDay->status !== 'open') {
                         throw ValidationException::withMessages(['work_day' => 'La jornada no está abierta.']);
+                    }
+
+                    if ($draftToken !== null) {
+                        $drafts = $visitClosure->drafts($lockedWorkDay, lock: true);
+                        if ($drafts->isEmpty() || ! hash_equals($visitClosure->draftToken($lockedWorkDay, $drafts), $draftToken)) {
+                            throw ValidationException::withMessages(['work_day' => 'Los borradores cambiaron. Revisa la lista y confirma nuevamente.']);
+                        }
+                        $visits = $lockedWorkDay->visits()->whereIn('id', $drafts->pluck('route_visit_id'))
+                            ->orderBy('id')->lockForUpdate()->get()->keyBy('id');
+                        foreach ($drafts as $draft) {
+                            $visitClosure->markWithoutSale($visits->get($draft->route_visit_id), $draft,
+                                RouteWorkDayVisitClosureService::DISCARDED_DRAFT_REASON, null, $request->user()->id);
+                        }
                     }
 
                     // Before explicit confirmation was introduced, saving a

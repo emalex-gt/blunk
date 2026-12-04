@@ -115,6 +115,7 @@ class Permissions
     public const ROUTES_PRE_SALES_ADMIN_VIEW = 'routes.pre_sales.admin_view';
     public const ROUTES_PRE_SALES_PICK = 'routes.pre_sales.pick';
     public const ROUTES_PRE_SALES_INVOICE = 'routes.pre_sales.invoice';
+    public const ROUTES_REPORTS_SAP_VIEW = 'routes.reports.sap.view';
     public const ROUTES_COLLECTIONS_OVERRIDE = 'routes.collections.override';
     public const ROUTES_POST_CONVERSION_COLLECTIONS_COLLECT = 'routes.post_conversion_collections.collect';
     public const ROUTES_POST_CONVERSION_COLLECTIONS_REVERSE = 'routes.post_conversion_collections.reverse';
@@ -161,6 +162,7 @@ class Permissions
     public const MANUAL_BILLING_CONFIRM = 'manual_billing.confirm';
     public const MANUAL_BILLING_SKIP = 'manual_billing.skip';
     public const MANUAL_BILLING_ADJUST = 'manual_billing.adjust';
+    public const MANUAL_BILLING_OPEN = 'manual_billing.open';
     public const CREDITS_BALANCE_ADJUST_REVERSE = 'credits.balance.adjust.reverse';
 
     public const USERS_VIEW = 'users.view';
@@ -184,6 +186,8 @@ class Permissions
     public const SUPER_ADMIN_TENANTS_MANAGE = 'super_admin.tenants.manage';
     public const SUPER_ADMIN_ROLES_MANAGE = 'super_admin.roles.manage';
     public const SUPER_ADMIN_PERMISSIONS_MANAGE = 'super_admin.permissions.manage';
+
+    private const SCOPE_SUPER_ADMIN = 'super_admin';
 
     public static function catalog(): array
     {
@@ -276,6 +280,7 @@ class Permissions
             self::ROUTES_PRE_SALES_ADMIN_VIEW => ['name' => 'Ver preventas como administrador', 'group' => 'Rutas'],
             self::ROUTES_PRE_SALES_PICK => ['name' => 'Preparar preventas de ruta', 'group' => 'Rutas'],
             self::ROUTES_PRE_SALES_INVOICE => ['name' => 'Facturar preventas de ruta', 'group' => 'Rutas'],
+            self::ROUTES_REPORTS_SAP_VIEW => ['name' => 'Consultar y exportar el Reporte SAP', 'group' => 'Rutas'],
             self::ROUTES_COLLECTIONS_OVERRIDE => ['name' => 'Registrar cobros de ruta por override', 'group' => 'Rutas'],
             self::ROUTES_POST_CONVERSION_COLLECTIONS_COLLECT => ['name' => 'Registrar cobros post-conversión de ruta', 'group' => 'Rutas'],
             self::ROUTES_POST_CONVERSION_COLLECTIONS_REVERSE => ['name' => 'Revertir cobros post-conversión de ruta', 'group' => 'Rutas'],
@@ -321,6 +326,7 @@ class Permissions
             self::MANUAL_BILLING_CONFIRM => ['name' => 'Confirmar facturación manual', 'group' => 'Facturación'],
             self::MANUAL_BILLING_SKIP => ['name' => 'Clasificar no facturada', 'group' => 'Facturación'],
             self::MANUAL_BILLING_ADJUST => ['name' => 'Ajustar inventario de control', 'group' => 'Facturación'],
+            self::MANUAL_BILLING_OPEN => ['name' => 'Registrar apertura del inventario de control', 'group' => 'Facturación'],
             ...array_map(
                 fn (string $name) => ['name' => $name, 'group' => 'Control de pagos'],
                 \App\Services\PaymentConfirmationService::PERMISSIONS,
@@ -329,6 +335,14 @@ class Permissions
                 fn (string $name) => ['name' => $name, 'group' => 'Cuentas por pagar'],
                 self::SUPPLIER_PAYABLES,
             ),
+            'payment_confirmations.configure' => [
+                'name' => \App\Services\PaymentConfirmationService::PERMISSIONS['payment_confirmations.configure'],
+                'group' => 'Control de pagos', 'scope' => self::SCOPE_SUPER_ADMIN,
+            ],
+            'supplier_payables.configure' => [
+                'name' => self::SUPPLIER_PAYABLES['supplier_payables.configure'],
+                'group' => 'Cuentas por pagar', 'scope' => self::SCOPE_SUPER_ADMIN,
+            ],
             self::CREDITS_BALANCE_ADJUST_REVERSE => ['name' => 'Revertir ajustes de crédito', 'group' => 'Créditos'],
             self::USERS_VIEW => ['name' => 'Ver usuarios', 'group' => 'Usuarios'],
             self::USERS_CREATE => ['name' => 'Crear usuarios', 'group' => 'Usuarios'],
@@ -344,33 +358,44 @@ class Permissions
             self::INVENTORY_TRANSFERS_EXPORT => ['name' => 'Exportar traslados', 'group' => 'Sucursales'],
             self::TENANT_SETTINGS_VIEW => ['name' => 'Ver configuración tenant', 'group' => 'Configuración'],
             self::TENANT_SETTINGS_MANAGE => ['name' => 'Gestionar configuración tenant', 'group' => 'Configuración'],
-            self::SUPER_ADMIN_ACCESS => ['name' => 'Acceso Super Admin', 'group' => 'Super Admin'],
-            self::SUPER_ADMIN_TENANTS_MANAGE => ['name' => 'Gestionar tenants', 'group' => 'Super Admin'],
-            self::SUPER_ADMIN_ROLES_MANAGE => ['name' => 'Gestionar roles', 'group' => 'Super Admin'],
-            self::SUPER_ADMIN_PERMISSIONS_MANAGE => ['name' => 'Gestionar permisos', 'group' => 'Super Admin'],
+            self::SUPER_ADMIN_ACCESS => ['name' => 'Acceso Super Admin', 'group' => 'Super Admin', 'scope' => self::SCOPE_SUPER_ADMIN],
+            self::SUPER_ADMIN_TENANTS_MANAGE => ['name' => 'Gestionar tenants', 'group' => 'Super Admin', 'scope' => self::SCOPE_SUPER_ADMIN],
+            self::SUPER_ADMIN_ROLES_MANAGE => ['name' => 'Gestionar roles', 'group' => 'Super Admin', 'scope' => self::SCOPE_SUPER_ADMIN],
+            self::SUPER_ADMIN_PERMISSIONS_MANAGE => ['name' => 'Gestionar permisos', 'group' => 'Super Admin', 'scope' => self::SCOPE_SUPER_ADMIN],
         ];
     }
 
     public static function supplierPayablesOperationalKeys(): array
     {
-        return array_values(array_diff(array_keys(self::SUPPLIER_PAYABLES), ['supplier_payables.configure']));
+        $catalog = self::catalog();
+
+        return array_values(array_filter(
+            array_keys(self::SUPPLIER_PAYABLES),
+            fn (string $key) => self::isTenantOperational($key, $catalog),
+        ));
     }
 
     public static function defaultRolePermissions(): array
     {
+        $catalog = self::catalog();
+        $ownerPermissions = array_values(array_filter(
+            array_keys($catalog),
+            fn (string $permission) => self::isTenantOperational($permission, $catalog),
+        ));
         $tenantPermissions = array_values(array_filter(
-            array_keys(self::catalog()),
-            fn (string $permission) => ! str_starts_with($permission, 'super_admin.')
-                && ! str_starts_with($permission, 'payment_confirmations.')
+            $ownerPermissions,
+            fn (string $permission) => ! str_starts_with($permission, 'payment_confirmations.')
                 && ! str_starts_with($permission, 'supplier_payables.')
         ));
 
         return [
             'super_admin' => array_values(array_diff(array_keys(self::catalog()), array_keys(self::SUPPLIER_PAYABLES))),
-            'owner' => [...$tenantPermissions, ...self::supplierPayablesOperationalKeys()],
+            'owner' => $ownerPermissions,
             'admin' => array_values(array_diff($tenantPermissions, [
+                self::MANUAL_BILLING_OPEN,
                 self::TENANT_SETTINGS_MANAGE,
                 self::BRANCHES_MANAGE,
+                self::ROUTES_REPORTS_SAP_VIEW,
             ])),
             'cashier' => [
                 self::POS_VIEW,
@@ -534,24 +559,32 @@ class Permissions
                 $rolePayload,
             );
 
+            if ($key === 'owner') {
+                if ($role->is_system) {
+                    $role->permissions()->sync(array_map(fn (string $permission) => $permissionIds[$permission], $permissions));
+                }
+
+                continue;
+            }
+
             if ($role->wasRecentlyCreated) {
                 $role->permissions()->sync(array_values(array_filter(
                     array_map(fn (string $permission) => $permissionIds[$permission] ?? null, $permissions)
                 )));
-            } elseif ($summaryPermissionWasCreated && in_array($key, ['owner', 'admin', 'reports'], true)) {
+            } elseif ($summaryPermissionWasCreated && in_array($key, ['admin', 'reports'], true)) {
                 // Backfill only the newly introduced permission for existing system roles.
                 $role->permissions()->syncWithoutDetaching([
                     $permissionIds[self::REPORTS_SALES_SUMMARY_VIEW],
                 ]);
             }
 
-            if ($inventoryAdjustmentsPermissionWasCreated && ! $role->wasRecentlyCreated && in_array($key, ['owner', 'admin', 'reports'], true)) {
+            if ($inventoryAdjustmentsPermissionWasCreated && ! $role->wasRecentlyCreated && in_array($key, ['admin', 'reports'], true)) {
                 $role->permissions()->syncWithoutDetaching([
                     $permissionIds[self::REPORTS_INVENTORY_ADJUSTMENTS_VIEW],
                 ]);
             }
 
-            if ($creditBalanceAdjustmentPermissionWasCreated && ! $role->wasRecentlyCreated && in_array($key, ['owner', 'admin'], true)) {
+            if ($creditBalanceAdjustmentPermissionWasCreated && ! $role->wasRecentlyCreated && $key === 'admin') {
                 $role->permissions()->syncWithoutDetaching([
                     $permissionIds[self::CREDITS_BALANCE_ADJUST],
                 ]);
@@ -641,22 +674,30 @@ class Permissions
             return [];
         }
 
-        $rolePermissions = $user->roles()
+        $roles = $user->roles()
             ->with('permissions:key')
             ->when(Schema::hasColumn('roles', 'is_active'), fn ($query) => $query->where('is_active', true))
-            ->get()
-            ->flatMap(fn (Role $role) => $role->permissions->pluck('key'));
+            ->get();
+        $rolePermissions = $roles->flatMap(fn (Role $role) => $role->permissions->pluck('key'));
 
         $directPermissions = $user->directPermissions()
             ->pluck('key');
 
-        $permissions = $rolePermissions
-            ->merge($directPermissions)
-            ->unique()
-            ->values()
-            ->all();
+        $permissions = $rolePermissions->merge($directPermissions);
+        if ($roles->contains(fn (Role $role) => $role->is_system && $role->business_id === null && $role->key === 'owner')) {
+            $catalog = self::catalog();
+            $permissions = $permissions->merge(array_keys($catalog))
+                ->filter(fn (string $permission) => self::isTenantOperational($permission, $catalog));
+        }
 
-        return $permissions;
+        return $permissions->unique()->values()->all();
+    }
+
+    // Reserve new global-only permissions with scope: super_admin, regardless of their key prefix.
+    private static function isTenantOperational(string $permission, array $catalog): bool
+    {
+        return ! str_starts_with($permission, 'super_admin.')
+            && ($catalog[$permission]['scope'] ?? null) !== self::SCOPE_SUPER_ADMIN;
     }
 
     public static function userHas(?User $user, string $permission): bool

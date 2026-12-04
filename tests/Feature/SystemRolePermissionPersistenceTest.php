@@ -135,6 +135,65 @@ class SystemRolePermissionPersistenceTest extends TestCase
         }
     }
 
+    public function test_system_owners_inherit_catalog_permissions_without_new_role_assignments(): void
+    {
+        $business = $this->business();
+        $before = User::factory()->create(['business_id' => $business->id, 'is_super_admin' => false]);
+        Permissions::assignRole($before, 'owner');
+        $role = $before->roles()->sole();
+        $operational = 'payment_confirmations.confirm';
+        $role->permissions()->detach(Permission::query()->where('key', $operational)->sole()->id);
+        $this->assertFalse($role->permissions()->where('key', $operational)->exists());
+
+        $after = User::factory()->create(['business_id' => $business->id, 'is_super_admin' => false]);
+        Permissions::assignRole($after, 'owner');
+        $admin = User::factory()->create(['business_id' => $business->id, 'is_super_admin' => false]);
+        Permissions::assignRole($admin, 'admin');
+        $lookalike = Role::query()->create([
+            'business_id' => $business->id, 'key' => 'owner', 'name' => 'Propietario', 'is_system' => false, 'is_active' => true,
+        ]);
+        $custom = User::factory()->create(['business_id' => $business->id, 'is_super_admin' => false, 'role' => 'owner']);
+        $custom->roles()->attach($lookalike);
+        $reserved = array_keys(array_filter(Permissions::catalog(), fn (array $metadata) => ($metadata['scope'] ?? null) === 'super_admin'));
+        $this->assertContains('payment_confirmations.configure', $reserved);
+        $this->assertContains('supplier_payables.configure', $reserved);
+        $this->assertSame([], array_values(array_intersect($reserved, Permissions::defaultRolePermissions()['owner'])));
+        foreach ([$before, $after] as $owner) {
+            Permissions::assignDirectPermissions($owner, $reserved);
+            $this->assertTrue(Permissions::userHas($owner, $operational));
+            $this->assertTrue(Permissions::userHas($owner, 'supplier_payables.pay'));
+            $this->assertSame([], array_values(array_intersect($reserved, Permissions::forUser($owner))));
+        }
+        $this->assertFalse(Permissions::userHas($admin, $operational));
+        $this->assertFalse(Permissions::userHas($custom, $operational));
+    }
+
+    public function test_permission_seeder_restores_operational_permissions_to_the_existing_global_owner(): void
+    {
+        $owner = Role::query()->whereNull('business_id')->where('key', 'owner')->sole();
+        $owner->update(['name' => 'Propietario global']);
+        $customOwner = Role::query()->create([
+            'business_id' => $this->business()->id, 'key' => 'owner', 'name' => 'Propietario global',
+            'is_system' => false, 'is_active' => true,
+        ]);
+        $operational = Permission::query()->where('key', 'payment_confirmations.confirm')->sole();
+        $reserved = Permission::query()->where('key', 'payment_confirmations.configure')->sole();
+        $owner->permissions()->detach($operational->id);
+        $owner->permissions()->attach($reserved->id);
+        $this->assertFalse($owner->permissions()->whereKey($operational->id)->exists());
+
+        $expected = Permissions::defaultRolePermissions()['owner'];
+        $this->assertContains($operational->key, $expected);
+        $this->assertNotContains($reserved->key, $expected);
+
+        $this->seed(PermissionSeeder::class);
+        $this->assertEqualsCanonicalizing($expected, $owner->permissions()->pluck('key')->all());
+
+        $this->seed(PermissionSeeder::class);
+        $this->assertEqualsCanonicalizing($expected, $owner->permissions()->pluck('key')->all());
+        $this->assertFalse($customOwner->permissions()->exists());
+    }
+
     private function business(): Business
     {
         return Business::query()->create([

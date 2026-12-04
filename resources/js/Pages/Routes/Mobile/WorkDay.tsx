@@ -2,7 +2,9 @@ import AuthenticatedLayout from '@/Layouts/AuthenticatedLayout';
 import GuatemalaLocationSelects from '@/Components/GuatemalaLocationSelects';
 import GuatemalaIdentityTypeSelector from '@/Components/GuatemalaIdentityTypeSelector';
 import ConfirmDialog from '@/Components/ConfirmDialog';
+import Modal from '@/Components/Modal';
 import { makeOperationKey } from '@/lib/idempotency';
+import { DialogTitle } from '@headlessui/react';
 import { Head, Link, useForm } from '@inertiajs/react';
 import { FormEvent, useRef, useState } from 'react';
 
@@ -15,6 +17,7 @@ type Visit = {
     customer: { name: string; commercial_name: string | null; contact_name: string | null; doc_number: string | null; address: string | null; address_reference: string | null; department: string | null; municipality: string | null; phone: string | null };
     pre_sale?: { id: number; status: string; total: string; items_count?: number } | null;
 };
+type ClosingDraft = { id: number; visit_id: number; customer: string | null; commercial_name: string | null; lines: number; total: string };
 
 const noSaleReasons = [
     'Tienda cerrada',
@@ -45,7 +48,7 @@ export function filterWorkDayVisits(visits: Visit[], query: string): Visit[] {
     ].some((value) => normalizeCustomerSearch(value).includes(normalizedQuery)));
 }
 
-export default function WorkDay({ workDay, visits, routeCash, canPostConversionCollect, autoClosePendingVisitsCount }: { workDay: { id: number; status: string; zone?: { name: string }; branch?: { name: string; department: string | null; municipality: string | null } }; visits: Visit[]; routeCash: { is_open: boolean }; canPostConversionCollect: boolean; autoClosePendingVisitsCount: number }) {
+export default function WorkDay({ workDay, visits, routeCash, canPostConversionCollect, autoClosePendingVisitsCount, closingDrafts, draftCloseToken }: { workDay: { id: number; status: string; zone?: { name: string }; branch?: { name: string; department: string | null; municipality: string | null } }; visits: Visit[]; routeCash: { is_open: boolean }; canPostConversionCollect: boolean; autoClosePendingVisitsCount: number; closingDrafts: ClosingDraft[]; draftCloseToken: string | null }) {
     const mapHref = (visit: Visit) => `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(visit.customer.address || visit.customer.name)}`;
     const branchDepartment = workDay.branch?.department ?? '';
     const branchMunicipality = workDay.branch?.municipality ?? '';
@@ -70,7 +73,8 @@ export default function WorkDay({ workDay, visits, routeCash, canPostConversionC
     const customerIdentityReady = customerForm.data.doc_type === 'CF' || Boolean(customerForm.data.tax_lookup_verified_at);
     const [nitLookupLoading, setNitLookupLoading] = useState(false);
     const [nitLookupError, setNitLookupError] = useState('');
-    const [showCloseConfirm, setShowCloseConfirm] = useState(false);
+    const [closeNotice, setCloseNotice] = useState<{ token: string | null; count: number } | null>(null);
+    const [reviewDrafts, setReviewDrafts] = useState(false);
     const [closeKey, setCloseKey] = useState(() => makeOperationKey('route-work-day-close'));
     const closeSubmitLockedRef = useRef(false);
     const closeForm = useForm({ idempotency_key: closeKey });
@@ -150,12 +154,15 @@ export default function WorkDay({ workDay, visits, routeCash, canPostConversionC
     }
 
     const closeWorkDay = () => {
-        if (closeSubmitLockedRef.current) {
+        if (closeSubmitLockedRef.current || !closeNotice) {
             return;
         }
 
         closeSubmitLockedRef.current = true;
-        closeForm.setData('idempotency_key', closeKey);
+        closeForm.transform(() => ({
+            idempotency_key: closeKey,
+            ...(closeNotice.token ? { discard_drafts: true, draft_token: closeNotice.token } : {}),
+        }));
         closeForm.post(route('routes.mobile.work-days.close', workDay.id), {
             preserveScroll: true,
             onSuccess: () => {
@@ -163,9 +170,13 @@ export default function WorkDay({ workDay, visits, routeCash, canPostConversionC
                 setCloseKey(nextKey);
                 closeForm.setData('idempotency_key', nextKey);
             },
+            onError: () => {
+                setCloseKey(makeOperationKey('route-work-day-close'));
+                setReviewDrafts(true);
+            },
             onFinish: () => {
                 closeSubmitLockedRef.current = false;
-                setShowCloseConfirm(false);
+                setCloseNotice(null);
             },
         });
     };
@@ -450,13 +461,29 @@ export default function WorkDay({ workDay, visits, routeCash, canPostConversionC
                         </div>
                     ))}
                 </div>
+                <Modal show={reviewDrafts && closingDrafts.length > 0} onClose={() => setReviewDrafts(false)} maxWidth="md">
+                  <section className="p-5">
+                    <DialogTitle className="font-semibold text-slate-950">Preventas en borrador</DialogTitle>
+                    <ul className="mt-2 divide-y divide-slate-100 text-sm">
+                        {closingDrafts.map(draft => <li key={draft.id} className="flex flex-wrap items-center justify-between gap-2 py-2">
+                            <div>
+                                <p className="font-semibold">{draft.customer ?? 'Cliente sin identificar'}</p>
+                                {draft.commercial_name && draft.commercial_name !== draft.customer && <p>{draft.commercial_name}</p>}
+                                <p className="text-slate-600">{draft.lines} {draft.lines === 1 ? 'línea' : 'líneas'} · Q {Number(draft.total).toFixed(2)}</p>
+                            </div>
+                            <Link href={route('routes.mobile.visits.show', draft.visit_id)} className="font-semibold text-orange-800">Continuar editando</Link>
+                        </li>)}
+                    </ul>
+                    <button type="button" className="mt-4 rounded-lg border border-slate-300 px-3 py-2 text-sm font-semibold" onClick={() => setReviewDrafts(false)}>Volver a la jornada</button>
+                  </section>
+                </Modal>
                 <div className="fixed inset-x-0 bottom-0 border-t border-slate-200 bg-white p-4">
                     <div className="mx-auto max-w-5xl">
                         {closeErrors.work_day && <p className="mb-2 rounded-xl bg-red-50 px-3 py-2 text-sm font-semibold text-red-700">{closeErrors.work_day}</p>}
                         <button
                             type="button"
                             disabled={closeForm.processing}
-                            onClick={() => setShowCloseConfirm(true)}
+                            onClick={() => setCloseNotice({ token: draftCloseToken, count: closingDrafts.length })}
                             className="w-full rounded-xl bg-slate-950 px-4 py-3 text-base font-semibold text-white disabled:opacity-60"
                         >
                             {closeForm.processing ? 'Cerrando...' : 'Cerrar jornada'}
@@ -465,12 +492,16 @@ export default function WorkDay({ workDay, visits, routeCash, canPostConversionC
                 </div>
             </div>
             <ConfirmDialog
-                open={showCloseConfirm}
-                title="¿Cerrar la jornada?"
-                message={closeWorkDayMessage}
-                confirmLabel="Sí, cerrar jornada"
+                open={closeNotice !== null}
+                title={closeNotice?.token ? '¿Deseas descartar las preventas en borrador y cerrar la jornada?' : '¿Cerrar la jornada?'}
+                message={closeNotice?.token ? `Borradores pendientes: ${closeNotice.count}.` : closeWorkDayMessage}
+                confirmLabel={closeNotice?.token ? 'Descartar borradores y cerrar' : 'Sí, cerrar jornada'}
+                cancelLabel={closeNotice?.token ? 'No, revisar borradores' : 'Cancelar'}
                 processing={closeForm.processing}
-                onCancel={() => setShowCloseConfirm(false)}
+                onCancel={() => {
+                    if (closeNotice?.token) setReviewDrafts(true);
+                    setCloseNotice(null);
+                }}
                 onConfirm={closeWorkDay}
             />
             {noSaleVisit && (

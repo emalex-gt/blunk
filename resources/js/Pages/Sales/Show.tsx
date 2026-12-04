@@ -118,7 +118,7 @@ function priceSourceLabel(source: SaleDetail['items'][number]['price_source']) {
     return source ? (priceSourceLabels[source] ?? source) : '-';
 }
 
-export default function Show({ sale, paymentConfirmations }: { sale: SaleDetail; canCancel?: boolean; paymentConfirmations?: ConfirmationRows }) {
+export default function Show({ sale, paymentConfirmations, return_to }: { sale: SaleDetail; canCancel?: boolean; paymentConfirmations?: ConfirmationRows; return_to?: string | null }) {
     const page = usePage();
     const business = page.props.business as { country?: string | null } | null;
     const auth = page.props.auth as {
@@ -268,7 +268,7 @@ export default function Show({ sale, paymentConfirmations }: { sale: SaleDetail;
                                 </div>
                                 <div className="mt-4 flex justify-end gap-2">
                                     <Link
-                                        href={route('reports.sales')}
+                                        href={return_to ?? route('reports.sales')}
                                         className="rounded-xl border border-slate-300 bg-white px-4 py-2 text-sm font-semibold text-slate-700 shadow-sm transition hover:bg-slate-50"
                                     >
                                         Volver

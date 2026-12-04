@@ -17,6 +17,7 @@ class CreditReceiptLineInvoice extends Model
         'quantity',
         'amount',
         'subtotal_before_discount','line_discount_amount','general_discount_amount','total_after_discount',
+        'commercial_contract_version', 'definitive_commercial',
         'reversed_at',
     ];
 
@@ -25,6 +26,8 @@ class CreditReceiptLineInvoice extends Model
         'amount' => 'decimal:2',
         'subtotal_before_discount' => 'decimal:2','line_discount_amount' => 'decimal:2','general_discount_amount' => 'decimal:2','total_after_discount' => 'decimal:2',
         'reversed_at' => 'datetime',
+        'commercial_contract_version' => 'integer',
+        'definitive_commercial' => 'array',
     ];
 
     public function line(): BelongsTo

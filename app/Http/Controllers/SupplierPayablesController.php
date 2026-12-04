@@ -4,6 +4,7 @@ namespace App\Http\Controllers;
 
 use App\Models\Branch;
 use App\Models\Business;
+use App\Models\Purchase;
 use App\Models\Supplier;
 use App\Models\SupplierPayableAccount;
 use App\Models\SupplierPayableCharge;
@@ -14,7 +15,9 @@ use App\Services\PaymentConfirmationService;
 use App\Services\SupplierPayablesService;
 use App\Support\BranchInventory;
 use App\Support\BusinessLogo;
+use App\Support\CashRegister;
 use App\Support\CheckoutPaymentMethods;
+use App\Support\ContextReturn;
 use App\Support\CsvSpreadsheet;
 use App\Support\IdempotencyService;
 use App\Support\Permissions;
@@ -38,7 +41,7 @@ class SupplierPayablesController extends Controller
 
     public function index(Request $request): Response
     {
-        $business = $this->business();
+        $business = $this->business(readOnly: true);
         $branches = $this->historicalScope($request, $business, $this->visibleBranches($request, $business));
         $filters = $request->validate([
             'search' => ['nullable', 'string', 'max:120'],
@@ -52,7 +55,7 @@ class SupplierPayablesController extends Controller
                 $join->on('account.supplier_id', '=', 'suppliers.id')->on('account.business_id', '=', 'suppliers.business_id');
             })
             ->leftJoinSub($this->chargeTotals($business, $branches)->groupBy('supplier_id')->addSelect('supplier_id'), 'totals', 'totals.supplier_id', '=', 'suppliers.id')
-            ->when($search !== '', fn ($query) => $query->where('suppliers.name', 'like', "%{$search}%"))
+            ->when($search !== '', fn ($query) => $this->filterSuppliers($query, $business, $branches, $search))
             ->when($balance === 'pending', fn ($query) => $query->where('account.current_balance', '>', 0))
             ->when($balance === 'zero', fn ($query) => $query->whereRaw('COALESCE(account.current_balance, 0) = 0'))
             ->when($balance === 'credit', fn ($query) => $query->where('account.current_balance', '<', 0))
@@ -74,16 +77,26 @@ class SupplierPayablesController extends Controller
 
     public function statement(Request $request, Supplier $supplier): Response
     {
-        $business = $this->business();
+        $business = $this->business(readOnly: true);
         $this->ensureSupplier($business, $supplier);
         $access = $this->visibleBranches($request, $business);
         $scope = $this->historicalScope($request, $business, $access);
-        $filters = $this->historyFilters($request);
+        $filters = $this->historyFilters($request, [
+            'tab' => ['nullable', Rule::in(['charges', 'payments', 'movements', 'adjustments'])],
+            'charge_status' => ['nullable', Rule::in(['pending', 'paid', 'cancelled', 'all'])],
+        ]);
+        $tab = $filters['tab'] ?? 'charges';
+        $chargeStatus = $filters['charge_status'] ?? 'pending';
+        unset($filters['tab']);
         $branches = $this->filterBranches($scope, $filters);
         $activeBranch = BranchInventory::activeBranch($business->id);
         $payments = $this->paymentQuery($business, $branches, $filters)->where('supplier_id', $supplier->id)
             ->paginate(15, pageName: 'payment_page')->withQueryString();
-        $charges = $this->chargeQuery($business, $branches)->where('supplier_id', $supplier->id);
+        $charges = $this->chargeQuery($business, $branches)->where('supplier_id', $supplier->id)
+            ->when($chargeStatus !== 'all', fn ($query) => $query->whereIn(
+                'status',
+                $chargeStatus === 'pending' ? ['pending', 'partial'] : [$chargeStatus],
+            ));
         $availablePayments = $this->inBranches(SupplierPayment::query()->where('business_id', $business->id), $scope)
             ->where('supplier_id', $supplier->id)->where('status', 'completed')
             ->selectRaw('COALESCE(SUM(advance_remaining), 0) AS advance_remaining')
@@ -93,7 +106,16 @@ class SupplierPayablesController extends Controller
             'supplier' => $supplier->only(['id', 'name']),
             'activeBranch' => $activeBranch->only(['id', 'name']),
             'branches' => $access,
-            'filters' => $filters,
+            'tab' => $tab,
+            'filters' => $filters + ['charge_status' => $chargeStatus],
+            'returnUrl' => ContextReturn::confirmation(
+                $request, $business->id, $access->pluck('id')->all(), 'supplier_payment', ['supplier_id' => $supplier->id],
+            ) ?? ContextReturn::resolve($request, [
+                route('supplier-payables.index', absolute: false) => 'supplier_payables.view',
+                route('supplier-payables.payments.index', absolute: false) => 'supplier_payables.view',
+                route('supplier-payables.reports.aging', absolute: false) => 'supplier_payables.reports',
+            ]),
+            'hasOpenCash' => CashRegister::currentOpenSession($business->id, branchId: $activeBranch->id) !== null,
             'summary' => [
                 'current_balance' => $this->balance($supplier),
                 ...$this->chargeTotals($business, $scope)->where('supplier_id', $supplier->id)->first()->getAttributes(),
@@ -104,8 +126,11 @@ class SupplierPayablesController extends Controller
                 ->latest('occurred_at')->latest('id')->paginate(15, pageName: 'charge_page')->withQueryString(),
             'payments' => $payments,
             'movements' => $this->statementMovements($business, $supplier, $branches, $filters)
+                ->when($tab === 'adjustments', fn ($query) => $query->whereIn('type', [
+                    SupplierPayableMovement::ADJUSTMENT, SupplierPayableMovement::ADJUSTMENT_REVERSAL,
+                ]))
                 ->withExists('reversal as is_reversed')
-                ->paginate(20, pageName: 'movement_page')->withQueryString(),
+                ->paginate(20, pageName: $tab === 'adjustments' ? 'adjustment_page' : 'movement_page')->withQueryString(),
             'paymentMethods' => CheckoutPaymentMethods::forOperation($business->country, 'supplier_payment'),
             'confirmationLinks' => $this->confirmationLinks($request, $business, $payments->getCollection()),
             'timezone' => tenantTimezone($business),
@@ -114,7 +139,7 @@ class SupplierPayablesController extends Controller
 
     public function purchase(Request $request, SupplierPayableCharge $charge): Response
     {
-        $business = $this->business();
+        $business = $this->business(readOnly: true);
         $branches = $this->historicalScope($request, $business, $this->visibleBranches($request, $business));
         $this->ensureOperation($business, $branches, $charge->business_id, $charge->branch_id);
         $charge->load(['purchase.items', 'branch:id,name', 'supplier:id,name', 'allocations' => fn ($query) => $query
@@ -124,6 +149,10 @@ class SupplierPayablesController extends Controller
         return Inertia::render('SupplierPayables/Purchase', [
             'charge' => $charge,
             'timezone' => tenantTimezone($business),
+            'returnUrl' => ContextReturn::resolve($request, [
+                route('supplier-payables.statement', $charge->supplier_id, absolute: false) => 'supplier_payables.view',
+                route('supplier-payables.payments.index', absolute: false) => 'supplier_payables.view',
+            ]),
         ]);
     }
 
@@ -199,7 +228,7 @@ class SupplierPayablesController extends Controller
 
     public function payments(Request $request): Response
     {
-        $business = $this->business();
+        $business = $this->business(readOnly: true);
         $access = $this->visibleBranches($request, $business);
         $scope = $this->historicalScope($request, $business, $access);
         $filters = $this->historyFilters($request, [
@@ -222,7 +251,7 @@ class SupplierPayablesController extends Controller
 
     public function aging(Request $request): Response
     {
-        $business = $this->business();
+        $business = $this->business(readOnly: true);
         $access = $this->visibleBranches($request, $business);
         $scope = $this->historicalScope($request, $business, $access);
         $filters = $this->agingFilters($request);
@@ -238,7 +267,7 @@ class SupplierPayablesController extends Controller
 
     public function printPayment(Request $request, SupplierPayment $payment): View
     {
-        $business = $this->business();
+        $business = $this->business(readOnly: true);
         $branches = $this->historicalScope($request, $business, $this->visibleBranches($request, $business));
         $this->ensureOperation($business, $branches, $payment->business_id, $payment->branch_id);
         $payment->load(['supplier:id,name', 'branch:id,name', 'createdBy:id,name',
@@ -246,18 +275,21 @@ class SupplierPayablesController extends Controller
                 ->with('charge.purchase:id,business_number'),
         ]);
 
+        $method = PaymentConfirmationService::canonicalMethod($payment->method);
+
         return view('supplier-payables.payment', [
             'business' => $business,
             'payment' => $payment,
             'logoUrl' => BusinessLogo::forPrint($business, $payment->branch),
             'method' => collect(CheckoutPaymentMethods::forOperation($business->country, 'supplier_payment'))
-                ->firstWhere('id', $payment->method)['label'] ?? $payment->method,
+                ->firstWhere('id', $method)['label'] ?? $payment->method,
+            'money' => $this->printAmount(...),
         ]);
     }
 
     public function printStatement(Request $request, Supplier $supplier): View
     {
-        $business = $this->business();
+        $business = $this->business(readOnly: true);
         $this->ensureSupplier($business, $supplier);
         $filters = $this->historyFilters($request);
         $branches = $this->filterBranches($this->historicalScope($request, $business, $this->visibleBranches($request, $business)), $filters);
@@ -271,12 +303,13 @@ class SupplierPayablesController extends Controller
             'balance' => $this->balance($supplier),
             'movements' => $query->limit(self::REPORT_LIMIT)->get(),
             'filters' => $filters,
+            'money' => $this->printAmount(...),
         ]);
     }
 
     public function statementCsv(Request $request, Supplier $supplier): StreamedResponse
     {
-        $business = $this->business();
+        $business = $this->business(readOnly: true);
         $this->ensureSupplier($business, $supplier);
         $filters = $this->historyFilters($request);
         $branches = $this->filterBranches($this->historicalScope($request, $business, $this->visibleBranches($request, $business)), $filters);
@@ -295,7 +328,7 @@ class SupplierPayablesController extends Controller
 
     public function paymentsCsv(Request $request): StreamedResponse
     {
-        $business = $this->business();
+        $business = $this->business(readOnly: true);
         $filters = $this->historyFilters($request, [
             'status' => ['nullable', Rule::in(['completed', 'cancelled'])],
             'search' => ['nullable', 'string', 'max:120'],
@@ -315,7 +348,7 @@ class SupplierPayablesController extends Controller
 
     public function agingCsv(Request $request): StreamedResponse
     {
-        $business = $this->business();
+        $business = $this->business(readOnly: true);
         $filters = $this->agingFilters($request);
         $branches = $this->filterBranches($this->historicalScope($request, $business, $this->visibleBranches($request, $business)), $filters);
 
@@ -325,10 +358,11 @@ class SupplierPayablesController extends Controller
         );
     }
 
-    private function business(): Business
+    private function business(bool $readOnly = false): Business
     {
         $business = Business::query()->findOrFail(currentBusinessId());
-        abort_if(! $this->payables->enabled($business->id), 403, 'Cuentas por pagar no está habilitado.');
+        $available = $readOnly ? $this->payables->readable($business->id) : $this->payables->enabled($business->id);
+        abort_unless($available, 403, 'Cuentas por pagar no está habilitado.');
 
         return $business;
     }
@@ -423,6 +457,15 @@ class SupplierPayablesController extends Controller
         return $this->inBranches(SupplierPayableCharge::query()->where('supplier_payable_charges.business_id', $business->id), $branches);
     }
 
+    private function filterSuppliers(Builder $query, Business $business, Collection $branches, string $search, string $table = 'suppliers'): Builder
+    {
+        $pattern = '%'.$search.'%';
+        $documents = $this->inBranches(Purchase::query()->where('purchases.business_id', $business->id), $branches)
+            ->whereColumn('purchases.supplier_id', $table.'.id')->where('purchases.supplier_invoice_number', 'ilike', $pattern);
+
+        return $query->where(fn ($supplier) => $supplier->where($table.'.name', 'ilike', $pattern)->orWhereExists($documents->selectRaw('1')));
+    }
+
     private function chargeTotals(Business $business, Collection $branches): Builder
     {
         $today = now(tenantTimezone($business));
@@ -446,7 +489,7 @@ class SupplierPayablesController extends Controller
                 $join->on('supplier.id', '=', 'supplier_payable_charges.supplier_id')
                     ->on('supplier.business_id', '=', 'supplier_payable_charges.business_id');
             })
-            ->when($search !== '', fn ($query) => $query->where('supplier.name', 'like', "%{$search}%"))
+            ->when($search !== '', fn ($query) => $this->filterSuppliers($query, $business, $branches, $search, 'supplier'))
             ->groupBy('supplier.id', 'supplier.name')->orderBy('supplier.name')->orderBy('supplier.id')
             ->selectRaw('supplier.id AS supplier_id, supplier.name AS supplier_name, SUM(outstanding) AS purchase_debt')
             ->selectRaw('SUM(CASE WHEN due_date IS NULL THEN outstanding ELSE 0 END) AS without_due_date')
@@ -460,7 +503,9 @@ class SupplierPayablesController extends Controller
     {
         $query = $this->inBranches(SupplierPayment::query()->where('business_id', $business->id), $branches)
             ->when(isset($filters['status']), fn ($query) => $query->where('status', $filters['status']))
-            ->when(isset($filters['search']), fn ($query) => $query->whereHas('supplier', fn ($supplier) => $supplier->where('name', 'like', '%'.$filters['search'].'%')))
+            ->when(isset($filters['search']), fn ($query) => $query->where(fn ($matches) => $matches
+                ->where('reference', 'ilike', '%'.$filters['search'].'%')
+                ->orWhereHas('supplier', fn ($supplier) => $this->filterSuppliers($supplier, $business, $branches, $filters['search']))))
             ->with(['supplier:id,name', 'branch:id,name', 'createdBy:id,name', 'allocations' => fn ($query) => $query
                 ->whereHas('charge', fn ($charge) => $this->inBranches($charge->where('business_id', $business->id), $branches))
                 ->with('charge.purchase:id,business_number'),
@@ -487,6 +532,13 @@ class SupplierPayablesController extends Controller
     {
         return (string) (SupplierPayableAccount::query()->where('business_id', $supplier->business_id)
             ->where('supplier_id', $supplier->id)->value('current_balance') ?? '0.00');
+    }
+
+    private function printAmount(string $value): string
+    {
+        [$integer, $fraction] = array_pad(explode('.', $value, 2), 2, '');
+
+        return preg_replace('/\B(?=(\d{3})+(?!\d))/', ',', $integer).'.'.str_pad(rtrim($fraction, '0'), 2, '0');
     }
 
     private function confirmationLinks(Request $request, Business $business, Collection $payments): array

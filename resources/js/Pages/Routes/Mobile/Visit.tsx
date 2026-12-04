@@ -169,6 +169,7 @@ export default function Visit({
     const [quantityMessages, setQuantityMessages] = useState<Record<number, string>>({});
     const [priceMessages, setPriceMessages] = useState<Record<number, string>>({});
     const [draftSyncing, setDraftSyncing] = useState(false);
+    const [returnNotice, setReturnNotice] = useState(false);
     const [draftSyncError, setDraftSyncError] = useState<string | null>(null);
     const [draftSyncRequiresReauthentication, setDraftSyncRequiresReauthentication] = useState(false);
     const [draftSyncCanRetry, setDraftSyncCanRetry] = useState(false);
@@ -781,7 +782,7 @@ export default function Visit({
 
     const catalogItemControls = (item: Item, index: number) => (
         <div className="space-y-1.5">
-            <div className="flex flex-wrap items-center gap-1">
+            <div className="grid gap-1 sm:grid-cols-2">
                 <label className="min-w-0 flex-1 text-xs font-semibold text-slate-600">
                     Cant.
                     <input
@@ -824,16 +825,27 @@ export default function Visit({
             <Head title={`Visita ${visit.customer.commercial_name || visit.customer.name}`} />
             <div className="mx-auto max-w-xl space-y-3 px-4 pb-32 pt-3 landscape:max-w-screen-2xl landscape:space-y-2 landscape:px-4 landscape:pb-20 landscape:pt-2">
                 {!routeCash.is_open && <div className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm font-semibold text-amber-900">No hay caja abierta para operar rutas y registrar comprobantes.</div>}
+                <nav aria-label="Navegación de la visita" className="sticky top-0 z-10 py-1">
+                    <Link
+                        href={route('routes.mobile.work-days.show', visit.route_work_day_id)}
+                        preserveState={false}
+                        preserveScroll={false}
+                        onClick={(event) => {
+                            if (form.processing || draftSyncing || draftSyncTimerRef.current !== null || draftSyncRetryRequiredRef.current) {
+                                event.preventDefault();
+                                setReturnNotice(true);
+                            }
+                        }}
+                        className="inline-flex min-h-11 min-w-11 items-center gap-2 rounded-xl border border-slate-300 bg-white px-3 text-sm font-semibold text-slate-900 shadow-sm hover:bg-slate-100"
+                    >
+                        <span aria-hidden="true">&#8592;</span> Volver a la jornada
+                    </Link>
+                    {returnNotice && (draftSyncing || draftSyncError || form.processing) && <p role="status" className="mt-1 rounded bg-white px-2 py-1 text-xs text-slate-700">
+                        Espera a que termine el guardado. Si la reserva falla, vuelve a intentarlo antes de regresar.
+                    </p>}
+                </nav>
                 <div className="min-w-0">
                     <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1.5">
-                        <Link
-                            href={route('routes.mobile.work-days.show', visit.route_work_day_id)}
-                            preserveState={false}
-                            preserveScroll={false}
-                            className="shrink-0 text-xs font-semibold text-orange-700"
-                        >
-                            ← Volver
-                        </Link>
                         <h1 className="min-w-0 flex-1 truncate text-lg font-semibold leading-6 text-slate-950 landscape:text-xl" title={visit.customer.commercial_name || visit.customer.name}>
                             {visit.customer.commercial_name || visit.customer.name}
                         </h1>
@@ -1142,35 +1154,9 @@ export default function Visit({
                         {searchLoading && <p role="status" className="mb-2 text-sm font-semibold text-orange-700">Buscando...</p>}
                         {!searchLoading && searchTouched && productResults.length === 0 && <p className="p-4 text-center text-sm text-slate-500">No se encontraron productos.</p>}
                         {!searchTouched && <p className="p-4 text-center text-sm text-slate-500">Busca un producto para mostrar sus existencias y precios.</p>}
-                        <div className="grid grid-cols-2 gap-2 landscape:hidden">
-                            {productResults.map((product) => {
-                                const index = form.data.items.findIndex((item) => item.product_id === product.id);
-                                const item = form.data.items[index];
-                                const unavailable = !allowNegativeStock && compareQuantities(product.available_stock, product.allow_decimal_quantity ? '0.0001' : '1') < 0;
-                                return (
-                                    <article key={product.id} className="min-w-0 rounded-xl border border-slate-200 bg-white p-2 shadow-sm">
-                                        <p className="truncate text-[11px] text-slate-500" title={product.code ?? ''}>{product.code || product.barcode || '-'}</p>
-                                        <h3 className="min-h-10 text-xs font-semibold leading-5 text-slate-950" title={product.name}>{product.name}</h3>
-                                        <p className="mt-1 text-[11px] leading-4 text-slate-600">Real: {product.stock} · Reservas: {product.reserved_stock} · Disponible: <strong>{product.available_stock}</strong></p>
-                                        {item ? (
-                                            <>
-                                                {catalogItemControls(item, index)}
-                                                <p className="mt-1 text-right text-xs font-bold text-slate-900">{formatCurrency(Number(item.quantity || 0) * item.unit_price)}</p>
-                                                <button type="button" onClick={() => setCartItems(form.data.items.filter((row) => row.product_id !== product.id), true)} className="mt-1 text-xs font-semibold text-red-600">Quitar</button>
-                                            </>
-                                        ) : (
-                                            <>
-                                                <p className="mt-2 text-xs font-semibold text-orange-700">Q {formatMoneyValue(product.sale_price)}</p>
-                                                <button type="button" disabled={unavailable} onClick={() => addProduct(product)} className="mt-2 w-full rounded-lg bg-orange-600 py-2 text-xs font-semibold text-white disabled:bg-slate-300">{unavailable ? 'Sin stock' : 'Añadir +'}</button>
-                                            </>
-                                        )}
-                                    </article>
-                                );
-                            })}
-                        </div>
-                        <div className="hidden overflow-x-auto rounded-xl border border-slate-200 bg-white landscape:block">
-                            <table className="w-full min-w-[700px] text-left text-xs">
-                                <thead className="sticky top-0 bg-slate-100 font-bold text-slate-700"><tr><th className="p-2">Código / Nombre</th><th className="p-2">Existencia</th><th className="w-52 p-2">Cantidad / Precio</th><th className="w-24 p-2 text-right">Subtotal</th><th className="w-20 p-2 text-center">Acción</th></tr></thead>
+                        <div className="max-w-full overflow-x-auto rounded-xl border border-slate-200 bg-white">
+                            <table className="w-full min-w-[450px] table-fixed text-left text-xs sm:min-w-[620px]">
+                                <thead className="sticky top-0 bg-slate-100 font-bold text-slate-700"><tr><th className="p-2">Código / Nombre</th><th className="w-[19%] p-2">Existencia</th><th className="w-[22%] p-2 sm:w-[25%]">Cantidad / Precio</th><th className="w-[16%] p-2 text-right">Subtotal</th><th className="w-[17%] p-2 text-center sm:w-[14%]">Acción</th></tr></thead>
                                 <tbody className="divide-y divide-slate-200">
                                     {productResults.map((product) => {
                                         const index = form.data.items.findIndex((item) => item.product_id === product.id);
@@ -1178,12 +1164,12 @@ export default function Visit({
                                         const unavailable = !allowNegativeStock && compareQuantities(product.available_stock, product.allow_decimal_quantity ? '0.0001' : '1') < 0;
                                         return (
                                             <tr key={product.id} className={item ? 'bg-orange-50/50' : ''}>
-                                                <td className="min-w-0 p-2 align-top"><p className="text-[11px] text-slate-500">{product.code || product.barcode || '-'}</p><p className="font-semibold text-slate-900">{product.name}</p></td>
+                                                <td className="min-w-0 p-2 align-top"><p className="text-[11px] text-slate-500">{product.code || product.barcode || '-'}</p><p className="break-words font-semibold leading-4 text-slate-900">{product.name}</p></td>
                                                 <td className="p-2 align-top"><p>Real: {product.stock}</p><p>Reservas: {product.reserved_stock}</p><p className="font-semibold">Disponible: {product.available_stock}</p></td>
                                                 <td className="p-2 align-top">{item ? catalogItemControls(item, index) : <p className="pt-4 font-semibold">Q {formatMoneyValue(product.sale_price)}</p>}</td>
                                                 <td className="p-2 text-right align-top font-semibold">{item ? formatCurrency(Number(item.quantity || 0) * item.unit_price) : '-'}</td>
                                                 <td className="p-2 text-center align-top">
-                                                    <button type="button" disabled={!item && unavailable} onClick={() => item ? setCartItems(form.data.items.filter((row) => row.product_id !== product.id), true) : addProduct(product)} className={`rounded-lg px-3 py-2 text-xs font-semibold text-white disabled:bg-slate-300 ${item ? 'bg-red-600' : 'bg-orange-600'}`}>{item ? 'Quitar' : 'Añadir +'}</button>
+                                                    <button type="button" disabled={!item && unavailable} onClick={() => item ? setCartItems(form.data.items.filter((row) => row.product_id !== product.id), true) : addProduct(product)} className={`min-h-11 min-w-11 rounded-lg px-2 text-xs font-semibold text-white disabled:bg-slate-500 ${item ? 'bg-red-600' : 'bg-orange-600'}`}>{item ? 'Quitar' : unavailable ? 'Sin stock' : 'Añadir +'}</button>
                                                 </td>
                                             </tr>
                                         );
@@ -1194,7 +1180,7 @@ export default function Visit({
                     </div>
                     <footer className="flex shrink-0 items-center justify-between gap-3 border-t border-slate-200 bg-white px-3 py-2 landscape:px-5">
                         <div className="min-w-0 text-xs text-slate-600">{form.data.items.length} productos · <strong className="text-sm text-slate-950">Q {total.toFixed(2)}</strong>{draftSyncing && <span className="ml-2 text-orange-700">Reservando…</span>}{draftSyncError && <p className="text-red-600">{draftSyncError}</p>}</div>
-                        <button type="button" onClick={closeCatalog} className="shrink-0 rounded-lg bg-slate-900 px-4 py-2 text-sm font-semibold text-white">Volver a la preventa</button>
+                        <button type="button" onClick={closeCatalog} className="min-h-11 shrink-0 rounded-lg bg-slate-900 px-4 py-2 text-sm font-semibold text-white">Volver a la preventa</button>
                     </footer>
                 </div>
             )}

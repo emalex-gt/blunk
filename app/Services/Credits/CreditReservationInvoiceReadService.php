@@ -121,10 +121,23 @@ final class CreditReservationInvoiceReadService
     private function monetaryState(CreditReceiptLine $line, array $snapshot): string
     {
         foreach ($line->invoices as $invoice) {
-            if ($invoice->subtotal_before_discount === null
+            $version = $invoice->commercial_contract_version ?? 1;
+            if (! in_array($version, [1, CreditReservationCommercialInvoice::VERSION], true)
+                || $invoice->subtotal_before_discount === null
                 || $invoice->line_discount_amount === null
                 || $invoice->general_discount_amount === null
                 || $invoice->total_after_discount === null) {
+                return 'incomplete';
+            }
+            if ($version === CreditReservationCommercialInvoice::VERSION
+                && ($invoice->amount !== $invoice->total_after_discount
+                    || ! CreditReservationCommercialInvoice::validDefinitiveTerms($version, $invoice->definitive_commercial, [
+                        'unit_price' => $line->unit_price,
+                        'gross' => $invoice->subtotal_before_discount,
+                        'line_discount' => $invoice->line_discount_amount,
+                        'general_discount' => $invoice->general_discount_amount,
+                        'net' => $invoice->total_after_discount,
+                    ], (string) $invoice->quantity))) {
                 return 'incomplete';
             }
         }
@@ -143,6 +156,7 @@ final class CreditReservationInvoiceReadService
 
     private function activeAssignments(CreditReceiptLine $line): array
     {
+        // The definitive terms never participate in the issued balance.
         return $line->invoices->map(fn ($invoice) => [
             'quantity' => (string) $invoice->quantity,
             'gross' => (string) $invoice->subtotal_before_discount,

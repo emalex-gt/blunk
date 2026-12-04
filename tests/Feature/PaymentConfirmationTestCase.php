@@ -61,8 +61,11 @@ abstract class PaymentConfirmationTestCase extends TestCase
 
     protected function configure(array $methods): void
     {
-        $this->put(route('payment-confirmations.settings.save'), ['enabled' => true, 'methods' => $methods])
-            ->assertRedirect()->assertSessionHasNoErrors();
+        TenantSetting::query()->where('business_id', currentBusinessId())->firstOrFail()->update([
+            'payment_confirmations_enabled' => true,
+            'payment_confirmation_methods' => collect($methods)
+                ->map(fn ($values) => array_map(PaymentConfirmationService::canonicalMethod(...), $values))->all(),
+        ]);
     }
 
     protected function sell(Product $product, string $key): void

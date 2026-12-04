@@ -265,6 +265,41 @@ class SupplierPayablesTest extends SupplierPayablesTestCase
             ->assertInertia(fn (Assert $page) => $page->where('movements.data.0.balance_after', null));
     }
 
+    public function test_supplier_navigation_filters_preserve_purchase_history_and_context(): void
+    {
+        [$business, $branch, , $product] = $this->tenant();
+        $this->enablePayables();
+        $supplier = $this->supplier($business, 'Proveedor con historial');
+        $this->supplier($business, 'Proveedor sin coincidencia');
+        $this->buy($supplier, $product, $branch, '20', 'documento-liquidado');
+        $this->supplierPay($supplier, '20', 'abono-documento-liquidado')->assertSessionHasNoErrors();
+        $openPurchase = $this->buy($supplier, $product, $branch, '40', 'documento-pendiente');
+
+        $this->get(route('supplier-payables.index', ['search' => 'DOCUMENTO-LIQUIDADO']))->assertOk()
+            ->assertInertia(fn (Assert $page) => $page->has('accounts.data', 1)->where('accounts.data.0.id', $supplier->id));
+
+        $statement = route('supplier-payables.statement', [
+            'supplier' => $supplier, 'tab' => 'charges', 'charge_status' => 'all', 'charge_page' => 1,
+        ], absolute: false);
+        $this->get($statement)->assertOk()->assertInertia(fn (Assert $page) => $page->where('tab', 'charges')
+            ->where('filters.charge_status', 'all')->has('charges.data', 2));
+        $this->get(route('supplier-payables.statement', $supplier))->assertOk()
+            ->assertInertia(fn (Assert $page) => $page->has('charges.data', 1)->where('charges.data.0.status', 'pending'));
+
+        $charge = SupplierPayableCharge::query()->where('purchase_id', $openPurchase->id)->sole();
+        $this->get(route('supplier-payables.charges.show', ['charge' => $charge, 'return_to' => $statement]))->assertOk()
+            ->assertInertia(fn (Assert $page) => $page->where('returnUrl', $statement));
+        $this->get(route('supplier-payables.charges.show', ['charge' => $charge, 'return_to' => '/sales']))->assertOk()
+            ->assertInertia(fn (Assert $page) => $page->where('returnUrl', null));
+
+        $this->enablePayables(false);
+        $this->get(route('supplier-payables.statement', ['supplier' => $supplier, 'tab' => 'payments']))->assertOk()
+            ->assertInertia(fn (Assert $page) => $page->where('tab', 'payments')->has('payments.data', 1));
+        $this->post(route('supplier-payables.payments.store', $supplier), [
+            'amount' => '10.00', 'payment_method' => 'transfer', 'idempotency_key' => 'blocked-disabled-supplier-payment',
+        ])->assertForbidden();
+    }
+
     public function test_historical_import_data_is_readable_without_recreating_financial_or_operational_effects(): void
     {
         [$business, $branch, $owner, $product] = $this->tenant();

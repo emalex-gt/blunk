@@ -81,35 +81,32 @@ class RoutePreparationBatchController extends Controller
 
     public function consolidated(Request $request, RoutePreparationBatch $batch, RoutePreparationDocuments $documents)
     {
-        $this->authorizeBatch($request, $batch);
-        $batch->update(['documents_generated_at' => now()]);
-
-        return Pdf::loadView('pdf.route-preparation-batches.consolidated', [
-            'batch' => $batch,
-            'document' => $documents->document($batch),
-        ])->setPaper('letter')->download("preparacion-lote-{$batch->id}-consolidado.pdf");
+        return $this->downloadDocument($request, $batch, $documents, 'consolidated', 'consolidado', 'letter');
     }
 
     public function receipts(Request $request, RoutePreparationBatch $batch, RoutePreparationDocuments $documents)
     {
-        $this->authorizeBatch($request, $batch);
-        $batch->update(['documents_generated_at' => now()]);
-
-        return Pdf::loadView('pdf.route-preparation-batches.receipts', [
-            'batch' => $batch,
-            'document' => $documents->document($batch),
-        ])->setPaper([0, 0, 612, 396])->download("preparacion-lote-{$batch->id}-recibos.pdf");
+        return $this->downloadDocument($request, $batch, $documents, 'receipts', 'recibos', [0, 0, 396, 612]);
     }
 
     public function products(Request $request, RoutePreparationBatch $batch, RoutePreparationDocuments $documents)
     {
-        $this->authorizeBatch($request, $batch);
-        $batch->update(['documents_generated_at' => now()]);
+        return $this->downloadDocument($request, $batch, $documents, 'products', 'productos', 'letter');
+    }
 
-        return Pdf::loadView('pdf.route-preparation-batches.products', [
+    private function downloadDocument(
+        Request $request, RoutePreparationBatch $batch, RoutePreparationDocuments $documents,
+        string $view, string $suffix, string|array $paper,
+    ): \Illuminate\Http\Response {
+        $this->authorizeBatch($request, $batch);
+
+        $response = Pdf::loadView('pdf.route-preparation-batches.'.$view, [
             'batch' => $batch,
             'document' => $documents->document($batch),
-        ])->setPaper('letter')->download("preparacion-lote-{$batch->id}-productos.pdf");
+        ])->setPaper($paper)->download("preparacion-lote-{$batch->id}-{$suffix}.pdf");
+        $batch->update(['documents_generated_at' => now()]);
+
+        return $response;
     }
 
     private function authorizeWorkDayPreparation(Request $request, RouteWorkDay $workDay): void

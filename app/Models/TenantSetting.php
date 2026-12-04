@@ -40,6 +40,7 @@ class TenantSetting extends Model
         'enable_credit_sales',
         'supplier_payables_enabled',
         'credit_statement_view',
+        'credit_notebook_colors',
         'manual_billing_control_enabled',
         'payment_confirmations_enabled',
         'defer_customer_check_payments',
@@ -55,6 +56,7 @@ class TenantSetting extends Model
     ];
 
     protected $casts = [
+        'credit_notebook_colors' => 'array',
         'use_product_images' => 'boolean',
         'use_branches' => 'boolean',
         'products_shared_across_branches' => 'boolean',

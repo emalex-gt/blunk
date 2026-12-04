@@ -4,11 +4,10 @@ namespace App\Http\Controllers;
 
 use App\Models\Business;
 use App\Models\PaymentConfirmation;
-use App\Models\TenantSetting;
-use App\Services\BranchAccessService;
 use App\Services\PaymentConfirmationService;
 use App\Services\SupplierPayablesService;
 use App\Support\BranchInventory;
+use App\Support\ContextReturn;
 use App\Support\Permissions;
 use Carbon\CarbonImmutable;
 use Illuminate\Database\Eloquent\Builder;
@@ -49,7 +48,7 @@ class PaymentConfirmationController extends Controller
         }
 
         return Inertia::render('PaymentConfirmations/Index', [
-            'records' => $query->with('customerPayment:id,business_id,branch_id,status,deferred_application,applied_at')
+            'records' => $query->with($this->details())
                 ->latest('registered_at')->latest('id')->paginate(30)->withQueryString()
                 ->through(fn ($record) => $this->row($record)),
             'filters' => $filters,
@@ -57,16 +56,21 @@ class PaymentConfirmationController extends Controller
             'summary' => $summary,
             'confirmed' => $confirmed,
             'methods' => $this->methods(),
+            'timezone' => tenantTimezone(),
         ]);
     }
 
     public function show(Request $request, int $confirmation)
     {
-        $record = $this->scope($request)->with(['history.actor:id,name', 'customerPayment:id,business_id,branch_id,status,deferred_application,applied_at'])
+        $record = $this->scope($request)->with(['history.actor:id,name', ...$this->details()])
             ->findOrFail($confirmation);
+        $return = $this->contextReturn($request, $record);
 
         return Inertia::render('PaymentConfirmations/Show', [
             'record' => $this->row($record),
+            'return_url' => $return,
+            'origin_context' => $this->detailPath($record, $return),
+            'timezone' => tenantTimezone(),
             'history' => $record->history->map(fn ($event) => [
                 'version' => $event->version, 'from_status' => $event->from_status, 'to_status' => $event->to_status,
                 'actor' => $event->actor?->name, 'occurred_at' => $event->occurred_at, 'occurred_on' => $event->occurred_on,
@@ -77,34 +81,47 @@ class PaymentConfirmationController extends Controller
 
     public function update(Request $request, PaymentConfirmationService $service, int $confirmation)
     {
-        $data = $request->validate([
-            'action' => ['required', Rule::in(['confirm', 'observe', 'reopen', 'reverse', 'reject'])],
-            'version' => ['required', 'integer', 'min:0'],
-            'reason' => ['required_if:action,observe,reopen,reverse,reject', 'nullable', 'string', 'max:2000'],
-        ]);
-        $permission = match ($data['action']) {
-            'confirm' => 'payment_confirmations.confirm',
-            'reverse' => 'payment_confirmations.reverse',
-            'reject' => Permissions::CREDITS_PAYMENTS_CANCEL,
-            default => 'payment_confirmations.observe',
-        };
-        abort_unless(Permissions::userHas($request->user(), $permission), 403);
         $scope = $this->scope($request);
-        abort_unless((clone $scope)->whereKey($confirmation)->exists(), 404);
-        $result = $service->transition($scope, $confirmation, $data['action'], $data['version'], $request->user()->id, $data['reason'] ?? null);
+        $record = (clone $scope)->findOrFail($confirmation);
+        $return = $this->contextReturn($request, $record);
+        $detail = $this->detailPath($record, $return);
+        try {
+            $data = $request->validate([
+                'action' => ['required', Rule::in(['confirm', 'observe', 'reopen', 'reverse', 'reject'])],
+                'version' => ['required', 'integer', 'min:0'],
+                'reason' => ['required_if:action,observe,reopen,reverse,reject', 'nullable', 'string', 'max:2000'],
+            ]);
+            $permission = match ($data['action']) {
+                'confirm' => 'payment_confirmations.confirm',
+                'reverse' => 'payment_confirmations.reverse',
+                'reject' => Permissions::CREDITS_PAYMENTS_CANCEL,
+                default => 'payment_confirmations.observe',
+            };
+            abort_unless(Permissions::userHas($request->user(), $permission), 403);
+            $result = $service->transition($scope, $confirmation, $data['action'], $data['version'], $request->user()->id, $data['reason'] ?? null);
+        } catch (ValidationException $exception) {
+            throw $exception->redirectTo($detail);
+        }
 
         return $result === 'rejected'
-            ? back()->withErrors(['confirmation' => 'La operación cambió o la transición no está permitida.'])
-            : back()->with('success', $result === 'updated' ? 'Control actualizado.' : 'El control ya tiene ese estado.');
+            ? redirect()->to($detail)->withErrors(['confirmation' => 'La operación cambió o la transición no está permitida.'])
+            : redirect()->to($return ?? $detail)
+                ->with('success', $result === 'updated' ? 'Control actualizado.' : 'El control ya tiene ese estado.');
     }
 
     public function bulk(Request $request, PaymentConfirmationService $service)
     {
-        $data = $request->validate([
-            'records' => ['required', 'array', 'min:1', 'max:100'],
-            'records.*.id' => ['required', 'integer', 'min:1', 'distinct'],
-            'records.*.version' => ['required', 'integer', 'min:0'],
-        ]);
+        $index = route('payment-confirmations.index', absolute: false);
+        $return = ContextReturn::resolve($request, [$index => 'payment_confirmations.view']) ?? $index;
+        try {
+            $data = $request->validate([
+                'records' => ['required', 'array', 'min:1', 'max:100'],
+                'records.*.id' => ['required', 'integer', 'min:1', 'distinct'],
+                'records.*.version' => ['required', 'integer', 'min:0'],
+            ]);
+        } catch (ValidationException $exception) {
+            throw $exception->redirectTo($return);
+        }
         $counts = ['updated' => 0, 'skipped' => 0, 'rejected' => 0];
         $failures = [];
         $scope = $this->scope($request);
@@ -118,7 +135,8 @@ class PaymentConfirmationController extends Controller
             $counts[$result]++;
         }
 
-        $response = back()->with('success', sprintf('%d confirmadas, %d omitidas, %d rechazadas.', ...array_values($counts)));
+        $response = redirect()->to($return)
+            ->with('success', sprintf('%d confirmadas, %d omitidas, %d rechazadas.', ...array_values($counts)));
 
         return $failures === [] ? $response : $response->withErrors(['confirmation' => implode(' ', $failures)]);
     }
@@ -148,54 +166,6 @@ class PaymentConfirmationController extends Controller
         }, 'confirmaciones.csv', ['Content-Type' => 'text/csv; charset=UTF-8']);
     }
 
-    public function settings()
-    {
-        $setting = TenantSetting::query()->where('business_id', currentBusinessId())->first();
-
-        return Inertia::render('PaymentConfirmations/Settings', [
-            'enabled' => (bool) $setting?->payment_confirmations_enabled,
-            'deferCustomerChecks' => (bool) $setting?->defer_customer_check_payments,
-            'selected' => $setting?->payment_confirmation_methods ?? (object) [],
-            'methods' => $this->methods(),
-        ]);
-    }
-
-    public function saveSettings(Request $request)
-    {
-        $catalog = $this->methods();
-        $rules = [
-            'enabled' => ['required', 'boolean'], 'methods' => ['present', 'array:'.implode(',', PaymentConfirmationService::TYPES)],
-            'defer_customer_check_payments' => ['sometimes', 'boolean'],
-        ];
-        foreach (array_keys($catalog) as $type) {
-            $rules["methods.$type"] = ['sometimes', 'array'];
-            $rules["methods.$type.*"] = ['required', 'string'];
-        }
-        $data = $request->validate($rules);
-        if (($data['defer_customer_check_payments'] ?? false)
-            && ! in_array('check', array_column($catalog['customer_payment'], 'id'), true)) {
-            throw ValidationException::withMessages(['defer_customer_check_payments' => 'El catálogo de abonos de esta empresa no admite cheques.']);
-        }
-        $methods = [];
-        foreach ($catalog as $type => $options) {
-            $selected = array_unique(array_map(PaymentConfirmationService::canonicalMethod(...), $data['methods'][$type] ?? []));
-            if (array_diff($selected, array_column($options, 'id'))) {
-                throw \Illuminate\Validation\ValidationException::withMessages(["methods.$type" => 'Método de pago inválido para esta operación.']);
-            }
-            $methods[$type] = array_values($selected);
-        }
-
-        $attributes = [
-            'payment_confirmations_enabled' => $data['enabled'], 'payment_confirmation_methods' => $methods,
-        ];
-        if (array_key_exists('defer_customer_check_payments', $data)) {
-            $attributes['defer_customer_check_payments'] = $data['defer_customer_check_payments'];
-        }
-        TenantSetting::query()->updateOrCreate(['business_id' => currentBusinessId()], $attributes);
-
-        return back()->with('success', 'Configuración guardada para operaciones nuevas.');
-    }
-
     private function methods(): array
     {
         $country = (string) Business::query()->whereKey(currentBusinessId())->value('country');
@@ -209,17 +179,12 @@ class PaymentConfirmationController extends Controller
 
     private function branches(Request $request)
     {
-        $business = currentBusinessId();
-
-        return BranchInventory::branchesEnabled($business)
-            ? app(BranchAccessService::class)->authorizedBranches($request->user(), $business)
-            : collect([BranchInventory::defaultBranch($business)]);
+        return app(PaymentConfirmationService::class)->branchesFor($request->user(), currentBusinessId());
     }
 
     private function scope(Request $request, $branches = null): Builder
     {
-        return PaymentConfirmation::query()->where('business_id', currentBusinessId())
-            ->whereIn('branch_id', ($branches ?? $this->branches($request))->pluck('id'));
+        return app(PaymentConfirmationService::class)->scopedRecords(currentBusinessId(), $branches ?? $this->branches($request));
     }
 
     private function filtered(Request $request): array
@@ -237,6 +202,10 @@ class PaymentConfirmationController extends Controller
             'confirmed_by' => ['nullable', 'integer'],
             'document_number' => ['nullable', 'string', 'max:255'],
             'reference' => ['nullable', 'string', 'max:255'],
+            'customer_name' => ['nullable', 'string', 'max:120'],
+            'supplier_name' => ['nullable', 'string', 'max:120'],
+            'registered_name' => ['nullable', 'string', 'max:120'],
+            'confirmed_name' => ['nullable', 'string', 'max:120'],
         ]);
         $branches = $this->branches($request);
         $query = $this->scope($request, $branches);
@@ -244,6 +213,15 @@ class PaymentConfirmationController extends Controller
             if (isset($filters[$key])) {
                 $value = $filters[$key];
                 $query->where($key, $key === 'payment_method' ? PaymentConfirmationService::canonicalMethod($value) : $value);
+            }
+        }
+        foreach (['customer_name' => 'customer', 'supplier_name' => 'supplier', 'registered_name' => 'registrar', 'confirmed_name' => 'confirmer'] as $key => $relation) {
+            if (filled($filters[$key] ?? null)) {
+                $search = '%'.$filters[$key].'%';
+                $query->whereHas($relation, fn (Builder $party) => $party
+                    ->where('business_id', currentBusinessId())
+                    ->where(fn (Builder $identity) => $identity->where('name', 'ilike', $search)
+                        ->when($relation === 'customer', fn (Builder $customer) => $customer->orWhere('doc_number', 'ilike', $search))));
             }
         }
         if (isset($filters['date_from'], $filters['date_to']) && $filters['date_from'] > $filters['date_to']) {
@@ -269,25 +247,96 @@ class PaymentConfirmationController extends Controller
             'sale' => ['sales.view', 'sales.show'],
             'purchase' => ['purchases.view', 'purchases.show'],
             'customer_payment' => ['credits.statement.view', 'credits.accounts.statement'],
-            'supplier_payment' => ['supplier_payables.view', 'supplier-payables.payments.print'],
+            'supplier_payment' => ['supplier_payables.view', 'supplier-payables.statement'],
         };
-        $original = $record->operation_type === 'customer_payment' ? $record->customer_id : $record->operation_id;
-        $payment = $record->operation_type === 'customer_payment' ? $record->customerPayment : null;
-        $deferred = $payment?->deferred_application && (int) $payment->business_id === (int) $record->business_id
+        $original = match ($record->operation_type) {
+            'supplier_payment' => $record->supplier_id,
+            'customer_payment' => $record->customer_id,
+            default => $record->operation_id,
+        };
+        $payment = match ($record->operation_type) {
+            'customer_payment' => $record->customerPayment,
+            'supplier_payment' => $record->supplierPayment,
+            default => null,
+        };
+        $samePaymentScope = $payment && (int) $payment->business_id === (int) $record->business_id
             && (int) $payment->branch_id === (int) $record->branch_id;
-        $canOpenOriginal = $original && Permissions::userHas(auth()->user(), $permission)
-            && ($record->operation_type !== 'supplier_payment' || $this->supplierPayablesEnabled($record->business_id));
+        $originalAvailable = match ($record->operation_type) {
+            'sale' => module_enabled('pos', $record->business_id),
+            'purchase' => module_enabled('purchases', $record->business_id),
+            'customer_payment' => module_enabled('credits', $record->business_id),
+            'supplier_payment' => $this->supplierPayablesReadable($record->business_id),
+        };
+        $canOpenOriginal = $original && $originalAvailable && Permissions::userHas(auth()->user(), $permission);
+        $originalUrl = $canOpenOriginal
+            ? route($route, $record->operation_type === 'supplier_payment' ? ['supplier' => $original, 'tab' => 'payments'] : $original)
+            : null;
 
         return $record->attributesToArray() + [
-            'financial_status' => $deferred ? $payment->status : null,
-            'applied_at' => $deferred ? $payment->applied_at : null,
-            'original_url' => $canOpenOriginal ? route($route, $original) : null,
+            'financial_status' => $samePaymentScope ? $payment->status : null,
+            'applied_at' => $samePaymentScope && $record->operation_type === 'customer_payment' ? $payment->applied_at : null,
+            'original_url' => $originalUrl,
+            'payment_url' => $samePaymentScope && $originalAvailable && $record->operation_type === 'customer_payment'
+                && (int) $record->branch_id === $this->activeBranchId($record->business_id)
+                && Permissions::userHas(auth()->user(), Permissions::CREDITS_PAYMENTS_VIEW)
+                    ? route('credits.payments.show', $payment->id) : null,
+            'customer_name' => $record->customer?->name,
+            'supplier_name' => $record->supplier?->name,
+            'registered_name' => $record->registrar?->name,
+            'confirmed_name' => $record->confirmer?->name,
         ];
     }
 
-    private function supplierPayablesEnabled(int $businessId): bool
+    private function details(): array
     {
-        return once(fn () => SupplierPayablesService::enabled($businessId));
+        $tenantParty = fn ($query) => $query->where('business_id', currentBusinessId())->select(['id', 'name']);
+
+        return [
+            'customerPayment:id,business_id,branch_id,status,deferred_application,applied_at',
+            'supplierPayment:id,business_id,branch_id,status',
+            'customer' => $tenantParty, 'supplier' => $tenantParty,
+            'registrar' => $tenantParty, 'confirmer' => $tenantParty,
+        ];
+    }
+
+    private function contextReturn(Request $request, PaymentConfirmation $record): ?string
+    {
+        $destinations = [route('payment-confirmations.index', absolute: false) => 'payment_confirmations.view'];
+        if ($record->operation_type === 'supplier_payment' && $record->supplier_id && $this->supplierPayablesReadable($record->business_id)) {
+            $destinations[route('supplier-payables.statement', $record->supplier_id, false)] = 'supplier_payables.view';
+            $destinations[route('supplier-payables.payments.index', absolute: false)] = 'supplier_payables.view';
+        }
+        if (in_array($record->operation_type, ['sale', 'customer_payment'], true)
+            && $record->customer_id && module_enabled('credits', $record->business_id)) {
+            $destinations[route('credits.accounts.statement', $record->customer_id, false)] = Permissions::CREDITS_STATEMENT_VIEW;
+        }
+        if ($record->operation_type === 'customer_payment' && module_enabled('credits', $record->business_id)) {
+            $destinations[route('credits.payments.show', $record->operation_id, false)] = Permissions::CREDITS_PAYMENTS_VIEW;
+            $destinations[route('credits.payments.index', absolute: false)] = Permissions::CREDITS_PAYMENTS_VIEW;
+        }
+        if ($record->operation_type === 'sale' || $record->operation_type === 'purchase') {
+            $type = $record->operation_type.'s';
+            $destinations[route($type.'.show', $record->operation_id, false)] = $type.'.view';
+        }
+
+        return ContextReturn::resolve($request, $destinations);
+    }
+
+    private function detailPath(PaymentConfirmation $record, ?string $return): string
+    {
+        return route('payment-confirmations.show', array_filter([
+            'confirmation' => $record->id, 'return_to' => $return,
+        ]), false);
+    }
+
+    private function supplierPayablesReadable(int $businessId): bool
+    {
+        return once(fn () => SupplierPayablesService::readable($businessId));
+    }
+
+    private function activeBranchId(int $businessId): int
+    {
+        return once(fn () => (int) BranchInventory::activeBranch($businessId)->id);
     }
 
     private function days(array $period): array

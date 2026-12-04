@@ -172,6 +172,57 @@ class CreditReservationConcurrencyTest extends TestCase
         $this->assertDatabaseHas('product_branch_stocks', ['product_id' => $product->id, 'stock' => '1.0000']);
     }
 
+    public function test_concurrent_v2_checkouts_cannot_consume_the_same_reservation_twice(): void
+    {
+        config(['credit-reservations.commercial_invoice_v2' => true]);
+        [$business, $owner, $product, $customer] = $this->tenant(reserve: true);
+        $business->tenantSetting()->update(['allow_manual_price' => true]);
+        $this->reserve($owner, $product, $customer, 'v2-concurrent-reservation', 4)->assertSessionHasNoErrors();
+        $line = CreditReceiptLine::query()->sole();
+
+        $checkout = function (string $key, int $quantity, string $price, string $total) use ($owner, $customer, $product, $line): array {
+            $payload = [
+                'idempotency_key' => $key, 'document_type' => 'receipt', 'reservation_invoice_version' => 2,
+                'customer' => $this->identity($customer),
+                'items' => [[
+                    'product_id' => $product->id, 'quantity' => $quantity, 'credit_line_id' => $line->id,
+                    'reservation_commercial' => ['unit_price' => $price],
+                ]],
+                'payments' => [['method' => 'cash', 'amount' => $total]],
+            ];
+            $payload['reservation_preview_fingerprint'] = $this->actingAs($owner)->postJson(route('credits.invoice-preview'), [
+                'reservation_invoice_version' => 2, 'customer_id' => $customer->id, 'items' => $payload['items'],
+            ])->assertOk()->json('data.fingerprint');
+
+            return $payload;
+        };
+        $winningPayload = $checkout('v2-concurrent-winner', 3, '9.00', '27.00');
+        $competingPayload = $checkout('v2-concurrent-contender', 2, '11.00', '22.00');
+        $winner = fn () => $this->actingAs($owner)->postJson(route('sales.store'), $winningPayload);
+        $contender = fn () => $this->actingAs($owner)->postJson(route('sales.store'), $competingPayload);
+
+        DB::transaction(function () use ($winner, $contender) {
+            $winner()->assertRedirect()->assertSessionHasNoErrors();
+            $this->expectLockTimeout($contender, 'tenant_settings', '/\bfor update\b/i');
+        });
+
+        $this->onContender($contender)->assertUnprocessable()
+            ->assertJsonValidationErrors(['items' => 'La cantidad supera lo pendiente en la reserva.']);
+        $this->onContender($winner)->assertRedirect()->assertSessionHasNoErrors();
+
+        $sale = Sale::query()->sole();
+        $allocation = CreditReceiptLineInvoice::query()->sole();
+        $this->assertSame('27.00', $sale->total);
+        $this->assertSame('27.00', $sale->payments()->sole()->amount);
+        $this->assertSame('9.00', $sale->items()->sole()->unit_price);
+        $this->assertSame('3.0000', $allocation->quantity);
+        $this->assertSame('30.00', $allocation->amount);
+        $this->assertSame('27.00', $allocation->definitive_commercial['net']);
+        $this->assertSame('1.0000', $line->fresh()->qty_pending);
+        $this->assertSame('1.0000', $line->fresh()->qty_reserved);
+        $this->assertSame('10.00', $line->fresh()->pending_total);
+    }
+
     public function test_deactivation_waits_for_invoicing_and_releases_only_the_remainder(): void
     {
         [$business, $owner, $product, $customer] = $this->tenant(reserve: true);

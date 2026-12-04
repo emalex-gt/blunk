@@ -405,6 +405,9 @@ class PurchaseController extends Controller
             : null;
 
         return Inertia::render('Purchases/Show', [
+            'return_to' => \App\Support\ContextReturn::confirmation(
+                $request, $purchase->business_id, [$purchase->branch_id], 'purchase', ['operation_id' => $purchase->id],
+            ),
             'paymentConfirmations' => app(\App\Services\PaymentConfirmationService::class)
                 ->documentLinks('purchase', $purchase->business_id, $purchase->branch_id, [$purchase->id])[$purchase->id] ?? [],
             'payable' => $payable,

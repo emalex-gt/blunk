@@ -79,7 +79,17 @@ class ManualBillingConcurrencyTest extends TestCase
 
     public function test_concurrent_reversals_with_distinct_keys_make_only_one_compensation(): void
     {
-        [, , $winner, $contender, $product, $stock] = $this->tenant();
+        [$business, $branch, $winner, $contender, $product, $stock] = $this->tenant();
+        DB::table('manual_billing_inventory_openings')->insert([
+            'business_id' => $business->id,
+            'branch_id' => $branch->id,
+            'product_id' => $product->id,
+            'quantity' => '7.0000',
+            'effective_at' => now()->subDay(),
+            'reason' => 'Apertura para prueba de concurrencia',
+            'created_by' => $winner->id,
+            'created_at' => now(),
+        ]);
         $this->actingAs($winner)->postJson(route('manual-billing.adjust'), [
             'product_id' => $product->id,
             'quantity' => '3.1250',
@@ -137,6 +147,25 @@ class ManualBillingConcurrencyTest extends TestCase
         $this->travel(1)->minutes();
         $this->actingAs($winner)->postJson($url, $first)->assertRedirect();
         $this->assertSame($attributes, $control->refresh()->getAttributes());
+    }
+
+    public function test_concurrent_web_openings_wait_and_cannot_overwrite_the_first_opening(): void
+    {
+        [, $branch, $winner, $contender, $product, $stock] = $this->tenant();
+        $url = route('manual-billing.inventory.open');
+        $first = ['product_id' => $product->id, 'quantity' => '4.1250', 'reason' => 'Conteo del responsable'];
+        $second = fn () => $this->actingAs($contender)->postJson($url, array_replace($first, ['quantity' => '7.0000']));
+        DB::transaction(function () use ($url, $first, $winner, $second): void {
+            $this->actingAs($winner)->postJson($url, $first)->assertRedirect();
+            $this->expectLockTimeout($second, 'branches');
+        });
+
+        $this->onContender($second)->assertUnprocessable()->assertJsonValidationErrors('product_id');
+        $this->assertDatabaseHas('manual_billing_inventory_openings', [
+            'branch_id' => $branch->id, 'product_id' => $product->id, 'quantity' => '4.1250', 'created_by' => $winner->id,
+        ]);
+        $this->assertDatabaseCount('manual_billing_inventory_openings', 1);
+        $this->assertSame('7.0000', $stock->fresh()->stock);
     }
 
     public function test_resolution_waits_for_a_sale_cancellation_then_keeps_the_control_cancelled(): void

@@ -14,14 +14,15 @@ class RoutePreparationDocumentSnapshot
     public function capture(RoutePreparationBatch $batch, CarbonInterface $preparedAt): array
     {
         $batch->load([
-            'business:id,name,phone,email',
+            'business:id,name,phone,email,country,currency',
             'branch:id,name,address,phone',
             'zone:id,name',
             'workDay:id,work_date,seller_id',
             'workDay.seller:id,name',
             'preparedBy:id,name',
             'preSales' => fn ($query) => $query->orderBy('pre_sale_id'),
-            'preSales.preSale.customer:id,name,commercial_name,contact_name,phone,address',
+            'preSales.preSale.customer:id,name,commercial_name,contact_name,phone,address,address_reference,municipality,department',
+            'preSales.preSale.visit:id,visit_order',
             'preSales.preSale.seller:id,name',
             'preSales.preSale.items.product.brand',
         ]);
@@ -30,7 +31,7 @@ class RoutePreparationDocumentSnapshot
             'version' => self::VERSION,
             'batch' => [
                 'id' => (int) $batch->id,
-                'business' => $this->person($batch->business, ['phone', 'email']),
+                'business' => $this->person($batch->business, ['phone', 'email', 'country', 'currency']),
                 'branch' => $this->person($batch->branch, ['address', 'phone']),
                 'zone' => $this->person($batch->zone),
                 'work_day' => ['id' => (int) $batch->route_work_day_id, 'work_date' => $batch->workDay?->work_date?->toDateString()],
@@ -52,8 +53,10 @@ class RoutePreparationDocumentSnapshot
         return [
             'pre_sale_id' => (int) $entry->pre_sale_id,
             'work_day_id' => (int) $batch->route_work_day_id,
-            'customer' => $this->person($preSale?->customer, ['commercial_name', 'contact_name', 'phone', 'address']),
+            'customer' => $this->person($preSale?->customer, ['commercial_name', 'contact_name', 'phone', 'address', 'address_reference', 'municipality', 'department']),
             'seller' => $this->person($preSale?->seller ?? $batch->workDay?->seller),
+            'visit_order' => $preSale?->visit?->visit_order,
+            'ordered_at' => $preSale?->submitted_at?->toIso8601String(),
             'notes' => $preSale?->notes,
             'total_items' => (int) $entry->total_items,
             'total_amount' => $this->decimal($entry->total_amount, 2),
@@ -73,6 +76,7 @@ class RoutePreparationDocumentSnapshot
         $discounted = $quantity === '0.0000' ? '0' : bcmul(bcdiv($discount, $quantity, 6), $prepared, 6);
 
         return [
+            'pre_sale_item_id' => (int) $item->id,
             'product' => [
                 'id' => (int) $item->product_id,
                 'code' => $item->product?->code,

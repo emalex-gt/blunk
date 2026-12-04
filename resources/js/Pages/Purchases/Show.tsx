@@ -38,12 +38,13 @@ type Purchase = {
 
 const payableStatuses: Record<string, string> = { pending: 'Pendiente', partial: 'Parcial', paid: 'Pagada', cancelled: 'Anulada' };
 
-export default function Show({ purchase, canCancel, paymentConfirmations, payable, payableUrl }: {
+export default function Show({ purchase, canCancel, paymentConfirmations, payable, payableUrl, return_to }: {
     purchase: Purchase;
     canCancel: boolean;
     paymentConfirmations?: ConfirmationRows;
     payable?: { status: string; outstanding: string; due_date: string | null } | null;
     payableUrl?: string | null;
+    return_to?: string | null;
 }) {
     const business = usePage().props.business as { country?: string | null } | null;
     const country = business?.country ?? 'GT';
@@ -81,10 +82,10 @@ export default function Show({ purchase, canCancel, paymentConfirmations, payabl
                             </button>
                         )}
                         <Link
-                            href={route('purchases.index')}
+                            href={return_to ?? route('purchases.index')}
                             className="rounded-xl border border-slate-300 bg-white px-4 py-2 text-sm font-semibold text-slate-700 shadow-sm hover:bg-slate-50"
                         >
-                            Volver
+                            {return_to ? 'Volver a la confirmación' : 'Volver'}
                         </Link>
                     </div>
                 </div>
