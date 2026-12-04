@@ -1808,10 +1808,13 @@ class SaleController extends Controller
     public function cancel(Request $request, Sale $sale): RedirectResponse
     {
         $this->ensureSaleBelongsToCurrentBusiness($sale);
-        $this->authorizeSaleBranch($request, $sale);
         abort_unless($this->userCanCancelSale($request, $sale), 403);
 
         $sale->loadMissing(['business', 'electronicDocument.cancellationRequest', 'fiscalDocumentIntent']);
+        $cancellationRequest = $sale->electronicDocument?->cancellationRequest;
+        if (! $request->user()->is_super_admin || (! $cancellationRequest && ! $this->hasCertifiedGuatemalaFelDocument($sale))) {
+            $this->authorizeSaleBranch($request, $sale);
+        }
         $fiscalStatus = $sale->fiscalDocumentIntent?->status
             ?: $sale->certification_status
             ?: $sale->electronicDocument?->status;
@@ -1827,21 +1830,22 @@ class SaleController extends Controller
         ]);
 
         $businessId = currentBusinessId();
-        $branchId = (int) ($sale->branch_id ?: BranchInventory::defaultBranch($businessId)->id);
-        $cancellationRequest = $sale->electronicDocument?->cancellationRequest;
-
         if (! $cancellationRequest && $this->hasCertifiedGuatemalaFelDocument($sale)) {
             $this->assertGuatemalaFelCancellationIsSafe($sale);
 
-            $cancellationRequest = app(FelCancellationRequestService::class)->request(
-                $sale->electronicDocument,
-                $data['reason'],
-                $request->user()->id,
-            );
+            try {
+                $cancellationRequest = app(FelCancellationRequestService::class)->request(
+                    $sale->electronicDocument,
+                    $data['reason'],
+                    $request->user()->id,
+                );
+            } catch (FelException $exception) {
+                throw ValidationException::withMessages(['sale' => $exception->getMessage()]);
+            }
         }
 
         if ($cancellationRequest) {
-            if ($cancellationRequest->status !== FelCancellationRequest::CONFIRMED) {
+            if (! $cancellationRequest->canFinalizeLocally()) {
                 $message = match ($cancellationRequest->status) {
                     FelCancellationRequest::REJECTED => 'Digifact rechazó la anulación fiscal. La venta continúa sin cambios.',
                     FelCancellationRequest::UNKNOWN => 'No se pudo confirmar la anulación fiscal. La venta continúa sin cambios hasta resolver la incidencia.',
@@ -1855,13 +1859,8 @@ class SaleController extends Controller
             }
 
             try {
-                $this->finalizeConfirmedFelCancellation(
-                    $request,
-                    $sale,
-                    $cancellationRequest,
-                    $businessId,
-                    $branchId,
-                    $data['idempotency_key'],
+                app(FelCancellationFinalizer::class)->finalize(
+                    $cancellationRequest, $request->user(), $businessId, $data['idempotency_key'],
                 );
             } catch (FelException $exception) {
                 throw ValidationException::withMessages([
@@ -1872,6 +1871,7 @@ class SaleController extends Controller
             return redirect()->route('sales.show', $sale)->with('success', 'Venta anulada correctamente.');
         }
 
+        $branchId = (int) ($sale->branch_id ?: BranchInventory::defaultBranch($businessId)->id);
         $this->assertGuatemalaFelCancellationIsSafe($sale);
 
         app(IdempotencyService::class)->run(
@@ -4261,46 +4261,6 @@ class SaleController extends Controller
     {
         return strtoupper((string) $sale->business?->country) === 'GT'
             && $sale->electronicDocument?->status === 'certified';
-    }
-
-    private function finalizeConfirmedFelCancellation(
-        Request $request,
-        Sale $sale,
-        FelCancellationRequest $cancellationRequest,
-        int $businessId,
-        int $branchId,
-        string $idempotencyKey,
-    ): void {
-        app(IdempotencyService::class)->run(
-            $businessId,
-            $branchId,
-            $request->user()->id,
-            'sale_cancel',
-            $idempotencyKey,
-            [
-                'business_id' => $businessId,
-                'branch_id' => $branchId,
-                'user_id' => $request->user()->id,
-                'operation_type' => 'sale_cancel_finalization',
-                'sale_id' => $sale->id,
-                'fel_cancellation_request_id' => $cancellationRequest->id,
-                'reason' => $cancellationRequest->reason,
-            ],
-            function () use ($cancellationRequest, $request, $businessId) {
-                $finalized = app(FelCancellationFinalizer::class)->finalize(
-                    $cancellationRequest,
-                    $request->user(),
-                    $businessId,
-                );
-
-                return [
-                    'result_id' => $finalized->id,
-                    'response_payload' => ['sale_id' => $finalized->id],
-                ];
-            },
-            'sale',
-            beforeClaim: fn () => Credits::lockSaleInventoryConfiguration($businessId, (int) $sale->id),
-        );
     }
 
     private function userCanCancelSale(Request $request, Sale $sale): bool

@@ -13,10 +13,10 @@ use Illuminate\Validation\ValidationException;
 class SaleStockCancellationService
 {
     /** The caller owns the transaction and holds the Sale lock. */
-    public function restore(Sale $sale, User $actor, bool $requireCompleteReturn = false, array $context = []): void
+    public function restore(Sale $sale, User $actor, bool $requireCompleteReturn = false, array $context = [], ?int $branchId = null): void
     {
         $businessId = (int) $sale->business_id;
-        $branchId = (int) ($sale->branch_id ?: BranchInventory::defaultBranch($businessId)->id);
+        $branchId ??= (int) ($sale->branch_id ?: BranchInventory::defaultBranch($businessId)->id);
         $note = stockMovementNote('sale_cancel', $sale->business_number ?: $sale->id);
 
         if ($requireCompleteReturn && StockMovement::query()

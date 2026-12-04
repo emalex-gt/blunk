@@ -545,7 +545,7 @@ class DigifactInvoiceService
      * local persistence side effects; FelCancellationRequestService owns the
      * durable state transitions around the provider call.
      */
-    public function sendCancellation(ElectronicDocument $document, array $payload): array
+    public function sendCancellation(ElectronicDocument $document, array $payload, ?array &$diagnostics = null): array
     {
         $document->loadMissing(['business', 'sale']);
         $business = $document->business;
@@ -558,7 +558,7 @@ class DigifactInvoiceService
             'environment' => $settings->environment,
         ]);
 
-        $response = DigifactClient::forBusiness($business)->cancel($payload);
+        $response = DigifactClient::forBusiness($business)->cancel($payload, $diagnostics);
         $this->assertCancellationConfirmed($document, $response);
 
         Log::info('Digifact cancellation confirmed', [
@@ -572,9 +572,7 @@ class DigifactInvoiceService
 
     private function assertCancellationConfirmed(ElectronicDocument $document, array $response): void
     {
-        $authorization = trim((string) ($response['Autorizacion'] ?? $response['autorizacion'] ?? ''));
-
-        if ($authorization === '' || ! hash_equals(strtoupper((string) $document->uuid), strtoupper($authorization))) {
+        if (! DigifactCancellationResponse::confirms($response, (string) $document->uuid)) {
             throw new FelException(
                 'Digifact no confirmó la anulación para el UUID solicitado.',
                 responsePayload: $response,

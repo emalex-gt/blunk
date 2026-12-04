@@ -112,6 +112,11 @@ Route::middleware(['auth', 'super.admin'])
         Route::get('/system/monitor', [SuperAdminOperationalMonitorController::class, 'index'])->name('system.monitor.index');
         Route::post('/system/monitor/{incident}/acknowledge', [SuperAdminOperationalMonitorController::class, 'acknowledge'])->name('system.monitor.acknowledge');
         Route::get('/fel-incidents', [SuperAdminFelIncidentController::class, 'index'])->name('fel-incidents.index');
+        Route::post('/fel-incidents/cancellations/{cancellation}/evidence', [SuperAdminFelIncidentController::class, 'recordCancellationEvidence'])->name('fel-incidents.cancellations.evidence');
+        Route::get('/fel-incidents/cancellations/{cancellation}/evidence/{event}/document', [SuperAdminFelIncidentController::class, 'downloadCancellationEvidence'])->whereNumber('event')->name('fel-incidents.cancellations.evidence.document');
+        Route::post('/fel-incidents/cancellations/{cancellation}/approve', [SuperAdminFelIncidentController::class, 'approveCancellationEvidence'])->name('fel-incidents.cancellations.approve');
+        Route::post('/fel-incidents/cancellations/{cancellation}/retry', [SuperAdminFelIncidentController::class, 'retryCancellation'])->name('fel-incidents.cancellations.retry');
+        Route::post('/fel-incidents/cancellations/{cancellation}/finalize', [SuperAdminFelIncidentController::class, 'finalizeCancellation'])->name('fel-incidents.cancellations.finalize');
         Route::post('/fel-incidents/intents/{intent}/reconcile', [SuperAdminFelIncidentController::class, 'reconcileIntent'])->name('fel-incidents.intents.reconcile');
         Route::post('/fel-incidents/intents/{intent}/retry', [SuperAdminFelIncidentController::class, 'retryIntent'])->name('fel-incidents.intents.retry');
         Route::post('/fel-incidents/intents/{intent}/finalize', [SuperAdminFelIncidentController::class, 'finalizeIntent'])->name('fel-incidents.intents.finalize');

@@ -562,8 +562,11 @@ class DigifactClient
         return $payload;
     }
 
-    public function cancel(array $payload): array
+    public function cancel(array $payload, ?array &$diagnostics = null): array
     {
+        if (! config('digifact.cancel_invoice_enabled')) {
+            throw new FelException('El envío de anulaciones FEL está desactivado.');
+        }
         $this->ensureReadyForCalls();
 
         Log::info('Digifact cancellation request sent', [
@@ -574,7 +577,7 @@ class DigifactClient
             'method' => 'POST',
         ]);
 
-        return $this->postCancellation($payload);
+        return $this->postCancellation($payload, $diagnostics);
     }
 
     public function getDocument(ElectronicDocument|Sale $document, string $format): array|string
@@ -812,24 +815,39 @@ class DigifactClient
 
     /**
      * CancelFelGT has a distinct REST contract. A transport-successful response
-     * is not a fiscal confirmation unless it explicitly includes Codigo = 1.
+     * requires the invoice service to match the response to the requested DTE.
      */
-    private function postCancellation(array $payload): array
+    private function postCancellation(array $payload, ?array &$diagnostics): array
     {
         $started = microtime(true);
         $endpoint = $this->endpoint('cancel_invoice');
         $url = $this->buildUrl($endpoint);
         $timeout = (int) config('digifact.certification_timeout', 20);
-        $response = $this->authorizedRequest($timeout)->post($url, $payload);
+        $authorization = $this->authorizedRequest($timeout);
+        $diagnostics = ['posts' => [['number' => 1, 'http_status' => null]]];
+        $response = $authorization->post($url, $payload);
+        $diagnostics['posts'][0]['http_status'] = $diagnostics['http_status'] = $response->status();
 
         if ($response->status() === 401) {
+            $body = $this->decodedResponse($response, false);
+            if (is_array($body) && (DigifactCancellationResponse::hasAlreadyCancelledSignal($body)
+                || array_intersect(['codigo', 'autorizacion', 'uuid'], array_map('strtolower', array_keys($body))))) {
+                throw new FelException('La respuesta de autenticación contiene datos fiscales contradictorios.', responsePayload: $body);
+            }
             $this->settings->forceFill(['token' => null, 'token_expires_at' => null])->save();
-            $response = $this->authorizedRequest($timeout)->post($url, $payload);
+            $authorization = $this->authorizedRequest($timeout);
+            if (! config('digifact.cancel_invoice_enabled')) {
+                throw new FelException('El envío de anulaciones FEL está desactivado.');
+            }
+            $diagnostics['posts'][] = ['number' => 2, 'http_status' => null, 'after' => 'http_401'];
+            $response = $authorization->post($url, $payload);
+            $diagnostics['posts'][1]['http_status'] = $diagnostics['http_status'] = $response->status();
         }
 
         $cancellationMs = $this->recordTiming('cancellation_ms', $started);
         $this->timings['cancellation_http_status'] = $response->status();
         $decoded = $this->decodedResponse($response, false);
+        $diagnostics['invalid_response'] = ! is_array($decoded);
 
         Log::info('Digifact cancellation response received', [
             'business_id' => $this->business->id,
@@ -837,11 +855,15 @@ class DigifactClient
             'http_status' => $response->status(),
             'token_source' => $this->lastTokenSource(),
             'cancellation_ms' => $cancellationMs,
-            'parsed_json' => $this->safeLogPayload($decoded),
+            'parsed_json' => is_array($decoded) ? \App\Services\Fel\FelCancellationDiagnostics::sanitize($decoded) : null,
         ]);
 
         if (! $response->successful()) {
-            if (is_array($decoded) && $this->hasExplicitCancellationRejection($decoded)) {
+            if (is_array($decoded) && DigifactCancellationResponse::hasAlreadyCancelledSignal($decoded)) {
+                throw new FelException('Digifact informa que el documento ya está anulado. Se requiere verificar su identidad fiscal para completar la conciliación.', responsePayload: $decoded);
+            }
+            if (DigifactCancellationResponse::isRejectionHttpStatus($response->status())
+                && is_array($decoded) && $this->hasExplicitCancellationRejection($decoded)) {
                 throw new FelProviderRejectedException(
                     $this->readableErrorFromArray($decoded) ?: 'Digifact rechazó la anulación.',
                     responsePayload: $decoded,
@@ -860,12 +882,19 @@ class DigifactClient
             throw new FelException('Digifact devolvió una respuesta de anulación no válida.');
         }
 
-        if (! array_key_exists('Codigo', $data) && ! array_key_exists('codigo', $data)) {
+        $code = DigifactCancellationResponse::code($data);
+        if ($code === null) {
             throw new FelException('Digifact no confirmó explícitamente la anulación.', responsePayload: $data);
         }
 
-        if (! $this->hasExplicitCancellationRejection($data)
-            && (string) ($data['Codigo'] ?? $data['codigo']) === '1') {
+        if (DigifactCancellationResponse::hasAlreadyCancelledSignal($data)) {
+            if (! DigifactCancellationResponse::confirms($data, (string) ($payload['Autorizacion'] ?? ''))) {
+                throw new FelException('El aviso de documento previamente anulado no identifica inequívocamente este DTE.', responsePayload: $data);
+            }
+
+            return $data;
+        }
+        if ($code === '1') {
             return $data;
         }
 
@@ -877,11 +906,9 @@ class DigifactClient
 
     private function hasExplicitCancellationRejection(array $payload): bool
     {
-        if (! array_key_exists('Codigo', $payload) && ! array_key_exists('codigo', $payload)) {
-            return false;
-        }
+        $code = DigifactCancellationResponse::code($payload);
 
-        return (string) ($payload['Codigo'] ?? $payload['codigo']) !== '1';
+        return $code !== null && $code !== '1';
     }
 
     private function authorizedRequest(int $timeout = 10)

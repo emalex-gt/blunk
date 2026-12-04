@@ -29,4 +29,5 @@ return [
     // Keep live FEL cancellations disabled until the CancelFelGT contract has
     // been validated against the configured TEST tenant.
     'cancel_invoice_enabled' => env('DIGIFACT_CANCEL_INVOICE_ENABLED', false),
+    'cancel_invoice_require_second_admin' => env('DIGIFACT_CANCEL_INVOICE_REQUIRE_SECOND_ADMIN', false),
 ];

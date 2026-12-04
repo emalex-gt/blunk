@@ -1,0 +1,19 @@
+{
+    "Codigo": 9019,
+    "Mensaje": "Verifique que el documento a anular existe y se encuentre en el rango de fechas aceptado por SAT para su anulación",
+    "AcuseReciboSAT": "",
+    "CodigosSAT": "",
+    "ResponseDATA1": "****** Mensaje ******\nError en Anulacion, según especificaciones de la LEY DEL IVA, para aplicar ANULACIONES: DocumentoYaCancelado\n\nDescripción: Verifique que el documento a anular existe y se encuentre en el rango de fechas aceptado por SAT para su anulación\nSugerencia:  Revise Datos de Anulación\n\n\n******  Información técnica. ******\n        FEL_ANULACIONES_FISCAL\n        Error al realizar la anulación\n        9019\n        FEL_ANULACION\n******  Detalles ******\nProcesador:  PROCESADOR-ANONIMO\nMódulo:      gt.com.fel.util.dll\nClase:       DocumentCancellerFEL\nMétodo:      DuringExecuteInternal\nFecha:       2026-12-04T14:31:17\n******  Parámetros (Primeros 300 carácteres como ASCII printable) ******\n******  Fin de detalles ******\n",
+    "ResponseDATA2": "Fecha de marca de cancelado=2026-12-04T13:43:10",
+    "ResponseDATA3": "",
+    "Autorizacion": "",
+    "Serie": "",
+    "NUMERO": "",
+    "Fecha_DTE": "",
+    "NIT_EFACE": "",
+    "NOMBRE_EFACE": "",
+    "NIT_COMPRADOR": "",
+    "NOMBRE_COMPRADOR": "",
+    "BACKPROCESOR": "PROCESADOR-ANONIMO",
+    "Fecha_de_certificacion": ""
+}

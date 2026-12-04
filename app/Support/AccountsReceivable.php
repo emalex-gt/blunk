@@ -332,7 +332,7 @@ class AccountsReceivable
         });
     }
 
-    public static function cancelSaleCharge(Sale $sale, ?User $user = null): void
+    public static function cancelSaleCharge(Sale $sale, ?User $user = null, ?int $branchId = null): void
     {
         if (! $sale->is_credit_sale || (float) $sale->credit_balance <= 0) {
             return;
@@ -354,7 +354,7 @@ class AccountsReceivable
 
         CustomerAccountMovement::query()->create([
             'business_id' => $sale->business_id,
-            'branch_id' => $sale->branch_id,
+            'branch_id' => $branchId ?? $sale->branch_id,
             'customer_id' => $sale->customer_id,
             'customer_credit_account_id' => $account->id,
             'sale_id' => $sale->id,

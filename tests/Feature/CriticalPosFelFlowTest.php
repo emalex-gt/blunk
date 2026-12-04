@@ -40,6 +40,7 @@ use App\Models\TenantFelSetting;
 use App\Models\TenantModule;
 use App\Models\TenantSetting;
 use App\Models\User;
+use App\Services\Fel\FelCancellationRequestService;
 use App\Services\Fel\FelException;
 use App\Services\Fel\FelProviderRejectedException;
 use App\Services\Fel\Providers\Digifact\DigifactInvoiceService;
@@ -6340,13 +6341,19 @@ class CriticalPosFelFlowTest extends TestCase
         $this->assertSame('0.0000', (string) $line->fresh()->qty_pending);
     }
 
-    public function test_confirmed_fel_cancellation_restores_discounted_reservation_snapshot_exactly_once(): void
+    #[\PHPUnit\Framework\Attributes\DataProvider('confirmedReservationCancellationCases')]
+    public function test_confirmed_fel_cancellation_restores_discounted_reservation_snapshot_exactly_once(bool $requiresManualResolution): void
     {
         [$business, $user, $line, $sale, $cancellation] = $this->discountedFelCancellationFixture();
         $this->assertSame('0.0000', (string) $line->fresh()->qty_pending);
         $this->assertSame('58.00', (string) CreditReceiptLineInvoice::query()->sole()->total_after_discount);
 
         Http::fake(); // Finalization is local; it must never send another Digifact request.
+        if ($requiresManualResolution) {
+            $cancellation = app(FelCancellationRequestService::class)
+                ->markManualResolutionRequired($cancellation, 'La finalización local requiere revisión.');
+            $this->assertSame(FelCancellationRequest::MANUAL_RESOLUTION_REQUIRED, $cancellation->status);
+        }
         $finalizer = app(\App\Services\Fel\FelCancellationFinalizer::class);
         $finalizer->finalize($cancellation, $user, $business->id);
         $firstReversal = CreditReceiptLineInvoice::query()->sole()->reversed_at;
@@ -6366,33 +6373,46 @@ class CriticalPosFelFlowTest extends TestCase
         Http::assertNothingSent();
     }
 
-    public function test_unconfirmed_fel_cancellation_never_reverses_snapshot_allocations(): void
+    public static function confirmedReservationCancellationCases(): array
     {
-        [$business, $user, $line, $sale, $cancellation] = $this->discountedFelCancellationFixture();
+        return [
+            'confirmed' => [false],
+            'manual resolution with fiscal confirmation' => [true],
+        ];
+    }
+
+    #[\PHPUnit\Framework\Attributes\DataProvider('unconfirmedReservationCancellationStatuses')]
+    public function test_unconfirmed_fel_cancellation_never_reverses_snapshot_allocations(string $status): void
+    {
+        [$business, $user, $line, $sale, $cancellation] = $this->discountedFelCancellationFixture($status);
+        $this->assertSame($status, $cancellation->status);
+        $this->assertNull($cancellation->confirmed_at);
+        $this->assertNull($cancellation->response_payload);
         Http::fake();
 
-        foreach ([
-            FelCancellationRequest::PENDING,
-            FelCancellationRequest::UNKNOWN,
-            FelCancellationRequest::REJECTED,
-            FelCancellationRequest::MANUAL_RESOLUTION_REQUIRED,
-        ] as $status) {
-            $cancellation->update(['status' => $status]);
-
-            try {
-                app(\App\Services\Fel\FelCancellationFinalizer::class)->finalize($cancellation->refresh(), $user, $business->id);
-                $this->fail("An unconfirmed {$status} cancellation must not reverse a reservation.");
-            } catch (FelException) {
-                $this->assertSame('completed', $sale->fresh()->status);
-                $this->assertNull(CreditReceiptLineInvoice::query()->sole()->reversed_at);
-                $this->assertSame('0.0000', (string) $line->fresh()->qty_pending);
-                $this->assertSame('0.00', (string) $line->fresh()->pending_total);
-                $this->assertNull($cancellation->fresh()->finalized_at);
-            }
+        try {
+            app(\App\Services\Fel\FelCancellationFinalizer::class)->finalize($cancellation, $user, $business->id);
+            $this->fail("An unconfirmed {$status} cancellation must not reverse a reservation.");
+        } catch (FelException) {
+            $this->assertSame('completed', $sale->fresh()->status);
+            $this->assertNull(CreditReceiptLineInvoice::query()->sole()->reversed_at);
+            $this->assertSame('0.0000', (string) $line->fresh()->qty_pending);
+            $this->assertSame('0.00', (string) $line->fresh()->pending_total);
+            $this->assertNull($cancellation->fresh()->finalized_at);
         }
 
         $this->assertSame(0, StockMovement::query()->where('business_id', $business->id)->where('type', 'sale_cancel')->count());
         Http::assertNothingSent();
+    }
+
+    public static function unconfirmedReservationCancellationStatuses(): array
+    {
+        return [
+            'pending' => [FelCancellationRequest::PENDING],
+            'rejected' => [FelCancellationRequest::REJECTED],
+            'unknown' => [FelCancellationRequest::UNKNOWN],
+            'manual resolution without fiscal confirmation' => [FelCancellationRequest::MANUAL_RESOLUTION_REQUIRED],
+        ];
     }
 
     public function test_confirmed_fel_cancellation_with_failed_local_finalization_remains_recoverable_without_reversal(): void
@@ -6468,7 +6488,7 @@ class CriticalPosFelFlowTest extends TestCase
         ))->assertSessionHasNoErrors();
 
         $sale = Sale::query()->sole();
-        $cancellation = $this->confirmedCreditFelCancellation($sale, $user);
+        $cancellation = $this->creditFelCancellation($sale, $user);
         Http::fake();
         app(\App\Services\Fel\FelCancellationFinalizer::class)->finalize($cancellation, $user, $business->id);
 
@@ -6530,7 +6550,7 @@ class CriticalPosFelFlowTest extends TestCase
         $ordinaryAllocation = CreditReceiptLineInvoice::query()->where('sale_id', $ordinarySale->id)->sole();
         $ordinaryNet = (string) $ordinaryAllocation->total_after_discount;
         $ordinaryReversal = $ordinaryAllocation->reversed_at;
-        $cancellation = $this->confirmedCreditFelCancellation($fiscalSale, $user);
+        $cancellation = $this->creditFelCancellation($fiscalSale, $user);
         Http::fake();
         app(\App\Services\Fel\FelCancellationFinalizer::class)->finalize($cancellation, $user, $business->id);
 
@@ -6557,7 +6577,7 @@ class CriticalPosFelFlowTest extends TestCase
     }
 
     /** @return array{Business, User, CreditReceiptLine, Sale, FelCancellationRequest} */
-    private function discountedFelCancellationFixture(): array
+    private function discountedFelCancellationFixture(string $cancellationStatus = FelCancellationRequest::CONFIRMED): array
     {
         [$business, $user] = $this->tenant(country: 'GT', modules: ['pos', 'cash_register', 'credits', 'discounts', 'fel_gt'], role: 'owner', allowInvoices: true, enableCredits: true);
         $this->felSettings($business);
@@ -6586,12 +6606,14 @@ class CriticalPosFelFlowTest extends TestCase
         ))->assertSessionHasNoErrors();
 
         $sale = Sale::query()->sole();
-        return [$business, $user, $line, $sale, $this->confirmedCreditFelCancellation($sale, $user)];
+        return [$business, $user, $line, $sale, $this->creditFelCancellation($sale, $user, $cancellationStatus)];
     }
 
-    private function confirmedCreditFelCancellation(Sale $sale, User $user): FelCancellationRequest
+    private function creditFelCancellation(Sale $sale, User $user, string $status = FelCancellationRequest::CONFIRMED): FelCancellationRequest
     {
         $document = $sale->electronicDocument()->firstOrFail();
+        $confirmed = $status === FelCancellationRequest::CONFIRMED;
+
         return FelCancellationRequest::query()->create([
             'business_id' => $sale->business_id,
             'sale_id' => $sale->id,
@@ -6600,10 +6622,10 @@ class CriticalPosFelFlowTest extends TestCase
             'provider' => $document->provider,
             'environment' => $document->environment,
             'uuid' => $document->uuid,
-            'reason' => 'Corrección fiscal confirmada de prueba',
-            'status' => FelCancellationRequest::CONFIRMED,
-            'confirmed_at' => now(),
-            'response_payload' => ['Codigo' => '1', 'Autorizacion' => $document->uuid],
+            'reason' => $confirmed ? 'Corrección fiscal confirmada de prueba' : 'Corrección fiscal sin confirmar de prueba',
+            'status' => $status,
+            'confirmed_at' => $confirmed ? now() : null,
+            'response_payload' => $confirmed ? ['Codigo' => '1', 'Autorizacion' => $document->uuid] : null,
         ]);
     }
 

@@ -4,9 +4,14 @@ namespace App\Http\Controllers\SuperAdmin;
 
 use App\Http\Controllers\Controller;
 use App\Models\FelIncident;
+use App\Models\FelCancellationRequest;
 use App\Models\FiscalDocumentIntent;
 use App\Models\FelReconciliationRequest;
 use App\Models\Business;
+use App\Services\Fel\FelCancellationDiagnostics;
+use App\Services\Fel\FelCancellationFinalizer;
+use App\Services\Fel\FelCancellationRequestService;
+use App\Services\Fel\FelException;
 use App\Services\Fiscal\FiscalDocumentIntentService;
 use App\Services\Fel\Providers\Digifact\DigifactReconciliationService;
 use App\Services\Fel\Providers\Digifact\DigifactInvoiceService;
@@ -20,7 +25,7 @@ use Inertia\Response;
 
 class FelIncidentController extends Controller
 {
-    public function index(): Response
+    public function index(Request $request, FelCancellationRequestService $service): Response
     {
         $incidents = FelIncident::query()
             ->with(['business:id,name', 'sale:id,business_id'])
@@ -89,11 +94,141 @@ class FelIncidentController extends Controller
                 'checked_at' => $this->serializeTimestamp($item->checked_at),
             ]);
 
+        $cancellations = FelCancellationRequest::query()
+            ->whereNull('finalized_at')->with('business:id,name')->latest('id')
+            ->paginate(25, ['*'], 'cancellation_page')->withQueryString()
+            ->through(fn (FelCancellationRequest $item) => [
+                'id' => $item->id, 'business' => $item->business?->name, 'sale_id' => $item->sale_id,
+                'uuid' => $item->uuid, 'environment' => $item->environment,
+                'status' => $item->status,
+                'error' => FelCancellationDiagnostics::sanitize($item->finalization_error ?? $item->last_error),
+                'provider_code' => FelCancellationDiagnostics::sanitize(data_get($item->response_payload, 'Codigo', data_get($item->response_payload, 'codigo'))),
+            ]);
+        $cancellation = $request->filled('cancellation')
+            ? FelCancellationRequest::query()->with(['business:id,name', 'sale:id,total,branch_id'])->findOrFail($request->integer('cancellation'))
+            : null;
+        $eventColumns = ['id', 'actor_id', 'kind', 'data', 'created_at'];
+        $events = $cancellation?->events()->latest('id')->paginate(20, $eventColumns, 'event_page')->withQueryString();
+        $latest = $cancellation?->events()->latest('id')->first($eventColumns);
+        $attempt = $cancellation ? $service->attemptContext($cancellation) : null;
+        $notice = $attempt['technical_notice'] ?? null;
+        $requireSecondAdmin = (bool) config('digifact.cancel_invoice_require_second_admin');
+
         return Inertia::render('SuperAdmin/FelIncidents/Index', [
             'incidents' => $incidents,
             'intents' => $intents,
             'reconciliations' => $reconciliations,
+            'cancellations' => $cancellations,
+            'cancellation' => $cancellation ? [
+                'id' => $cancellation->id, 'business' => $cancellation->business?->name, 'sale_id' => $cancellation->sale_id,
+                'uuid' => $cancellation->uuid, 'environment' => $cancellation->environment, 'provider' => $cancellation->provider,
+                'status' => $cancellation->status, 'finalized' => $cancellation->finalized_at !== null,
+                'can_finalize' => $cancellation->canFinalizeLocally(),
+                'attempt_phase' => $attempt['phase'],
+                'retry_token' => $service->retryToken($cancellation, $attempt),
+                'provider_cancellation_notice' => $notice ? [
+                    'reported_cancelled_at' => $notice['reported_cancelled_at'],
+                    'recorded_at' => $this->serializeTimestamp($notice['recorded_at']),
+                ] : null,
+                'require_second_admin' => $requireSecondAdmin,
+                'error' => FelCancellationDiagnostics::sanitize($cancellation->finalization_error ?? $cancellation->last_error),
+                'issuer' => data_get($cancellation->request_payload, 'Taxid'), 'receiver' => data_get($cancellation->request_payload, 'IdReceptor'),
+                'total' => $cancellation->sale?->total, 'branch_id' => $cancellation->sale?->branch_id,
+                'original_response' => FelCancellationDiagnostics::sanitize($cancellation->response_payload),
+                'events' => $events,
+                'reviewable_evidence' => $latest?->kind === 'evidence_recorded' && filled(data_get($latest->data, 'document_sha256'))
+                    && (! $requireSecondAdmin || (int) $latest->actor_id !== (int) $request->user()->id)
+                    && ($notice === null || $latest->data['outcome'] !== 'active')
+                    && in_array($latest->data['outcome'], ['active', 'cancelled'], true) ? $latest : null,
+            ] : null,
         ]);
+    }
+
+    public function recordCancellationEvidence(Request $request, FelCancellationRequest $cancellation, FelCancellationRequestService $service): RedirectResponse
+    {
+        $data = $request->validate([
+            'source' => ['required', 'in:sat_verifier,digifact_support'],
+            'reference' => ['required', 'string', 'min:5', 'max:255'],
+            'outcome' => ['required', 'in:active,cancelled,inconclusive'],
+            'uuid' => ['required', 'uuid'],
+            'issuer' => ['required', 'string', 'max:30'],
+            'receiver' => ['required', 'string', 'max:30'],
+            'environment' => ['required', 'in:test,production'],
+            'total' => ['required', 'numeric', 'min:0', 'decimal:0,2'],
+            'cancelled_at' => ['exclude_unless:outcome,cancelled', 'required', 'date_format:Y-m-d\\TH:i'],
+            'prior_attempt_closed' => ['sometimes', 'boolean'],
+            'notes' => ['required', 'string', 'min:15', 'max:4000'],
+            'observed_at' => ['required', 'date_format:Y-m-d\\TH:i:s,Y-m-d\\TH:i'],
+            'document' => ['required', 'file', 'mimetypes:application/pdf,image/png,image/jpeg', 'max:2048'],
+        ]);
+        $data['total'] = (string) $data['total'];
+        unset($data['document']);
+        $service->recordEvidence($cancellation, $request->user(), $data, $request->file('document'));
+
+        return back()->with('success', 'Evidencia registrada. Confirma la verificación documental antes de aplicar una decisión.');
+    }
+
+    public function downloadCancellationEvidence(Request $request, FelCancellationRequest $cancellation, int $event, FelCancellationRequestService $service): \Illuminate\Http\Response
+    {
+        [$bytes, $mime] = $service->evidenceDocument($cancellation, $event, $request->user());
+        $extension = ['application/pdf' => 'pdf', 'image/png' => 'png', 'image/jpeg' => 'jpg'][$mime];
+
+        return response($bytes, 200, [
+            'Content-Type' => $mime,
+            'Content-Disposition' => "attachment; filename=\"evidencia-fel-{$event}.{$extension}\"",
+            'Cache-Control' => 'private, no-store',
+            'X-Content-Type-Options' => 'nosniff',
+        ]);
+    }
+
+    public function approveCancellationEvidence(Request $request, FelCancellationRequest $cancellation, FelCancellationRequestService $service): RedirectResponse
+    {
+        $data = $request->validate([
+            'evidence_id' => ['required', 'integer'],
+            'reference' => ['required', 'string', 'max:255'],
+            'independently_verified' => ['accepted'],
+            'review_note' => ['required', 'string', 'min:15', 'max:4000'],
+        ]);
+        try {
+            $result = $service->approveEvidence($cancellation, $request->user(), (int) $data['evidence_id'], $data['reference'], $data['review_note']);
+        } catch (FelException $exception) {
+            return back()->withErrors(['evidence' => $exception->getMessage()]);
+        }
+
+        return back()->with($result->status === FelCancellationRequest::CONFIRMED ? 'success' : 'warning',
+            $result->status === FelCancellationRequest::CONFIRMED
+                ? 'Anulación fiscal confirmada. La finalización local está disponible.'
+                : 'La anulación sigue en revisión. Revisa el historial de la solicitud.');
+    }
+
+    public function retryCancellation(Request $request, FelCancellationRequest $cancellation, FelCancellationRequestService $service): RedirectResponse
+    {
+        $data = $request->validate([
+            'retry_token' => ['required', 'string', 'size:64'],
+            'review_note' => ['required', 'string', 'min:15', 'max:4000'],
+            'confirm_send' => ['accepted'],
+        ]);
+        try {
+            $result = $service->retry($cancellation, $request->user(), $data['retry_token'], $data['review_note']);
+        } catch (FelException $exception) {
+            return back()->withErrors(['retry' => $exception->getMessage()]);
+        }
+
+        return back()->with($result->status === FelCancellationRequest::CONFIRMED ? 'success' : 'warning',
+            $result->status === FelCancellationRequest::CONFIRMED
+                ? 'Anulación fiscal confirmada. La finalización local está disponible.'
+                : 'El envío no confirmó la anulación. Revisa el resultado en el historial.');
+    }
+
+    public function finalizeCancellation(Request $request, FelCancellationRequest $cancellation, FelCancellationFinalizer $finalizer): RedirectResponse
+    {
+        try {
+            $finalizer->finalize($cancellation, $request->user(), (int) $cancellation->business_id);
+        } catch (FelException $exception) {
+            return back()->withErrors(['finalization' => $exception->getMessage()]);
+        }
+
+        return back()->with('success', 'Anulación finalizada localmente.');
     }
 
     private function serializeTimestamp(?CarbonInterface $timestamp): ?string

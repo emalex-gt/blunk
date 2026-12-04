@@ -1,6 +1,6 @@
 import SuperAdminLayout from '@/Layouts/SuperAdminLayout';
 import { Link, router } from '@inertiajs/react';
-import { useState } from 'react';
+import { useState, type FormEvent } from 'react';
 
 type Incident = {
     id: number;
@@ -16,7 +16,160 @@ type Incident = {
 
 type Paginated<T> = {
     data: T[];
+    prev_page_url?: string | null;
+    next_page_url?: string | null;
 };
+
+type CancellationRow = {
+    id: number;
+    business: string | null;
+    sale_id: number;
+    uuid: string;
+    environment: string;
+    status: string;
+    error: string | null;
+    provider_code?: string | number | null;
+};
+
+type CancellationEvent = { id: number; actor_id: number | null; kind: string; created_at: string; data: Record<string, unknown> };
+type CancellationDetail = CancellationRow & {
+    provider: string;
+    issuer: string | null;
+    receiver: string | null;
+    total: string | null;
+    branch_id: number | null;
+    finalized: boolean;
+    can_finalize: boolean;
+    attempt_phase: string;
+    retry_token: string | null;
+    provider_cancellation_notice: { reported_cancelled_at: string | null; recorded_at: string | null } | null;
+    require_second_admin: boolean;
+    original_response: Record<string, unknown> | null;
+    events: Paginated<CancellationEvent>;
+    reviewable_evidence: CancellationEvent | null;
+};
+
+const cancellationStatus: Record<string, string> = {
+    pending: 'En proceso', rejected: 'Rechazo informado', unknown: 'Resultado incierto',
+    confirmed: 'Confirmada fiscalmente', manual_resolution_required: 'Revisión manual',
+};
+
+function CancellationPages({ data }: { data: Paginated<unknown> }) {
+    return <nav className="mt-3 flex gap-4 text-sm">
+        {data.prev_page_url && <Link href={data.prev_page_url} preserveScroll>Anterior</Link>}
+        {data.next_page_url && <Link href={data.next_page_url} preserveScroll>Siguiente</Link>}
+    </nav>;
+}
+
+function CancellationRecovery({ item }: { item: CancellationDetail }) {
+    const [selectedOutcome, setOutcome] = useState('inconclusive');
+    const [busy, setBusy] = useState(false);
+    const [feedback, setFeedback] = useState('');
+    const canReview = ['pending', 'unknown', 'rejected'].includes(item.status);
+    const notice = item.provider_cancellation_notice;
+    const outcome = notice && selectedOutcome === 'active' ? 'inconclusive' : selectedOutcome;
+    const evidence = item.reviewable_evidence;
+    const field = 'rounded-lg border-gray-300 text-sm';
+
+    function submit(event: FormEvent<HTMLFormElement>, action: 'retry' | 'evidence' | 'approve' | 'finalize') {
+        event.preventDefault();
+        if (busy) return;
+        const values = new FormData(event.currentTarget);
+        setBusy(true);
+        setFeedback('');
+        router.post(route(`super-admin.fel-incidents.cancellations.${action}`, item.id), values, {
+            preserveScroll: true,
+            onError: (errors) => setFeedback(Object.values(errors)[0] ?? 'No se pudo completar la acción.'),
+            onSuccess: (page) => {
+                const flash = page.props.flash as { success?: string; warning?: string } | undefined;
+                setFeedback(flash?.warning ?? flash?.success ?? '');
+            },
+            onFinish: () => setBusy(false),
+        });
+    }
+
+    return <div className="mt-4 space-y-4 border-t border-gray-200 pt-4 text-sm">
+        <h3 className="font-semibold">Solicitud {item.id} · {item.business} · Venta {item.sale_id}</h3>
+        <p className="break-all">{item.uuid} · {item.provider} · {item.environment}</p>
+        <p>Emisor {item.issuer ?? '—'} · Receptor {item.receiver ?? '—'} · Total {item.total ?? '—'} · Sucursal {item.branch_id ?? 'Por identificar'}</p>
+        <p>{item.finalized ? 'Finalizada localmente' : cancellationStatus[item.status] ?? item.status}</p>
+        {item.status === 'pending' && !notice && <p>{item.attempt_phase === 'reserved'
+            ? 'Envío reservado. La recuperación comprueba que ningún proceso siga activo.'
+            : 'No consta un resultado definitivo. Verifica el intento con la fuente antes de autorizar otro envío.'}</p>}
+        {notice && <div role="status" className="space-y-1 rounded-lg border p-3">
+            {canReview && <p>Digifact informa que el documento ya está anulado. Se requiere verificar su identidad fiscal para completar la conciliación.</p>}
+            <p>Fecha informada por Digifact {notice.reported_cancelled_at ? `${notice.reported_cancelled_at.replace('T', ' ')} (zona horaria sin verificar)` : 'no disponible'}</p>
+            <p>Registro local de la respuesta {notice.recorded_at ? <time dateTime={notice.recorded_at}>{notice.recorded_at}</time> : 'no disponible'}</p>
+        </div>}
+        {item.error && (!notice || !canReview) && <p className="text-red-700">{item.error}</p>}
+        {feedback && <p role="status" className="rounded-lg bg-gray-50 p-2">{feedback}</p>}
+        {item.retry_token && (
+            <form onSubmit={(event) => submit(event, 'retry')} className="space-y-2 rounded-lg border p-3">
+                <h4 className="font-semibold">Reintentar anulación fiscal</h4>
+                <input type="hidden" name="retry_token" value={item.retry_token} />
+                <label className="grid gap-1">Motivo del reintento<textarea required name="review_note" minLength={15} maxLength={4000} className={field} /></label>
+                <label className="block"><input required type="checkbox" name="confirm_send" value="1" /> Confirmo un nuevo envío a Digifact para este DTE.</label>
+                <button disabled={busy} className="rounded-lg border px-3 py-1.5">Reintentar anulación fiscal</button>
+            </form>
+        )}
+        {canReview && (
+            <form onSubmit={(event) => submit(event, 'evidence')} className="space-y-3 rounded-lg border p-3">
+                <h4 className="font-semibold">Registrar evidencia fiscal</h4>
+                <p>Consulta el DTE en el <a className="underline" href="https://felpub.c.sat.gob.gt/verificador-web/publico/vistas/verificacionDte.jsf" target="_blank" rel="noreferrer">verificador oficial SAT</a> o en el caso de soporte de Digifact. Adjunta el resultado documental de la consulta.</p>
+                <div className="grid gap-2 sm:grid-cols-2">
+                    <label className="grid gap-1">Fuente
+                        <select name="source" className={field}><option value="digifact_support">Soporte Digifact</option><option value="sat_verifier">Verificador SAT</option></select>
+                    </label>
+                    <label className="grid gap-1">Resultado
+                        <select name="outcome" className={field} value={outcome} onChange={(event) => setOutcome(event.target.value)}>
+                            <option value="inconclusive">No concluyente</option><option value="cancelled">Anulación verificada</option>
+                            {!notice && <option value="active">Vigencia verificada por Digifact</option>}
+                        </select>
+                    </label>
+                    {[
+                        ['reference', 'Referencia de evidencia'], ['uuid', 'UUID verificado'], ['issuer', 'NIT emisor verificado'],
+                        ['receiver', 'Documento del receptor verificado'], ['total', 'Importe verificado'],
+                    ].map(([name, label]) => <label key={name} className="grid gap-1">{label}<input required name={name} className={field} /></label>)}
+                    <label className="grid gap-1">Ambiente verificado
+                        <select name="environment" required className={field} defaultValue=""><option value="" disabled>Seleccionar</option><option value="production">Producción</option><option value="test">Pruebas</option></select>
+                    </label>
+                    {outcome === 'cancelled' && <label className="grid gap-1">Fecha de anulación (Guatemala)<input required type="datetime-local" name="cancelled_at" className={field} /></label>}
+                    <label className="grid gap-1">Cuándo verificaste el resultado (Guatemala)<input required type="datetime-local" step="1" name="observed_at" className={field} /></label>
+                    <label className="grid gap-1">Evidencia privada (PDF, PNG o JPEG, hasta 2 MiB)<input required type="file" name="document" accept="application/pdf,image/png,image/jpeg" className={field} /></label>
+                </div>
+                {outcome === 'active' && <label className="block"><input required type="checkbox" name="prior_attempt_closed" value="1" /> Digifact confirma que el intento anterior terminó y no hay una anulación en curso.</label>}
+                <label className="grid gap-1">Resultado exacto y pasos para verificar la evidencia<textarea required name="notes" minLength={15} maxLength={4000} className={field} /></label>
+                <button disabled={busy} className="rounded-lg border px-3 py-1.5">Guardar evidencia sin enviar a Digifact</button>
+            </form>
+        )}
+        {canReview && evidence && (
+            <form onSubmit={(event) => submit(event, 'approve')} className="space-y-2 rounded-lg border p-3">
+                <h4 className="font-semibold">{item.require_second_admin ? 'Verificación por otro Super Admin' : 'Confirmación de la revisión documental'}</h4>
+                <p>Referencia {String(evidence.data.reference)} · {evidence.data.outcome === 'active' ? 'Vigencia' : 'Anulación'} · usuario {evidence.actor_id}</p>
+                <p className="whitespace-pre-wrap break-words">{String(evidence.data.notes)}</p>
+                <input type="hidden" name="evidence_id" value={evidence.id} />
+                <label className="grid gap-1">Referencia comprobada<input required name="reference" className={field} /></label>
+                <label className="grid gap-1">Cómo comprobaste el resultado<textarea required name="review_note" minLength={15} maxLength={4000} className={field} /></label>
+                <label className="block"><input required type="checkbox" name="independently_verified" value="1" /> {evidence.data.outcome === 'active'
+                    ? 'Comprobé que el intento anterior terminó y confirmo un nuevo envío a Digifact.'
+                    : 'Consulté la fuente y comprobé la anulación de este DTE.'}</label>
+                <button disabled={busy} className="rounded-lg border px-3 py-1.5">{evidence.data.outcome === 'active' ? 'Confirmar y reenviar a Digifact' : 'Conciliar sin enviar a Digifact'}</button>
+            </form>
+        )}
+        {item.can_finalize && (
+            <form onSubmit={(event) => submit(event, 'finalize')}><button disabled={busy} className="rounded-lg border px-3 py-1.5">{item.finalized ? 'Reparar el estado fiscal' : 'Reintentar solo la finalización local'}</button></form>
+        )}
+        {item.original_response && <details><summary className="cursor-pointer">Respuesta original</summary><pre className="overflow-auto whitespace-pre-wrap break-all">{JSON.stringify(item.original_response, null, 2)}</pre></details>}
+        <h4 className="font-semibold">Historial de la solicitud</h4>
+        {item.events.data.map((event) => <details key={event.id} className="border-b pb-2">
+            <summary className="cursor-pointer">{event.kind} · {new Date(event.created_at).toLocaleString('es-GT')} · usuario {event.actor_id ?? '—'}</summary>
+            {event.kind === 'evidence_recorded' && Boolean(event.data.document_sha256) && <a className="underline"
+                href={route('super-admin.fel-incidents.cancellations.evidence.document', { cancellation: item.id, event: event.id })}>Descargar evidencia privada</a>}
+            <pre className="overflow-auto whitespace-pre-wrap break-all">{JSON.stringify(event.data, null, 2)}</pre>
+        </details>)}
+        <CancellationPages data={item.events} />
+    </div>;
+}
 
 type FiscalIntent = {
     id: number;
@@ -90,7 +243,10 @@ function reconciliationSummary(result: Record<string, unknown> | null): string {
     return outcome ? (summaries[outcome] ?? 'Resultado de conciliación registrado. Revisa el detalle técnico.') : 'Sin resultado de conciliación disponible.';
 }
 
-export default function Index({ incidents, intents, reconciliations }: { incidents: Paginated<Incident>; intents: Paginated<FiscalIntent>; reconciliations: Paginated<LegacyReconciliation> }) {
+export default function Index({ incidents, intents, reconciliations, cancellations, cancellation }: {
+    incidents: Paginated<Incident>; intents: Paginated<FiscalIntent>; reconciliations: Paginated<LegacyReconciliation>;
+    cancellations: Paginated<CancellationRow>; cancellation: CancellationDetail | null;
+}) {
     const [activeIntentAction, setActiveIntentAction] = useState<number | null>(null);
     const [actionFeedback, setActionFeedback] = useState<ActionFeedback | null>(null);
 
@@ -162,6 +318,19 @@ export default function Index({ incidents, intents, reconciliations }: { inciden
                     {actionFeedback.message}
                 </div>
             )}
+            <section className="mb-6 rounded-xl border border-gray-200 bg-white p-4 shadow-sm">
+                <h2 className="mb-3 text-lg font-semibold text-gray-900">Anulaciones FEL pendientes</h2>
+                {cancellations.data.length === 0 && <p className="text-sm text-gray-500">Sin solicitudes pendientes.</p>}
+                {cancellations.data.map((item) => <div key={item.id} className="flex flex-wrap justify-between gap-2 border-b py-2 text-sm">
+                    <div>
+                        <p>{item.business} · Venta {item.sale_id} · {cancellationStatus[item.status] ?? item.status}</p>
+                        {item.error && <p className="text-gray-600">{item.provider_code != null ? `${item.provider_code} · ` : ''}{item.error}</p>}
+                    </div>
+                    <Link preserveScroll className="underline" href={route('super-admin.fel-incidents.index', { cancellation: item.id })}>Revisar solicitud {item.id}</Link>
+                </div>)}
+                <CancellationPages data={cancellations} />
+                {cancellation && <CancellationRecovery key={cancellation.id} item={cancellation} />}
+            </section>
             <div className="mb-6 rounded-xl border border-gray-200 bg-white p-4 shadow-sm">
                 <h2 className="mb-3 text-lg font-semibold text-gray-900">Intenciones fiscales</h2>
                 {intents.data.length === 0 ? (

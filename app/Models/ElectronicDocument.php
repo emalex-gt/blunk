@@ -32,6 +32,7 @@ class ElectronicDocument extends Model
         'cancelled_at',
         'cancellation_request_payload',
         'cancellation_response_payload',
+        'cancellation_reconciliation',
         'created_by',
     ];
 
@@ -44,6 +45,7 @@ class ElectronicDocument extends Model
         'cancelled_at' => 'datetime',
         'cancellation_request_payload' => 'array',
         'cancellation_response_payload' => 'array',
+        'cancellation_reconciliation' => 'array',
     ];
 
     public function business(): BelongsTo
