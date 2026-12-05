@@ -10,44 +10,76 @@ use App\Services\Dashboard\DashboardMetricQuery;
 use App\Services\Dashboard\DashboardPeriod;
 use App\Support\Permissions;
 use App\Support\Inventory\ProductQuantityPolicy;
+use App\Support\Reports\ReportDateRange;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Support\Facades\DB;
 
 final class ExecutiveOverviewMetricQuery implements DashboardMetricQuery
 {
-    public function resolve(DashboardContext $context, DashboardPeriod $period): array
+    public function resolve(
+        DashboardContext $context,
+        DashboardPeriod $period,
+        ?ReportDateRange $indicatorRange = null,
+        ?ReportDateRange $trendRange = null,
+    ): array
     {
-        $salesAllowed = $context->hasModule('pos') && $context->hasPermission(Permissions::REPORTS_SALES_SUMMARY_VIEW);
-        $purchasesAllowed = $context->hasModule('purchases') && $context->hasPermission(Permissions::PURCHASES_VIEW);
+        $today = now($context->timezone)->startOfDay();
+        $start = $today->copy()->subDays(13);
+        $end = $today->copy()->endOfDay();
+        $indicatorRange ??= new ReportDateRange($today->copy()->utc(), $end->copy()->utc(), $today->toDateString(), $today->toDateString());
+        $trendRange ??= new ReportDateRange($start->copy()->utc(), $end->copy()->utc(), $start->toDateString(), $today->toDateString());
+
+        return $this->indicators($context, $indicatorRange) + $this->trend($context, $trendRange) + $this->operations($context, $period);
+    }
+
+    public function indicators(DashboardContext $context, ReportDateRange $range): array
+    {
+        $period = DashboardPeriod::range(DashboardPeriod::CURRENT, $range->start, $range->end);
+        $salesAllowed = $this->canViewSalesSummary($context);
+        $sales = $salesAllowed ? $this->sales($context, $period) : null;
+        $previous = $salesAllowed ? $this->sales($context, $this->previousPeriod($context, $period)) : null;
+        $margin = $salesAllowed && $context->hasPermission(Permissions::REPORTS_PROFIT_VIEW)
+            ? (new EstimatedMarginMetricQuery)->resolve($context, $period) : null;
+        if ($margin) {
+            $margin['percent'] = (float) ($sales['total'] ?? 0) > 0 ? round(((float) $margin['amount'] / (float) $sales['total']) * 100, 2) : null;
+        }
+
+        return [
+            'indicator_range' => ['from' => $range->dateFrom, 'to' => $range->dateTo],
+            'sales_today' => $sales ? [...$sales, 'change_percent' => $this->change($sales['total'], $previous['total'])] : null,
+            'sales_previous' => $previous,
+            'margin_today' => $margin,
+            'purchases_period' => $this->canViewPurchases($context) ? $this->purchases($context, $period) : null,
+            'payment_mix' => $salesAllowed ? $this->paymentMix($context, $period) : [],
+            'top_products' => $salesAllowed && ($context->hasPermission(Permissions::PRODUCTS_VIEW) || $context->hasPermission(Permissions::REPORTS_TOP_PRODUCTS_VIEW)) ? $this->topProducts($context, $period) : [],
+            'top_customers' => $salesAllowed && $context->hasPermission(Permissions::REPORTS_SALES_BY_CUSTOMER_VIEW) ? $this->topCustomers($context, $period) : [],
+        ];
+    }
+
+    public function trend(DashboardContext $context, ReportDateRange $range): array
+    {
+        return [
+            'trend_range' => ['from' => $range->dateFrom, 'to' => $range->dateTo],
+            'sales_trend' => $this->canViewSalesSummary($context) ? $this->salesTrend($context, $range) : [],
+        ];
+    }
+
+    private function operations(DashboardContext $context, DashboardPeriod $period): array
+    {
+        $purchasesAllowed = $this->canViewPurchases($context);
         $inventoryValueAllowed = $context->hasModule('inventory') && $context->hasPermission(Permissions::REPORTS_WAREHOUSE_MONEY_VIEW);
         $canViewSales = $context->hasPermission(Permissions::SALES_VIEW);
-        $today = $salesAllowed ? $this->sales($context, $context->period(DashboardPeriod::TODAY)) : null;
-        $previous = $salesAllowed ? $this->sales($context, $this->previousDay($context)) : null;
-        $month = $salesAllowed ? $this->sales($context, $context->period(DashboardPeriod::THIS_MONTH)) : null;
-        $previousMonth = $salesAllowed ? $this->sales($context, $this->previousComparableMonth($context)) : null;
         $stock = $context->hasModule('inventory') && $context->hasPermission(Permissions::INVENTORY_VIEW) ? (new StockAlertsMetricQuery)->resolve($context, $period) : null;
         $receivable = $context->hasModule('credits') && $context->hasPermission(Permissions::CREDITS_ACCOUNTS_VIEW) && $context->hasFeature('credit_sales') ? (new AccountsReceivableMetricQuery)->resolve($context, $period) : null;
-        $margin = $salesAllowed && $context->hasPermission(Permissions::REPORTS_PROFIT_VIEW) ? (new EstimatedMarginMetricQuery)->resolve($context, $context->period(DashboardPeriod::TODAY)) : null;
         $cash = $context->hasModule('cash_register') && $context->hasPermission(Permissions::CASH_REGISTER_VIEW) ? (new CashCurrentMetricQuery)->resolve($context, $period) : null;
         $routesAllowed = $context->hasModule('routes') && $context->hasPermission(Permissions::ROUTES_VIEW) && $context->hasPermission(Permissions::ROUTES_PRE_SALES_ADMIN_VIEW) && $context->hasPermission(Permissions::ROUTES_DELIVERY_RUNS_VIEW);
         $routes = $routesAllowed ? collect(['open_work_days', 'pending_visits', 'operational_pre_sales', 'pending_delivery_stops'])->mapWithKeys(fn (string $key) => [$key => (new RouteOperationsMetricQuery($key))->resolve($context, $period)['count']])->all() : null;
 
-        if ($margin) {
-            $margin['percent'] = (float) ($today['total'] ?? 0) > 0 ? round(((float) $margin['amount'] / (float) $today['total']) * 100, 2) : null;
-        }
-
         $attention = $this->attention($stock, $receivable, $cash, $routes, $context);
 
         return [
-            'sales_today' => $today ? [...$today, 'change_percent' => $this->change($today['total'], $previous['total'])] : null,
-            'sales_month' => $month ? [...$month, 'previous_total' => $previousMonth['total'], 'change_percent' => $this->change($month['total'], $previousMonth['total'])] : null,
-            'margin_today' => $margin,
             'purchases_month' => $purchasesAllowed ? $this->purchases($context, $context->period(DashboardPeriod::THIS_MONTH)) : null,
             'inventory_value' => $inventoryValueAllowed ? $this->inventoryValue($context) : null,
-            'sales_trend' => $salesAllowed ? $this->salesTrend($context) : [],
-            'payment_mix' => $salesAllowed ? $this->paymentMix($context, $context->period(DashboardPeriod::THIS_MONTH)) : [],
-            'top_products' => $salesAllowed && ($context->hasPermission(Permissions::PRODUCTS_VIEW) || $context->hasPermission(Permissions::REPORTS_TOP_PRODUCTS_VIEW)) ? $this->topProducts($context, $context->period(DashboardPeriod::THIS_MONTH)) : [],
-            'top_customers' => $salesAllowed && $context->hasPermission(Permissions::REPORTS_SALES_BY_CUSTOMER_VIEW) ? $this->topCustomers($context, $context->period(DashboardPeriod::THIS_MONTH)) : [],
             'recent_activity' => $this->recentActivity($context, $canViewSales, $purchasesAllowed),
             'receivable' => $receivable,
             'stock' => $stock,
@@ -56,6 +88,16 @@ final class ExecutiveOverviewMetricQuery implements DashboardMetricQuery
             'attention' => $attention,
             'total_attention_count' => count($attention),
         ];
+    }
+
+    private function canViewSalesSummary(DashboardContext $context): bool
+    {
+        return $context->hasModule('pos') && $context->hasPermission(Permissions::REPORTS_SALES_SUMMARY_VIEW);
+    }
+
+    private function canViewPurchases(DashboardContext $context): bool
+    {
+        return $context->hasModule('purchases') && $context->hasPermission(Permissions::PURCHASES_VIEW);
     }
 
     private function sales(DashboardContext $context, DashboardPeriod $period): array
@@ -102,11 +144,11 @@ final class ExecutiveOverviewMetricQuery implements DashboardMetricQuery
         return ['amount' => number_format((float) ($summary->amount ?? 0), 2, '.', ''), 'sku_count' => (int) ($summary->sku_count ?? 0)];
     }
 
-    private function salesTrend(DashboardContext $context): array
+    private function salesTrend(DashboardContext $context, ReportDateRange $range): array
     {
-        $today = now()->timezone($context->timezone)->startOfDay();
-        $start = $today->copy()->subDays(13);
-        $period = DashboardPeriod::range(DashboardPeriod::CURRENT, $start, $today->copy()->endOfDay());
+        $start = $range->start->copy()->timezone($context->timezone)->startOfDay();
+        $end = $range->end->copy()->timezone($context->timezone)->startOfDay();
+        $period = DashboardPeriod::range(DashboardPeriod::CURRENT, $range->start, $range->end);
         $localDate = "DATE((sales.created_at AT TIME ZONE 'UTC') AT TIME ZONE ?)";
         $rows = $this->salesQuery($context, $period)
             ->selectRaw("{$localDate} as local_date, COUNT(*) as count, COALESCE(SUM(sales.total), 0) as total", [$context->timezone])
@@ -114,7 +156,7 @@ final class ExecutiveOverviewMetricQuery implements DashboardMetricQuery
             ->get()
             ->keyBy('local_date');
 
-        return collect(range(0, 13))->map(function (int $offset) use ($start, $rows) {
+        return collect(range(0, (int) $start->diffInDays($end)))->map(function (int $offset) use ($start, $rows) {
             $date = $start->copy()->addDays($offset);
             $key = $date->toDateString();
             $row = $rows->get($key);
@@ -233,18 +275,12 @@ final class ExecutiveOverviewMetricQuery implements DashboardMetricQuery
             ->whereBetween('created_at', [$period->start, $period->end]);
     }
 
-    private function previousDay(DashboardContext $context): DashboardPeriod
+    private function previousPeriod(DashboardContext $context, DashboardPeriod $period): DashboardPeriod
     {
-        return DashboardPeriod::for(DashboardPeriod::TODAY, $context->timezone, now()->subDay());
-    }
-
-    private function previousComparableMonth(DashboardContext $context): DashboardPeriod
-    {
-        $now = now()->timezone($context->timezone);
-        $start = $now->copy()->subMonthNoOverflow()->startOfMonth();
-        $end = $start->copy()->addDays(min($now->day, $start->daysInMonth) - 1)->endOfDay();
-
-        return DashboardPeriod::range(DashboardPeriod::CURRENT, $start, $end);
+        $start = $period->start->copy()->timezone($context->timezone)->startOfDay();
+        $end = $period->end->copy()->timezone($context->timezone)->startOfDay();
+        $days = (int) $start->diffInDays($end) + 1;
+        return DashboardPeriod::range(DashboardPeriod::CURRENT, $start->copy()->subDays($days), $start->copy()->subDay()->endOfDay());
     }
 
     private function change(string $current, string $previous): ?float

@@ -29,7 +29,9 @@ use App\Support\Reports\ReportDateRange;
 use App\Support\CsvSpreadsheet;
 use App\Support\StockAvailability;
 use App\Services\Dashboard\DashboardContext;
+use App\Services\Dashboard\DashboardProfileResolver;
 use App\Services\Dashboard\DashboardService;
+use App\Services\Dashboard\Metrics\ExecutiveOverviewMetricQuery;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Carbon;
@@ -79,8 +81,23 @@ class ReportController extends Controller
         $business = Business::query()->findOrFail($businessId);
         $context = DashboardContext::forUser($business, $request->user());
 
+        $profile = app(DashboardProfileResolver::class)->resolve($context);
+        $dashboard = app(DashboardService::class);
+        if ($profile !== 'executive') {
+            return Inertia::render('Dashboard', ['dashboard' => fn () => $dashboard->resolve($context, $profile)]);
+        }
+
+        $today = now($context->timezone)->startOfDay();
+        $indicators = ReportDateRange::forReport($request, $business, $today->toDateString(), $today->toDateString(),
+            fromField: 'indicator_from', toField: 'indicator_to');
+        $trend = ReportDateRange::forReport($request, $business, $today->copy()->subDays(13)->toDateString(), $today->toDateString(),
+            fromField: 'trend_from', toField: 'trend_to');
+        $overview = app(ExecutiveOverviewMetricQuery::class);
+
         return Inertia::render('Dashboard', [
-            'dashboard' => app(DashboardService::class)->resolve($context),
+            'dashboard' => fn () => $dashboard->resolve($context, $profile, $indicators, $trend),
+            'executiveIndicators' => Inertia::optional(fn () => $overview->indicators($context, $indicators)),
+            'executiveTrend' => Inertia::optional(fn () => $overview->trend($context, $trend)),
         ]);
     }
 

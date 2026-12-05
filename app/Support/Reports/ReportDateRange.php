@@ -39,17 +39,26 @@ class ReportDateRange
         return self::fromLocalDates($date, $date, $timezone, strict: true);
     }
 
-    public static function forReport(Request $request, ?Business $business, ?string $defaultFrom = null, ?string $defaultTo = null): self
+    public static function forReport(
+        Request $request,
+        ?Business $business,
+        ?string $defaultFrom = null,
+        ?string $defaultTo = null,
+        string $fromField = 'date_from',
+        string $toField = 'date_to',
+    ): self
     {
         $timezone = tenantTimezone($business);
         $today = now($timezone);
-        $dates = self::validatedDates($request, ['date_from', 'date_to']);
+        $dates = self::validatedDates($request, [$fromField, $toField]);
 
         return self::fromLocalDates(
-            $dates['date_from'] ?? $defaultFrom ?? $today->copy()->startOfMonth()->toDateString(),
-            $dates['date_to'] ?? $defaultTo ?? $today->toDateString(),
+            $dates[$fromField] ?? $defaultFrom ?? $today->copy()->startOfMonth()->toDateString(),
+            $dates[$toField] ?? $defaultTo ?? $today->toDateString(),
             $timezone,
             strict: true,
+            fromField: $fromField,
+            toField: $toField,
         );
     }
 
@@ -69,7 +78,14 @@ class ReportDateRange
         ])->validate();
     }
 
-    private static function fromLocalDates(string $dateFrom, string $dateTo, string $timezone, bool $strict): self
+    private static function fromLocalDates(
+        string $dateFrom,
+        string $dateTo,
+        string $timezone,
+        bool $strict,
+        string $fromField = 'date_from',
+        string $toField = 'date_to',
+    ): self
     {
         $startLocal = Carbon::parse($dateFrom, $timezone)->startOfDay();
         $endLocal = Carbon::parse($dateTo, $timezone)->endOfDay();
@@ -77,7 +93,7 @@ class ReportDateRange
         if ($endLocal->lt($startLocal)) {
             if ($strict) {
                 throw ValidationException::withMessages([
-                    'date_to' => 'La fecha Hasta debe ser igual o posterior a la fecha Desde.',
+                    $toField => 'La fecha Hasta debe ser igual o posterior a la fecha Desde.',
                 ]);
             }
 
@@ -88,8 +104,8 @@ class ReportDateRange
         if ($startLocal->copy()->addMonthsNoOverflow(3)->endOfDay()->lt($endLocal)
             || (! $strict && $startLocal->diffInMonths($endLocal) > 3)) {
             throw ValidationException::withMessages([
-                'date_from' => 'El rango máximo permitido es de 3 meses.',
-                'date_to' => 'El rango máximo permitido es de 3 meses.',
+                $fromField => 'El rango máximo permitido es de 3 meses.',
+                $toField => 'El rango máximo permitido es de 3 meses.',
             ]);
         }
 
