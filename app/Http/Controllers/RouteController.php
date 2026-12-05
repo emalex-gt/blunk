@@ -735,6 +735,8 @@ class RouteController extends Controller
         ] : null;
 
         return Inertia::render('Routes/PreSales/Show', [
+            'canEditClosedPreSale' => Permissions::userHas(request()->user(), Permissions::ROUTES_PRE_SALES_EDIT)
+                && $preSale->canEditBeforePreparation($preSale->workDay?->status),
             'preSale' => [
                 'id' => $preSale->id,
                 'status' => $preSale->status,
@@ -1129,18 +1131,23 @@ class RouteController extends Controller
     {
         $this->authorizeSellerVisit($request, $visit);
         app(RouteCashOperationGuard::class)->requireOpen((int) $visit->business_id, (int) $visit->branch_id);
-        $search = $request->string('search')->toString();
 
         if ($visit->status === 'pending') {
             $visit->update(['status' => 'in_progress', 'started_at' => now()]);
         }
 
+        return $this->renderVisit($request, $visit, $paymentMethodPolicy);
+    }
+
+    private function renderVisit(Request $request, RouteVisit $visit, RoutePreSalePaymentMethodPolicy $paymentMethodPolicy, ?PreSale $closedPreSale = null): Response
+    {
+        $search = $request->string('search')->toString();
         $branchCollectionSetting = app(RouteBranchCollectionSettingsService::class)->forBranch((int) $visit->business_id, (int) $visit->branch_id);
         $canCollectNow = $branchCollectionSetting?->collection_workflow_mode === RouteBranchCollectionSettingsService::WORKFLOW_PER_ORDER_COLLECTION
             && TenantSetting::query()->where('business_id', $visit->business_id)->value('route_collection_responsibility') !== 'delivery_agent'
             && Permissions::userHas($request->user(), Permissions::ROUTES_PRE_SALES_VIEW);
 
-        $preSale = PreSale::query()
+        $preSale = $closedPreSale?->load('items.product:id,name,code,barcode,image_url,allow_decimal_quantity') ?? PreSale::query()
             ->where('business_id', currentBusinessId())
             ->where('route_visit_id', $visit->id)
             ->where('status', '!=', 'cancelled')
@@ -1187,8 +1194,85 @@ class RouteController extends Controller
             'allowManualPrice' => $this->preSaleManualPriceEnabled(currentBusinessId()),
             'routeCash' => app(RouteCashOperationGuard::class)->status((int) $visit->business_id, (int) $visit->branch_id),
             'payment_policy' => $paymentMethodPolicy->forBranch((int) $visit->business_id, (int) $visit->branch_id),
-            'canCollectNow' => $canCollectNow,
+            'canCollectNow' => $closedPreSale === null && $canCollectNow,
+            'closedEdit' => $closedPreSale !== null,
         ]);
+    }
+
+    public function editClosedPreSale(Request $request, PreSale $preSale, RoutePreSalePaymentMethodPolicy $paymentMethodPolicy): Response|JsonResponse
+    {
+        $this->authorizeClosedPreSaleEdit($request, $preSale);
+        abort_unless($preSale->canEditBeforePreparation($preSale->workDay?->status), 409, 'La preventa ya no está disponible para editar.');
+        $visit = $this->closedPreSaleVisit($preSale);
+
+        if ($request->expectsJson()) {
+            $search = $request->string('q')->trim()->toString();
+
+            return response()->json(['products' => $search === '' ? [] : $this->preSaleProductResults($visit, $search)->values()]);
+        }
+
+        return $this->renderVisit($request, $visit, $paymentMethodPolicy, $preSale);
+    }
+
+    public function updateClosedPreSale(Request $request, PreSale $preSale, StockReservationService $reservations): RedirectResponse
+    {
+        $this->authorizeClosedPreSaleEdit($request, $preSale);
+        $data = $this->validatePreSaleSave($request, closedEdit: true);
+        $businessId = (int) $preSale->business_id;
+        $branchId = (int) $preSale->branch_id;
+        $items = array_map(fn (array $item) => [
+            ...$item,
+            'quantity' => ProductQuantityPolicy::canonicalForIdempotency($item['quantity']),
+        ], $data['items']);
+
+        app(IdempotencyService::class)->run(
+            $businessId, $branchId, $request->user()->id, 'route_closed_pre_sale_edit', $data['idempotency_key'],
+            ['pre_sale_id' => $preSale->id, 'items' => $items],
+            function () use ($preSale, $businessId, $branchId, $items, $reservations) {
+                $workDay = RouteWorkDay::query()->where('business_id', $businessId)->where('branch_id', $branchId)
+                    ->lockForUpdate()->findOrFail($preSale->route_work_day_id);
+                $locked = PreSale::query()->where('business_id', $businessId)->where('branch_id', $branchId)
+                    ->where('route_work_day_id', $workDay->id)->lockForUpdate()->findOrFail($preSale->id);
+
+                if (! $locked->canEditBeforePreparation($workDay->status)) {
+                    throw ValidationException::withMessages(['pre_sale' => 'La preventa debe estar pendiente de preparación y sin cobros ni ventas vinculados.']);
+                }
+
+                $visit = $this->closedPreSaleVisit($locked);
+                $products = $this->activePreSaleProducts($items);
+                $resolved = $this->resolvePreSaleLines($visit, $items, $products);
+                $this->syncPreSaleDraftItems($locked, $visit, $products, $resolved['lines'], $reservations);
+                $previousTotal = $locked->total;
+                $locked->update([
+                    'subtotal' => $resolved['subtotal'],
+                    'discount_total' => $resolved['discount_total'],
+                    'total' => $resolved['total'],
+                ]);
+
+                return ['result_id' => $locked->id, 'response_payload' => [
+                    'previous_total' => $previousTotal,
+                    'total' => $locked->total,
+                ]];
+            },
+            'pre_sale',
+            beforeClaim: fn () => Credits::lockInventoryConfiguration($businessId),
+        );
+
+        return redirect()->route('routes.pre-sales.show', $preSale)->with('success', 'Preventa actualizada y stock reservado.');
+    }
+
+    private function authorizeClosedPreSaleEdit(Request $request, PreSale $preSale): void
+    {
+        abort_unless((int) $preSale->business_id === currentBusinessId(), 403);
+        $this->authorizeBranch($request, (int) $preSale->branch_id);
+        abort_unless((int) $preSale->branch_id === (int) BranchInventory::activeBranch(currentBusinessId())->id, 403);
+    }
+
+    private function closedPreSaleVisit(PreSale $preSale): RouteVisit
+    {
+        return RouteVisit::query()->where('business_id', $preSale->business_id)->where('branch_id', $preSale->branch_id)
+            ->where('route_work_day_id', $preSale->route_work_day_id)
+            ->where('customer_id', $preSale->customer_id)->findOrFail($preSale->route_visit_id);
     }
 
     public function visitProductSearch(Request $request, RouteVisit $visit): JsonResponse
@@ -1382,16 +1466,16 @@ class RouteController extends Controller
         ]);
     }
 
-    public function savePreSale(Request $request, RouteVisit $visit, StockReservationService $reservations, RoutePreSalePaymentMethodPolicy $paymentMethodPolicy): RedirectResponse
+    private function validatePreSaleSave(Request $request, bool $closedEdit = false): array
     {
-        $this->authorizeSellerVisit($request, $visit);
-
-        $data = $request->validate([
+        return $request->validate([
             'idempotency_key' => ['required', 'string', 'min:8', 'max:120'],
-            'notes' => ['nullable', 'string'],
-            'payment_method' => ['nullable', 'in:cash,card,transfer,check'],
-            'collect_now' => ['sometimes', 'boolean'],
-            'collection_payment_method' => ['nullable', 'in:cash,card,transfer,check'],
+            ...($closedEdit ? [] : [
+                'notes' => ['nullable', 'string'],
+                'payment_method' => ['nullable', 'in:cash,card,transfer,check'],
+                'collect_now' => ['sometimes', 'boolean'],
+                'collection_payment_method' => ['nullable', 'in:cash,card,transfer,check'],
+            ]),
             'items' => ['required', 'array', 'min:1'],
             'items.*.product_id' => ['required', 'integer'],
             'items.*.quantity' => ['required', 'numeric', 'decimal:0,4', 'gt:0'],
@@ -1404,6 +1488,12 @@ class RouteController extends Controller
             'items.*.quantity.decimal' => 'La cantidad puede tener como máximo cuatro decimales.',
             'items.*.quantity.gt' => 'La cantidad debe ser mayor que cero.',
         ]);
+    }
+
+    public function savePreSale(Request $request, RouteVisit $visit, StockReservationService $reservations, RoutePreSalePaymentMethodPolicy $paymentMethodPolicy): RedirectResponse
+    {
+        $this->authorizeSellerVisit($request, $visit);
+        $data = $this->validatePreSaleSave($request);
 
         app(IdempotencyService::class)->run(
             currentBusinessId(),
@@ -2286,13 +2376,13 @@ class RouteController extends Controller
 
             if ($existing) {
                 $existing->update($attributes);
-                $item = $existing->fresh();
             } else {
-                $item = $preSale->items()->create($attributes);
+                $preSale->items()->create($attributes);
             }
-
-            $reservations->reservePreSaleItem($item);
         }
+
+        $preSale->unsetRelation('items');
+        $reservations->syncPreSaleReservations($preSale);
 
         return $allProductIds;
     }

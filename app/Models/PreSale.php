@@ -68,6 +68,18 @@ class PreSale extends Model
         return $this->hasMany(PreSaleItem::class);
     }
 
+    public function canEditBeforePreparation(?string $workDayStatus): bool
+    {
+        return $workDayStatus === 'closed'
+            && $this->status === self::STATUS_SUBMITTED
+            && $this->route_visit_id !== null
+            && $this->picked_at === null
+            && $this->converted_sale_id === null
+            && $this->converted_at === null
+            && ! ($this->collections_exists ?? $this->collections()->exists())
+            && ! ($this->preparation_batch_entries_exists ?? $this->preparationBatchEntries()->exists());
+    }
+
     public function branch(): BelongsTo
     {
         return $this->belongsTo(Branch::class);

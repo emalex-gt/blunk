@@ -1,11 +1,11 @@
 import AuthenticatedLayout from '@/Layouts/AuthenticatedLayout';
-import { Head, router, usePage } from '@inertiajs/react';
+import { Head, Link, router, usePage } from '@inertiajs/react';
 import { useRef, useState } from 'react';
 
 type Seller = {
     seller: { id: number; name: string | null };
     work_day_ids: number[];
-    pre_sales: { id: number; total: number }[];
+    pre_sales: { id: number; total: number; editable_before_preparation: boolean }[];
     total: number;
     total_pre_sales: number;
     total_amount: number;
@@ -42,8 +42,9 @@ type Result = {
 
 type ResultRow = { work_day_id?: number; seller_id?: number; seller_name?: string | null; reason_code?: string; message?: string };
 
-export default function Index({ preparation_preview, sales_preview, stock_deduction_timing, fel_enabled }: {
+export default function Index({ preparation_preview, can_edit_closed_pre_sales, sales_preview, stock_deduction_timing, fel_enabled }: {
     preparation_preview: Preview;
+    can_edit_closed_pre_sales: boolean;
     sales_preview: Preview;
     stock_deduction_timing: 'picking' | 'invoice';
     fel_enabled: boolean;
@@ -109,7 +110,28 @@ export default function Index({ preparation_preview, sales_preview, stock_deduct
                 <h2 className="font-semibold text-slate-950">Por vendedor</h2>
                 {preparation_preview.summary.pre_sales === 0
                     ? <p className="mt-3 text-sm text-slate-500">No hay pedidos pendientes de preparar o generar.</p>
-                    : <div className="mt-4 grid gap-3 md:grid-cols-2">{preparation_preview.sellers.map(group => <article key={group.seller.id} className="rounded-lg border border-slate-200 p-4"><h3 className="font-semibold">{group.seller.name ?? `Vendedor #${group.seller.id}`}</h3><p className="mt-2 text-sm text-slate-600">{group.total_pre_sales} pedidos · Q {money(group.total_amount)}</p><p className="text-sm text-slate-600">Pendientes de preparar: {group.preparation_eligible_count}</p><p className="text-sm text-slate-600">Preparados para generar: {group.prepared_count}</p></article>)}</div>}
+                    : <div className="mt-4 grid gap-3 md:grid-cols-2">
+                        {preparation_preview.sellers.map(group => {
+                            const editable = can_edit_closed_pre_sales ? group.pre_sales.filter(order => order.editable_before_preparation) : [];
+                            return <article key={group.seller.id} className="rounded-lg border border-slate-200 p-4">
+                                <h3 className="font-semibold">{group.seller.name ?? `Vendedor #${group.seller.id}`}</h3>
+                                <p className="mt-2 text-sm text-slate-600">{group.total_pre_sales} pedidos · Q {money(group.total_amount)}</p>
+                                <p className="text-sm text-slate-600">Pendientes de preparar: {group.preparation_eligible_count}</p>
+                                <p className="text-sm text-slate-600">Preparados para generar: {group.prepared_count}</p>
+                                {editable.length > 0 && <details className="mt-2 text-sm">
+                                    <summary className="cursor-pointer font-medium text-slate-700">Preventas editables ({editable.length})</summary>
+                                    <ul className="mt-2 space-y-1">
+                                        {editable.map(order => <li key={order.id}>
+                                            <Link href={route('routes.pre-sales.closed-edit', order.id)} className="font-semibold text-orange-700 hover:underline">
+                                                Editar preventa #{order.id}
+                                            </Link>
+                                            <span className="ml-2 text-slate-600">Q {money(order.total)}</span>
+                                        </li>)}
+                                    </ul>
+                                </details>}
+                            </article>;
+                        })}
+                    </div>}
             </section>
 
             <section className="rounded-lg border border-slate-200 bg-white p-5 text-sm shadow-sm"><p><strong>Inventario:</strong> {stock_deduction_timing === 'picking' ? 'El inventario ya fue descontado durante preparación.' : 'Se descontará al generar las ventas.'}</p><p className="mt-1"><strong>Facturación electrónica:</strong> {fel_enabled ? 'según la configuración existente.' : 'desactivada.'}</p></section>

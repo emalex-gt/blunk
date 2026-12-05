@@ -1154,6 +1154,11 @@ class RoutesPreSalesTest extends TestCase
     public function test_creating_and_editing_pre_sale_updates_stock_reservation_and_available_stock(): void
     {
         [$business, , $branch] = $this->tenant(role: 'owner', allowNegativeStock: false);
+        app(RouteBranchCollectionSettingsService::class)->save($business->id, $branch, [
+            'collection_workflow_mode' => 'per_order_collection',
+            'allowed_payment_methods' => ['cash'],
+            'primary_payment_method' => 'cash',
+        ]);
         $seller = $this->user($business, $branch, 'pre_seller');
         $product = $this->product($business, $branch, stock: 10, salePrice: 100);
         $visit = $this->startedVisit($business, $branch, $seller);
@@ -1161,6 +1166,7 @@ class RoutesPreSalesTest extends TestCase
         $this->actingAs($seller)
             ->post(route('routes.mobile.visits.pre-sale.store', $visit), [
                 'idempotency_key' => 'test-route-'.str_replace('.', '-', uniqid('', true)),
+                'payment_method' => 'cash',
                 'items' => [['product_id' => $product->id, 'quantity' => 5, 'discount' => 0]],
             ])
             ->assertSessionHasNoErrors();

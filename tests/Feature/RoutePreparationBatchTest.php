@@ -12,7 +12,9 @@ use App\Models\PreSaleItem;
 use App\Models\Product;
 use App\Models\ProductBranchStock;
 use App\Models\Purchase;
+use App\Models\RoutePreSaleCollection;
 use App\Models\RoutePreparationBatch;
+use App\Models\RouteVisit;
 use App\Models\RouteWorkDay;
 use App\Models\RouteZone;
 use App\Models\Sale;
@@ -24,10 +26,12 @@ use App\Models\TenantModule;
 use App\Models\User;
 use App\Services\Routes\RoutePreparationBatchService;
 use App\Services\Routes\RoutePreparationDocuments;
+use App\Services\Routes\RouteGlobalOperationsService;
 use App\Services\BranchAccessService;
 use App\Services\Routes\RoutePreSalePreparationService;
 use App\Support\BranchInventory;
 use App\Support\Permissions;
+use Illuminate\Database\QueryException;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Facades\DB;
@@ -47,6 +51,173 @@ class RoutePreparationBatchTest extends TestCase
 
         $this->withoutVite();
         Permissions::syncDefaults();
+    }
+
+    public function test_closed_presale_edit_updates_reservations_before_global_preparation(): void
+    {
+        [$business, $branch, $user, $preSale, $item, $product] = $this->preSale('invoice');
+        $this->attachVisitForClosedEdit($preSale);
+        $originalSubmission = $preSale->submitted_at;
+        $stockMovements = StockMovement::query()->count();
+        $extra = $product->replicate()->fill(['code' => 'EXTRA-'.uniqid()]);
+        $extra->save();
+        ProductBranchStock::query()->create(['business_id' => $business->id, 'branch_id' => $branch->id, 'product_id' => $extra->id, 'stock' => 10]);
+        $payload = ['idempotency_key' => 'edit-closed-presale', 'items' => [
+            ['product_id' => $product->id, 'quantity' => 5],
+            ['product_id' => $extra->id, 'quantity' => 2],
+        ]];
+
+        $this->actingAs($user)->get(route('routes.pre-sales.closed-edit', $preSale))
+            ->assertInertia(fn (Assert $page) => $page->component('Routes/Mobile/Visit')->where('closedEdit', true));
+        $this->get(route('routes.pre-sales.show', $preSale))
+            ->assertInertia(fn (Assert $page) => $page->where('canEditClosedPreSale', true));
+        $this->get(route('routes.global-operations.index'))
+            ->assertInertia(fn (Assert $page) => $page->where('can_edit_closed_pre_sales', true)
+                ->where('preparation_preview.sellers.0.pre_sales.0.editable_before_preparation', true));
+        $this->post(route('routes.pre-sales.closed-edit.save', $preSale), $payload)
+            ->assertRedirect(route('routes.pre-sales.show', $preSale))->assertSessionHasNoErrors();
+        $this->assertSame('140.00', $preSale->fresh()->total);
+        $this->assertDatabaseHas('stock_reservations', ['source_id' => $preSale->id, 'product_id' => $extra->id, 'status' => 'active', 'quantity' => 2]);
+        $this->assertDatabaseHas('operation_idempotency_keys', [
+            'user_id' => $user->id, 'operation_type' => 'route_closed_pre_sale_edit', 'result_id' => (string) $preSale->id,
+        ]);
+        $this->post(route('routes.pre-sales.closed-edit.save', $preSale), [
+            'idempotency_key' => 'closed-edit-insufficient-stock', 'items' => [['product_id' => $product->id, 'quantity' => 11]],
+        ])->assertSessionHasErrors();
+        $this->assertSame('140.00', $preSale->fresh()->total);
+        $this->assertDatabaseHas('stock_reservations', ['source_item_id' => $item->id, 'status' => 'active', 'quantity' => 5]);
+        $this->assertSame(2, $preSale->items()->count());
+        $this->post(route('routes.pre-sales.closed-edit.save', $preSale), [
+            'idempotency_key' => 'edit-closed-remove-and-reduce',
+            'items' => [['product_id' => $product->id, 'quantity' => 4, 'discount' => 3]],
+        ])->assertSessionHasNoErrors();
+        $this->assertSame('77.00', $preSale->fresh()->total);
+        $this->assertTrue($originalSubmission->equalTo($preSale->fresh()->submitted_at));
+        $this->assertSame('closed', $preSale->workDay->fresh()->status);
+        $this->assertDatabaseHas('stock_reservations', ['source_item_id' => $item->id, 'status' => 'active', 'quantity' => 4]);
+        $this->assertDatabaseHas('stock_reservations', ['source_id' => $preSale->id, 'product_id' => $extra->id, 'status' => 'released']);
+        $this->assertDatabaseHas('product_branch_stocks', ['branch_id' => $branch->id, 'product_id' => $product->id, 'stock' => 10]);
+        $this->assertSame($stockMovements, StockMovement::query()->count());
+
+        app(RouteGlobalOperationsService::class)->prepareAll($user, 'prepare-after-closed-edit');
+        $this->assertDatabaseHas('pre_sale_items', ['id' => $item->id, 'picked_quantity' => 4, 'total' => 77]);
+        $this->post(route('routes.pre-sales.closed-edit.save', $preSale), [
+            ...$payload, 'idempotency_key' => 'edit-after-preparation',
+        ])->assertSessionHasErrors('pre_sale');
+    }
+
+    public function test_closed_presale_edit_enforces_scope_permissions_and_commercial_state(): void
+    {
+        [$business, $branch, $owner, $preSale, , $product] = $this->preSale('invoice');
+        $this->attachVisitForClosedEdit($preSale);
+        $url = route('routes.pre-sales.closed-edit.save', $preSale);
+        $payload = ['idempotency_key' => 'protected-closed-pre-sale', 'items' => [['product_id' => $product->id, 'quantity' => 4]]];
+        $cashier = User::factory()->create(['business_id' => $business->id, 'current_branch_id' => $branch->id]);
+        Permissions::assignRole($cashier, 'cashier');
+        $this->actingAs($cashier)->post($url, $payload)->assertForbidden();
+
+        [, , $otherTenant] = $this->preSale('invoice');
+        $this->actingAs($otherTenant)->post($url, $payload)->assertForbidden();
+        $otherBranch = Branch::query()->create(['business_id' => $business->id, 'name' => 'Otra sucursal', 'code' => 'OTRA', 'is_active' => true]);
+        $otherBranchOwner = User::factory()->create(['business_id' => $business->id, 'current_branch_id' => $otherBranch->id]);
+        Permissions::assignRole($otherBranchOwner, 'owner');
+        $this->actingAs($otherBranchOwner)->post($url, $payload)->assertForbidden();
+
+        $preSale->update(['status' => PreSale::STATUS_CONVERTED, 'converted_at' => now()]);
+        $this->actingAs($owner)->post($url, $payload)->assertSessionHasErrors('pre_sale');
+        $preSale->update(['status' => PreSale::STATUS_SUBMITTED, 'converted_at' => null]);
+        RoutePreSaleCollection::query()->create([
+            'business_id' => $business->id, 'branch_id' => $branch->id, 'pre_sale_id' => $preSale->id,
+            'collected_by' => $owner->id, 'recorded_by' => $owner->id, 'amount' => 60,
+            'payment_method' => 'cash', 'collected_at' => now(), 'status' => 'captured', 'custody_status' => 'held_by_collector',
+        ]);
+        $this->post($url, [...$payload, 'idempotency_key' => 'closed-edit-with-linked-collection'])->assertSessionHasErrors('pre_sale');
+        $this->assertSame('60.00', $preSale->fresh()->total);
+        $this->assertDatabaseHas('stock_reservations', ['source_id' => $preSale->id, 'status' => 'active', 'quantity' => 3]);
+    }
+
+    public function test_closed_presale_edit_and_global_preparation_serialize_on_the_work_day(): void
+    {
+        $default = DB::getDefaultConnection();
+        $this->assertSame('testing', app()->environment());
+        $this->assertSame('blunk_test', DB::connection()->getDatabaseName());
+        $this->assertSame('pgsql', DB::connection()->getDriverName());
+        $schema = 'route_edit_race_'.bin2hex(random_bytes(6));
+        $original = config("database.connections.{$default}");
+        $config = array_replace($original, ['search_path' => $schema]);
+        config([
+            'database.connections.route_edit_admin' => $original,
+            'database.connections.route_edit_primary' => $config,
+            'database.connections.route_edit_contender' => $config,
+        ]);
+        DB::connection('route_edit_admin')->statement('CREATE SCHEMA "'.$schema.'"');
+
+        try {
+            DB::usingConnection('route_edit_primary', function (): void {
+                $this->artisan('migrate', ['--database' => 'route_edit_primary'])->assertExitCode(0);
+                Permissions::syncDefaults();
+                [, , $user, $preSale, $item, $product] = $this->preSale('invoice');
+                $this->attachVisitForClosedEdit($preSale);
+                $this->actingAs($user)->withoutExceptionHandling([ValidationException::class]);
+                $contender = DB::connection('route_edit_contender');
+                $contender->statement("SET lock_timeout = '250ms'");
+                $this->assertNotSame(DB::scalar('SELECT pg_backend_pid()'), $contender->scalar('SELECT pg_backend_pid()'));
+                $edit = fn (string $key, int $quantity) => $this->postJson(route('routes.pre-sales.closed-edit.save', $preSale), [
+                    'idempotency_key' => $key, 'items' => [['product_id' => $product->id, 'quantity' => $quantity]],
+                ]);
+                $prepare = fn () => app(RouteGlobalOperationsService::class)->prepareAll($user, 'race-global-preparation');
+
+                DB::transaction(function () use ($edit, $prepare): void {
+                    $edit('race-edit-winner', 4)->assertRedirect();
+                    $competing = DB::usingConnection('route_edit_contender', $prepare);
+                    $this->assertEmpty($competing['processed']);
+                    $this->assertCount(1, $competing['failed']);
+                    $this->assertStringContainsString('55P03', $competing['failed'][0]['message']);
+                    $this->assertStringContainsString('from "route_work_days"', strtolower($competing['failed'][0]['message']));
+                });
+                DB::transaction(function () use ($edit, $prepare): void {
+                    $result = $prepare();
+                    $this->assertCount(1, $result['processed']);
+                    $this->assertRouteWorkDayLockTimeout(fn () => $edit('race-edit-contender', 6));
+                });
+                DB::usingConnection('route_edit_contender', fn () => $edit('race-edit-contender', 6))
+                    ->assertUnprocessable()->assertJsonValidationErrors('pre_sale');
+                $this->assertDatabaseHas('pre_sale_items', ['id' => $item->id, 'quantity' => 4, 'picked_quantity' => 4]);
+                $this->assertDatabaseHas('stock_reservations', ['source_item_id' => $item->id, 'status' => 'active', 'quantity' => 4]);
+                $this->assertDatabaseCount('route_preparation_batches', 1);
+            });
+        } finally {
+            DB::purge('route_edit_contender');
+            DB::purge('route_edit_primary');
+            DB::connection('route_edit_admin')->statement('DROP SCHEMA "'.$schema.'" CASCADE');
+            DB::purge('route_edit_admin');
+        }
+    }
+
+    private function assertRouteWorkDayLockTimeout(callable $operation): void
+    {
+        try {
+            DB::usingConnection('route_edit_contender', $operation);
+            $this->fail('La operación concurrente debía esperar el bloqueo de la jornada.');
+        } catch (QueryException $exception) {
+            $this->assertSame('55P03', $exception->errorInfo[0]);
+            $this->assertStringContainsString('from "route_work_days"', strtolower($exception->getSql()));
+            $this->assertStringContainsString('for update', strtolower($exception->getSql()));
+        }
+    }
+
+    private function attachVisitForClosedEdit(PreSale $preSale): void
+    {
+        $visit = RouteVisit::query()->create([
+            'business_id' => $preSale->business_id,
+            'branch_id' => $preSale->branch_id,
+            'route_work_day_id' => $preSale->route_work_day_id,
+            'route_zone_id' => $preSale->route_zone_id,
+            'customer_id' => $preSale->customer_id,
+            'seller_id' => $preSale->seller_id,
+            'status' => 'with_pre_sale',
+        ]);
+        $preSale->update(['route_visit_id' => $visit->id]);
     }
 
     public function test_preparation_reports_share_order_and_keep_per_seller_products_and_totals(): void

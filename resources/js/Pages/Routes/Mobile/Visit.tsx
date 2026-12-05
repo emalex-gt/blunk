@@ -71,6 +71,7 @@ export default function Visit({
     allowNegativeStock,
     allowManualPrice,
     routeCash,
+    closedEdit = false,
     payment_policy,
     canCollectNow,
 }: {
@@ -100,6 +101,7 @@ export default function Visit({
     allowNegativeStock: boolean;
     allowManualPrice: boolean;
     routeCash: { is_open: boolean };
+    closedEdit?: boolean;
     payment_policy: { active: boolean; allowed_methods: ('cash' | 'card' | 'transfer' | 'check')[]; primary_method: 'cash' | 'card' | 'transfer' | 'check' | null; default_method: 'cash' | 'card' | 'transfer' | 'check' | null };
     canCollectNow: boolean;
 }) {
@@ -152,9 +154,10 @@ export default function Visit({
     const visitIsWithoutSale = visit.status === 'without_sale';
     const preSaleCanBeEdited = Boolean(preSale && ['draft', 'submitted'].includes(preSale.status) && visit.work_day?.status === 'open');
     const preSaleIsDraft = preSale?.status === 'draft';
-    const [editingPreSale, setEditingPreSale] = useState(!preSale || preSaleIsDraft);
-    const canModifyPreSale = workDayIsOpen && routeCash.is_open && (!preSale || (preSaleCanBeEdited && editingPreSale));
-    const preSaleIsFrozen = Boolean(preSale && !preSaleCanBeEdited);
+    const [editingPreSale, setEditingPreSale] = useState(closedEdit || !preSale || preSaleIsDraft);
+    const canModifyPreSale = closedEdit || (workDayIsOpen && routeCash.is_open && (!preSale || (preSaleCanBeEdited && editingPreSale)));
+    const preSaleIsFrozen = Boolean(preSale && !closedEdit && !preSaleCanBeEdited);
+    const closedEditUrl = closedEdit && preSale ? route('routes.pre-sales.closed-edit', preSale.id) : null;
     const [confirmation, setConfirmation] = useState<Confirmation>(null);
     const [editingCustomer, setEditingCustomer] = useState(false);
     const [searchTerm, setSearchTerm] = useState(filters.search ?? '');
@@ -505,7 +508,8 @@ export default function Visit({
             setSearchTouched(true);
 
             try {
-                const response = await fetch(`${route('routes.mobile.visits.products.search', visit.id)}?q=${encodeURIComponent(value)}`, {
+                const searchUrl = closedEditUrl ?? route('routes.mobile.visits.products.search', visit.id);
+                const response = await fetch(`${searchUrl}?q=${encodeURIComponent(value)}`, {
                     headers: { Accept: 'application/json' },
                     signal: controller.signal,
                 });
@@ -529,7 +533,7 @@ export default function Visit({
             controller.abort();
             window.clearTimeout(timer);
         };
-    }, [searchTerm, visit.id]);
+    }, [searchTerm, visit.id, closedEditUrl]);
 
     const addProduct = (product: Product) => {
         if (!allowNegativeStock && compareQuantities(product.available_stock, product.allow_decimal_quantity ? '0.0001' : '1') < 0) {
@@ -677,9 +681,12 @@ export default function Visit({
 
         submitLockedRef.current = true;
         form.setData('idempotency_key', preSaleKey);
-        form.post(route('routes.mobile.visits.pre-sale.store', visit.id), {
+        form.post(closedEditUrl && preSale
+            ? route('routes.pre-sales.closed-edit.save', preSale.id)
+            : route('routes.mobile.visits.pre-sale.store', visit.id), {
             preserveScroll: true,
             onSuccess: () => {
+                if (closedEdit) return;
                 const nextKey = makeOperationKey('route-pre-sale');
                 setPreSaleKey(nextKey);
                 setEditingPreSale(false);
@@ -702,7 +709,7 @@ export default function Visit({
     };
 
     const requestSavePreSale = () => {
-        if (!allowedPaymentOptions.some(([method]) => method === form.data.payment_method)) {
+        if (!closedEdit && !allowedPaymentOptions.some(([method]) => method === form.data.payment_method)) {
             form.setError('payment_method', 'Selecciona una forma de pago antes de guardar la preventa.');
             paymentMethodRef.current?.focus();
             return;
@@ -824,10 +831,10 @@ export default function Visit({
         <AuthenticatedLayout>
             <Head title={`Visita ${visit.customer.commercial_name || visit.customer.name}`} />
             <div className="mx-auto max-w-xl space-y-3 px-4 pb-32 pt-3 landscape:max-w-screen-2xl landscape:space-y-2 landscape:px-4 landscape:pb-20 landscape:pt-2">
-                {!routeCash.is_open && <div className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm font-semibold text-amber-900">No hay caja abierta para operar rutas y registrar comprobantes.</div>}
+                {!closedEdit && !routeCash.is_open && <div className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm font-semibold text-amber-900">No hay caja abierta para operar rutas y registrar comprobantes.</div>}
                 <nav aria-label="Navegación de la visita" className="sticky top-0 z-10 py-1">
                     <Link
-                        href={route('routes.mobile.work-days.show', visit.route_work_day_id)}
+                        href={closedEdit && preSale ? route('routes.pre-sales.show', preSale.id) : route('routes.mobile.work-days.show', visit.route_work_day_id)}
                         preserveState={false}
                         preserveScroll={false}
                         onClick={(event) => {
@@ -838,7 +845,7 @@ export default function Visit({
                         }}
                         className="inline-flex min-h-11 min-w-11 items-center gap-2 rounded-xl border border-slate-300 bg-white px-3 text-sm font-semibold text-slate-900 shadow-sm hover:bg-slate-100"
                     >
-                        <span aria-hidden="true">&#8592;</span> Volver a la jornada
+                        <span aria-hidden="true">&#8592;</span> {closedEdit ? 'Volver a la preventa' : 'Volver a la jornada'}
                     </Link>
                     {returnNotice && (draftSyncing || draftSyncError || form.processing) && <p role="status" className="mt-1 rounded bg-white px-2 py-1 text-xs text-slate-700">
                         Espera a que termine el guardado. Si la reserva falla, vuelve a intentarlo antes de regresar.
@@ -849,9 +856,9 @@ export default function Visit({
                         <h1 className="min-w-0 flex-1 truncate text-lg font-semibold leading-6 text-slate-950 landscape:text-xl" title={visit.customer.commercial_name || visit.customer.name}>
                             {visit.customer.commercial_name || visit.customer.name}
                         </h1>
-                        <button type="button" onClick={() => setEditingCustomer((value) => !value)} className="shrink-0 rounded-lg bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-700 ring-1 ring-slate-200">
+                        {!closedEdit && <button type="button" onClick={() => setEditingCustomer((value) => !value)} className="shrink-0 rounded-lg bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-700 ring-1 ring-slate-200">
                             Editar cliente
-                        </button>
+                        </button>}
                         {preSaleCanBeEdited && !editingPreSale && (
                             <button type="button" onClick={requestEditPreSale} className="shrink-0 rounded-lg bg-orange-600 px-2.5 py-1.5 text-xs font-semibold text-white shadow-sm">
                                 Editar orden
@@ -991,7 +998,7 @@ export default function Visit({
 
                 <div className="min-w-0 rounded-xl bg-white p-4 shadow-sm ring-1 ring-slate-200">
                     <h2 className="font-semibold text-slate-950">Preventa</h2>
-                    <label className="mt-3 block text-sm font-medium text-slate-700">
+                    {!closedEdit && <label className="mt-3 block text-sm font-medium text-slate-700">
                         Forma de pago acordada
                         <select ref={paymentMethodRef} value={form.data.payment_method} disabled={!canModifyPreSale} onChange={(event) => { form.setData('payment_method', event.target.value as 'cash' | 'card' | 'transfer' | 'check' | ''); form.clearErrors('payment_method'); }} className={`mt-1 h-10 w-full rounded-lg text-sm disabled:bg-slate-100 ${form.errors.payment_method ? 'border-red-500 ring-1 ring-red-500' : 'border-slate-200'}`}>
                                 <option value="">Selecciona una forma de pago</option>
@@ -999,7 +1006,7 @@ export default function Visit({
                             </select>
                         {existingMethodIsInvalid && <p className="mt-1 text-xs font-semibold text-amber-700">El método acordado actualmente ya no está disponible para esta sucursal. Selecciona una forma de pago válida.</p>}
                         {form.errors.payment_method && <p className="mt-1 text-xs font-semibold text-red-600">{form.errors.payment_method}</p>}
-                    </label>
+                    </label>}
                     {canCollectNow && canModifyPreSale && (
                         <div className="mt-4 rounded-xl border border-orange-100 bg-orange-50 p-3">
                             <label className="flex items-center gap-2 text-sm font-semibold text-slate-800">

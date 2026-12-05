@@ -21,6 +21,7 @@ class RouteGlobalOperationsController extends Controller
 
         return Inertia::render('Routes/GlobalOperations/Index', [
             'preparation_preview' => $operations->preparationPreview($businessId, $branchId),
+            'can_edit_closed_pre_sales' => Permissions::userHas($request->user(), Permissions::ROUTES_PRE_SALES_EDIT),
             'sales_preview' => $operations->salesPreview($businessId, $branchId),
             'stock_deduction_timing' => TenantSetting::query()->where('business_id', $businessId)->value('route_pre_sale_stock_deduction_timing') === 'picking' ? 'picking' : 'invoice',
             'fel_enabled' => (bool) config('fel.route_automation_enabled'),

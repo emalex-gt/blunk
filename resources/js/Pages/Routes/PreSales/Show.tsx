@@ -79,11 +79,11 @@ type InvoiceOptions = {
 
 type FelState = { status: 'not_requested' | 'pending' | 'failed' | 'unknown' | 'certified'; error_message?: string | null; uuid?: string | null };
 type PostCollection = { entry_id: number; eligible: boolean; sale_id: number; total: number; agreed_method: 'cash' | 'card' | 'transfer' | 'check' | null; payment_policy: { available: boolean; allowed_methods: ('cash' | 'card' | 'transfer' | 'check')[]; reason: string | null }; active_collection: { id: number; payment_method: 'cash' | 'card' | 'transfer' | 'check'; collected_by?: Related | null; recorded_by?: Related | null; collected_at?: string | null } | null; history: Array<{ id: number; status: string; payment_method: string; collected_at?: string | null; reversal?: { reason_code: string; explanation: string } | null }>; reversal_context: { state: string; available: boolean; message: string; requires_cash_adjustment_confirmation: boolean } | null; can_collect: boolean; can_override: boolean; can_reverse: boolean; collectors: Related[] };
-type Props = { preSale: PreSale; canInvoice: boolean; canCertifyFel: boolean; canRegisterCollection: boolean; canOverrideCollection: boolean; requiresCollectionOverride: boolean; collectionCollectors: Related[]; invoiceOptions: InvoiceOptions; stockDeductionTiming: 'picking' | 'invoice'; routeCash: { is_open: boolean }; postConversionCollection: PostCollection | null };
+type Props = { preSale: PreSale; canEditClosedPreSale: boolean; canInvoice: boolean; canCertifyFel: boolean; canRegisterCollection: boolean; canOverrideCollection: boolean; requiresCollectionOverride: boolean; collectionCollectors: Related[]; invoiceOptions: InvoiceOptions; stockDeductionTiming: 'picking' | 'invoice'; routeCash: { is_open: boolean }; postConversionCollection: PostCollection | null };
 
 const cancellationReasons = ['Cliente canceló', 'Producto no disponible', 'Duplicada', 'Error de captura', 'Otro'];
 
-export default function Show({ preSale, canInvoice, canCertifyFel, canRegisterCollection, canOverrideCollection, requiresCollectionOverride, collectionCollectors, invoiceOptions, stockDeductionTiming, routeCash, postConversionCollection }: Props) {
+export default function Show({ preSale, canEditClosedPreSale, canInvoice, canCertifyFel, canRegisterCollection, canOverrideCollection, requiresCollectionOverride, collectionCollectors, invoiceOptions, stockDeductionTiming, routeCash, postConversionCollection }: Props) {
     const [cancelOpen, setCancelOpen] = useState(false);
     const [invoiceOpen, setInvoiceOpen] = useState(false);
     const [collectionOpen, setCollectionOpen] = useState(false);
@@ -226,6 +226,11 @@ export default function Show({ preSale, canInvoice, canCertifyFel, canRegisterCo
                         <p className="text-sm text-slate-500">Revisión administrativa de pedido enviado desde ruta.</p>
                     </div>
                     <div className="flex flex-wrap gap-2">
+                        {canEditClosedPreSale && (
+                            <Link href={route('routes.pre-sales.closed-edit', preSale.id)} className="rounded-lg border border-slate-300 px-4 py-2 text-sm font-semibold text-slate-900 hover:bg-slate-50">
+                                Editar preventa
+                            </Link>
+                        )}
                         {routeCash.is_open && preSale.status === 'submitted' && (
                             <button onClick={markProcessing} className="rounded-lg bg-orange-600 px-4 py-2 text-sm font-semibold text-white hover:bg-orange-700">
                                 Marcar en preparación

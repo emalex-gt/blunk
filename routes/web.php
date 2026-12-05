@@ -507,6 +507,12 @@ Route::middleware('auth')->group(function () {
             Route::get('/pre-sales/{preSale}', [RouteController::class, 'showPreSale'])
                 ->middleware('permission:routes.pre_sales.admin_view')
                 ->name('pre-sales.show');
+            Route::get('/pre-sales/{preSale}/closed-edit', [RouteController::class, 'editClosedPreSale'])
+                ->middleware(['permission:routes.pre_sales.admin_view', 'permission:routes.pre_sales.edit'])
+                ->name('pre-sales.closed-edit');
+            Route::post('/pre-sales/{preSale}/closed-edit', [RouteController::class, 'updateClosedPreSale'])
+                ->middleware(['permission:routes.pre_sales.admin_view', 'permission:routes.pre_sales.edit'])
+                ->name('pre-sales.closed-edit.save');
             Route::post('/pre-sales/{preSale}/processing', [RouteController::class, 'markPreSaleProcessing'])
                 ->middleware('permission:routes.pre_sales.admin_view')
                 ->name('pre-sales.processing');

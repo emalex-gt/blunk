@@ -42,7 +42,8 @@ class RouteGlobalOperationsService
             ->where('business_id', $businessId)
             ->where('branch_id', $branchId)
             ->where('status', 'closed')
-            ->with(['seller:id,name', 'preSales' => fn ($query) => $query->where('business_id', $businessId)->where('branch_id', $branchId)->orderBy('id')])
+            ->with(['seller:id,name', 'preSales' => fn ($query) => $query->where('business_id', $businessId)->where('branch_id', $branchId)
+                ->withExists(['collections', 'preparationBatchEntries'])->orderBy('id')])
             ->orderBy('seller_id')->orderBy('id')->get();
         $sellerGroups = [];
         $blocked = [];
@@ -125,7 +126,10 @@ class RouteGlobalOperationsService
                     continue;
                 }
                 $seller['operation_work_day_ids'][] = $workDay->id;
-                $seller['pre_sales'][] = ['id' => $preSale->id, 'work_day_id' => $workDay->id, 'total' => (float) $preSale->total];
+                $seller['pre_sales'][] = [
+                    'id' => $preSale->id, 'work_day_id' => $workDay->id, 'total' => (float) $preSale->total,
+                    'editable_before_preparation' => $preSale->canEditBeforePreparation($workDay->status),
+                ];
                 $seller['total'] += (float) $preSale->total;
                 unset($seller);
             }
