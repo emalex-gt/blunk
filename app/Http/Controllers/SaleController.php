@@ -847,7 +847,7 @@ class SaleController extends Controller
                 $trustedQuotationLine = $quotation
                     ? $this->trustedQuotationLine($quotation, $item, $usedQuotationItemIds)
                     : null;
-                $commercial = $commercialV2 ? $this->reservationCommercialLine($request, $item, $product, $customer, $branch->id, $quantity, $creditLine, $creditPlanLine) : null;
+                $commercial = $commercialV2 ? $this->reservationCommercialLine($request, $item, $product, $customer, $branch->id, $quantity, $creditLine, $creditPlanLine, isset($data['reservation_general_discount'])) : null;
                 $resolvedPrice = $commercial['price'] ?? ($creditPlanLine && $creditPlanLine['commercial_mode'] === 'snapshot'
                     ? [
                         'unit_price' => (float) $creditPlanLine['unit_price'],
@@ -915,7 +915,7 @@ class SaleController extends Controller
 
             if ($commercialV2) {
                 $commercialLines = array_column($saleLines, 'commercial');
-                $commercialTotals = $this->settleReservationCommercialCart($commercialLines, $data['discount'] ?? null);
+                $commercialTotals = $this->settleReservationCommercialCart($commercialLines, $data['discount'] ?? null, $data['reservation_general_discount'] ?? null);
                 $fingerprint = $this->reservationPreviewFingerprint($businessId, $branch->id, $customer->id, $commercialLines, $commercialTotals);
                 if (! hash_equals($fingerprint, $data['reservation_preview_fingerprint'])) {
                     throw ValidationException::withMessages([
@@ -1035,7 +1035,7 @@ class SaleController extends Controller
                     ? $line['credit_plan_line']
                     : null;
                 $definitive = $line['definitive'] ?? null;
-                $generalLineDiscount = $definitive ? (float) bcadd($definitive['original_general_discount'], $definitive['additional_general_discount'], 2) : ($snapshotPlanLine
+                $generalLineDiscount = $definitive ? (float) CreditReservationCommercialInvoice::effectiveGeneralDiscount($definitive) : ($snapshotPlanLine
                     ? (float) $snapshotPlanLine['general_discount']
                     : ($generalLineDiscounts[$index] ?? 0.0));
                 $lineDiscount = $definitive ? (float) bcadd($definitive['line_discount'], (string) $generalLineDiscount, 2) : ($snapshotPlanLine
@@ -2319,6 +2319,10 @@ class SaleController extends Controller
         return [
             'reservation_invoice_version' => ['sometimes', 'required', 'integer', 'in:2'],
             'reservation_preview_fingerprint' => ['sometimes', 'required', 'string', 'regex:/\A[a-f0-9]{64}\z/'],
+            'reservation_general_discount' => ['sometimes', 'required', 'array:type,value,reason', 'required_array_keys:type,value,reason'],
+            'reservation_general_discount.type' => ['in:fixed,percent'],
+            'reservation_general_discount.value' => ['numeric', 'decimal:0,2', 'min:0'],
+            'reservation_general_discount.reason' => ['required_with:reservation_general_discount', 'string', 'max:1000'],
             'items.*.reservation_commercial' => ['sometimes', 'required', 'array:unit_price,line_discount'],
             'items.*.reservation_commercial.unit_price' => ['sometimes', 'required', 'numeric', 'decimal:0,2', 'gt:0'],
             'items.*.reservation_commercial.line_discount' => ['sometimes', 'required', 'array:type,value,reason', 'required_array_keys:type,value,reason'],
@@ -2331,6 +2335,9 @@ class SaleController extends Controller
     private function validateReservationCommercialRequest(array $data): bool
     {
         $v2 = isset($data['reservation_invoice_version']);
+        if (! $v2 && isset($data['reservation_general_discount'])) {
+            throw ValidationException::withMessages(['reservation_general_discount' => 'El descuento general heredado solo se puede modificar con el plan de facturación v2.']);
+        }
         $items = collect($data['items']);
         if ($items->contains(fn ($item) => isset($item['reservation_commercial']) && (! $v2 || ! filled($item['credit_line_id'] ?? null)))) {
             throw ValidationException::withMessages(['items' => 'Los cambios comerciales de reserva requieren una línea de reserva y un plan v2.']);
@@ -2347,7 +2354,7 @@ class SaleController extends Controller
         abort_unless(CreditReservationCommercialInvoice::enabled(), 403, 'La edición comercial de reservas todavía no está habilitada.');
         abort_unless(Permissions::userHas($request->user(), Permissions::POS_SELL)
             && Permissions::userHas($request->user(), Permissions::CREDITS_INVOICE), 403);
-        $hasDiscount = isset($data['discount']) || collect($data['items'])->contains(fn ($item) =>
+        $hasDiscount = isset($data['discount']) || isset($data['reservation_general_discount']) || collect($data['items'])->contains(fn ($item) =>
             isset($item['reservation_commercial']['line_discount']) || (float) ($item['line_discount_amount'] ?? 0) > 0);
         abort_if($hasDiscount && (! module_enabled('discounts') || ! Permissions::canApplyDiscounts($request->user())), 403,
             'No tienes permiso para modificar descuentos.');
@@ -2404,10 +2411,10 @@ class SaleController extends Controller
                         throw ValidationException::withMessages(['items' => 'La reserva no corresponde al cliente o producto seleccionado.']);
                     }
                 }
-                $lines[] = $this->reservationCommercialLine($request, $item, $product, $customer, $branch->id, $quantity, $creditLine, $planLine);
+                $lines[] = $this->reservationCommercialLine($request, $item, $product, $customer, $branch->id, $quantity, $creditLine, $planLine, isset($data['reservation_general_discount']));
             }
 
-            $settlement = $this->settleReservationCommercialCart($lines, $data['discount'] ?? null);
+            $settlement = $this->settleReservationCommercialCart($lines, $data['discount'] ?? null, $data['reservation_general_discount'] ?? null);
 
             return response()->json(['data' => $settlement + [
                 'fingerprint' => $this->reservationPreviewFingerprint($businessId, $branch->id, $customer->id, $lines, $settlement),
@@ -2415,7 +2422,7 @@ class SaleController extends Controller
         });
     }
 
-    private function reservationCommercialLine(Request $request, array $item, Product $product, ?Customer $customer, int $branchId, string $quantity, ?CreditReceiptLine $creditLine, ?array $plan): array
+    private function reservationCommercialLine(Request $request, array $item, Product $product, ?Customer $customer, int $branchId, string $quantity, ?CreditReceiptLine $creditLine, ?array $plan, bool $replaceGeneral): array
     {
         $changes = $this->normalizeReservationCommercialChanges($item['reservation_commercial'] ?? []);
         if (($plan['commercial_mode'] ?? null) === 'snapshot') {
@@ -2431,7 +2438,7 @@ class SaleController extends Controller
                 $changes['unit_price'] = number_format($price['unit_price'], 2, '.', '');
             }
             $plan = array_diff_key($plan, array_flip(CreditReservationCommercialInvoice::ORIGINAL_FIELDS))
-                + app(CreditReservationCommercialInvoice::class)->reservationTerms($plan, $changes);
+                + app(CreditReservationCommercialInvoice::class)->reservationTerms($plan, $changes, $replaceGeneral);
             $terms = $plan['definitive'];
             $reason = $changes['line_discount']['reason'] ?? $creditLine?->line_discount_reason;
         } else {
@@ -2464,12 +2471,15 @@ class SaleController extends Controller
         ];
     }
 
-    private function settleReservationCommercialCart(array $lines, ?array $discount): array
+    private function settleReservationCommercialCart(array $lines, ?array $discount, ?array $replacement): array
     {
         if ($discount !== null) {
             $discount['value'] = bcadd((string) $discount['value'], '0', 2);
         }
-        $result = app(CreditReservationCommercialInvoice::class)->settle($lines, $discount);
+        if ($replacement !== null) {
+            $replacement['value'] = bcadd((string) $replacement['value'], '0', 2);
+        }
+        $result = app(CreditReservationCommercialInvoice::class)->settle($lines, $discount, $replacement);
         $manualPriceSettings = null;
 
         return [
@@ -2565,6 +2575,9 @@ class SaleController extends Controller
                 ->values()
                 ->all(),
             'discount' => $data['discount'] ?? null,
+            ...(isset($data['reservation_general_discount']) ? ['reservation_general_discount' => [
+                'value' => bcadd((string) $data['reservation_general_discount']['value'], '0', 2),
+            ] + $data['reservation_general_discount']] : []),
             'quotation_id' => $data['quotation_id'] ?? null,
             'quotation_expired_confirmed' => (bool) ($data['quotation_expired_confirmed'] ?? false),
         ];

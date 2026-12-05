@@ -2112,10 +2112,12 @@ class CriticalPosFelFlowTest extends TestCase
         $this->assertStringContainsString('reservation_invoice_version: 2 as const', $draft);
         $this->assertStringContainsString('reservation_commercial: item.reservation_commercial', $draft);
         $this->assertStringContainsString('reservation_commercial: item.reservation_commercial', $restore);
-        $this->assertStringContainsString('setRestoredReservationV2(draft.reservation_invoice_version === 2)', $restore);
+        $this->assertStringContainsString('setRestoredReservationV2(draftUsesV2)', $restore);
+        $this->assertStringContainsString('setClassicReservationCheckout(lineIds.length > 0 && !draftUsesV2)', $restore);
         $this->assertStringContainsString('setCreditInvoiceContractRefresh((version) => version + 1)', $restore);
         $this->assertStringContainsString('<details key={creditInvoiceContractRefresh}', $source);
-        $this->assertStringContainsString('const reservationV2Blocked = hasV2Draft && !reservation_commercial_v2;', $source);
+        $this->assertStringContainsString("const reservationV2Blocked = reservationContract === 'blocked';", $source);
+        $this->assertStringContainsString("if (!creditInvoiceContractsVerified || reservationContract !== 'classic')", $source);
         $this->assertStringNotContainsString('reservation_preview_fingerprint:', $draft);
     }
 
@@ -5818,6 +5820,75 @@ class CriticalPosFelFlowTest extends TestCase
         $this->assertDatabaseCount('stock_movements', 0);
     }
 
+    public function test_v2_replaces_inherited_general_discount_only_on_reserved_lines_and_reverses_the_original_allocation(): void
+    {
+        config(['credit-reservations.commercial_invoice_v2' => true]);
+        [$business, $user] = $this->tenant(modules: ['pos', 'cash_register', 'credits', 'discounts'], role: 'owner', enableCredits: true);
+        $first = $this->product($business, stock: 10, salePrice: 10);
+        $second = $this->product($business, name: 'Segunda reserva', stock: 10, salePrice: 20);
+        $ordinary = $this->product($business, name: 'Producto ordinario', stock: 10, salePrice: 5);
+        $reservation = $this->creditPayload($first, 2);
+        $reservation['items'][] = ['product_id' => $second->id, 'quantity' => 2];
+        $reservation['discount'] = ['type' => 'percent', 'value' => '10.00', 'reason' => 'Descuento original'];
+        $this->actingAs($user)->post(route('credits.receipts.store'), $reservation)->assertSessionHasNoErrors();
+        $lines = CreditReceiptLine::query()->get()->keyBy('product_id');
+        $customer = $lines[$first->id]->receipt->customer;
+        $this->openCashRegister($business, $user);
+        $sale = $this->salePayload($first, quantity: 1, total: 34, customer: $customer->only(['id', 'name', 'doc_type', 'doc_number', 'country']), items: [
+            ['product' => $first, 'quantity' => 1, 'credit_line_id' => $lines[$first->id]->id],
+            ['product' => $second, 'quantity' => 1, 'credit_line_id' => $lines[$second->id]->id],
+            ['product' => $ordinary, 'quantity' => 1],
+        ]) + ['reservation_invoice_version' => 2];
+        $preview = ['reservation_invoice_version' => 2, 'customer_id' => $customer->id, 'items' => $sale['items']];
+        $original = $this->postJson(route('credits.invoice-preview'), $preview)->assertOk()
+            ->assertJsonPath('data.totals.original_general_discount', '3.00')->assertJsonPath('data.totals.net', '32.00')->json('data.fingerprint');
+
+        $override = ['type' => 'fixed', 'value' => '0.00', 'reason' => 'Eliminar descuento heredado'];
+        $this->postJson(route('credits.invoice-preview'), $preview + ['reservation_general_discount' => $override])->assertOk()
+            ->assertJsonPath('data.totals.net', '35.00')->assertJsonPath('data.lines.0.definitive.general_discount_override.value', '0.00');
+        $this->postJson(route('credits.invoice-preview'), $preview + [
+            'reservation_general_discount' => ['type' => 'percent', 'value' => '20.00', 'reason' => 'Sustituir por porcentaje'],
+        ])->assertOk()->assertJsonPath('data.totals.net', '29.00')
+            ->assertJsonPath('data.lines.2.definitive.net', '5.00');
+        $this->postJson(route('credits.invoice-preview'), $preview)->assertOk()->assertJsonPath('data.fingerprint', $original);
+
+        $cashier = User::factory()->create(['business_id' => $business->id, 'is_active' => true, 'all_branches_access' => true]);
+        Permissions::assignRole($cashier, 'cashier');
+        Permissions::assignDirectPermissions($cashier, [Permissions::CREDITS_INVOICE, Permissions::POS_SELL]);
+        $this->actingAs($cashier)->postJson(route('credits.invoice-preview'), $preview)->assertOk();
+        $this->postJson(route('credits.invoice-preview'), $preview + ['reservation_general_discount' => $override])->assertForbidden();
+        $this->postJson(route('sales.store'), $sale + ['reservation_general_discount' => $override])->assertForbidden();
+        $this->assertDatabaseCount('sales', 0);
+        $this->actingAs($user);
+
+        $sale['reservation_general_discount'] = ['type' => 'fixed', 'value' => '1.00', 'reason' => 'Sustituir por importe'];
+        $sale['reservation_preview_fingerprint'] = $this->postJson(route('credits.invoice-preview'), $preview + [
+            'reservation_general_discount' => $sale['reservation_general_discount'],
+        ])->assertOk()->assertJsonPath('data.totals.net', '34.00')
+            ->assertJsonPath('data.lines.0.definitive.replacement_general_discount', '0.33')
+            ->assertJsonPath('data.lines.1.definitive.replacement_general_discount', '0.67')
+            ->assertJsonPath('data.lines.2.definitive.net', '5.00')->json('data.fingerprint');
+        $this->post(route('sales.store'), $sale)->assertSessionHasNoErrors();
+        $stored = Sale::query()->sole();
+        $this->assertSame('34.00', $stored->total);
+        $this->post(route('sales.store'), $sale)->assertSessionHasNoErrors();
+        $changed = $sale;
+        $changed['reservation_general_discount']['value'] = '2.00';
+        $this->postJson(route('sales.store'), $changed)->assertConflict();
+        $this->assertDatabaseCount('sales', 1);
+        $allocations = CreditReceiptLineInvoice::query()->get()->keyBy('credit_receipt_line_id');
+        foreach ([[$first, '9.00', '2.00', '9.67'], [$second, '18.00', '4.00', '19.33']] as [$product, $originalAmount, $historicalDiscount, $invoiced]) {
+            $line = $lines[$product->id]->fresh();
+            $this->assertSame($historicalDiscount, $line->general_discount_amount);
+            $this->assertSame($originalAmount, $line->pending_total);
+            $this->assertSame($originalAmount, $allocations[$line->id]->amount);
+            $this->assertSame($invoiced, $allocations[$line->id]->definitive_commercial['net']);
+        }
+        $this->post(route('sales.cancel', $stored), ['idempotency_key' => 'res-pos-04-reversal', 'reason' => 'Corrección de prueba'])->assertSessionHasNoErrors();
+        $this->assertSame('18.00', $lines[$first->id]->fresh()->pending_total);
+        $this->assertSame('36.00', $lines[$second->id]->fresh()->pending_total);
+    }
+
     public function test_v2_credit_checkout_rejects_missing_and_stale_preview_after_catalog_repricing(): void
     {
         config(['credit-reservations.commercial_invoice_v2' => true]);
@@ -6279,8 +6350,9 @@ class CriticalPosFelFlowTest extends TestCase
         $this->assertSame('2.6250', $line->fresh()->qty_pending);
     }
 
-    public function test_decimal_credit_reservation_snapshot_fel_partial_keeps_its_exact_plan(): void
+    public function test_classic_decimal_reservation_intent_keeps_its_exact_plan_after_enabling_v2(): void
     {
+        config(['credit-reservations.commercial_invoice_v2' => false]);
         [$business, $user] = $this->tenant(
             country: 'GT',
             modules: ['pos', 'cash_register', 'credits', 'fel_gt'],
@@ -6299,8 +6371,14 @@ class CriticalPosFelFlowTest extends TestCase
         $line = CreditReceiptLine::query()->sole();
         $customer = CreditReceipt::query()->findOrFail($line->credit_receipt_id)->customer()->firstOrFail();
         $this->openCashRegister($business, $user);
-        $this->mockRealIntentPayload($this->successfulIntentCertification('UUID-CREDIT-DECIMAL-PARTIAL'));
-        $this->actingAs($user)->from(route('sales.create'))->post(route('sales.store'), $this->salePayload(
+        $session = CashRegisterSession::query()->where('business_id', $business->id)->sole();
+        $calls = 0;
+        $this->mockRealIntentPayload(function () use ($session, &$calls): array {
+            $calls++;
+            $session->update(['status' => 'closed']);
+            return ($this->successfulIntentCertification('UUID-CREDIT-DECIMAL-PARTIAL'))();
+        });
+        $payload = $this->salePayload(
             $product,
             quantity: '1.1250',
             total: 47.42,
@@ -6313,10 +6391,23 @@ class CriticalPosFelFlowTest extends TestCase
                 'country' => $customer->country,
             ],
             itemOverrides: ['credit_line_id' => $line->id],
-        ))->assertSessionHasNoErrors();
+        );
+        $this->actingAs($user)->from(route('sales.create'))->post(route('sales.store'), $payload)->assertSessionHasErrors('document_type');
 
         $intent = FiscalDocumentIntent::query()->sole();
+        $this->assertSame(FiscalDocumentIntent::CERTIFIED, $intent->status);
+        $this->assertSame(1, data_get($intent->operation_payload, 'credit_reservation_invoice_plan.version'));
+        $this->assertDatabaseCount('credit_receipt_line_invoice', 0);
+
+        config(['credit-reservations.commercial_invoice_v2' => true]);
+        $session->update(['status' => 'open']);
+        app(FiscalDocumentIntentService::class)->retryFinalization($intent);
+        $this->post(route('sales.store'), $payload)->assertSessionHasNoErrors();
+        $this->assertSame(1, $calls);
+        $this->assertDatabaseCount('sales', 1);
+        $intent->refresh();
         $allocation = CreditReceiptLineInvoice::query()->sole();
+        $this->assertNull($allocation->commercial_contract_version);
         $this->assertSame(FiscalDocumentIntent::FINALIZED, $intent->status);
         $this->assertSame('1.1250', (string) $allocation->quantity);
         $this->assertSame('47.42', (string) $allocation->total_after_discount);

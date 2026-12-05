@@ -17,14 +17,15 @@ final class CreditReservationCommercialInvoice
         return (bool) config('credit-reservations.commercial_invoice_v2');
     }
 
-    public function reservationTerms(array $plan, array $changes): array
+    public function reservationTerms(array $plan, array $changes, bool $replaceGeneral = false): array
     {
         $original = array_intersect_key($plan, array_flip(self::ORIGINAL_FIELDS));
         $price = isset($changes['unit_price']) ? bcadd((string) $changes['unit_price'], '0', 2) : $original['unit_price'];
         $gross = bccomp($price, $original['unit_price'], 2) === 0 ? $original['gross'] : self::round(bcmul($price, $plan['quantity'], 8));
         $override = $changes['line_discount'] ?? null;
         $line = $override === null ? $original['line_discount'] : self::discount($override, $gross);
-        $net = bcsub(bcsub($gross, $line, 2), $original['general_discount'], 2);
+        $inheritedGeneral = $replaceGeneral ? '0.00' : $original['general_discount'];
+        $net = bcsub(bcsub($gross, $line, 2), $inheritedGeneral, 2);
         if (bccomp($net, '0', 2) < 0 || ($override !== null && bccomp($line, '0', 2) > 0 && bccomp($line, $gross, 2) >= 0)) {
             throw ValidationException::withMessages(['items' => 'El precio definitivo no admite los descuentos de la línea. Ajusta el precio o sustituye el descuento de línea.']);
         }
@@ -34,28 +35,68 @@ final class CreditReservationCommercialInvoice
             'original' => $original,
             'definitive' => [
                 'unit_price' => $price, 'gross' => $gross, 'line_discount' => $line,
-                'original_general_discount' => $original['general_discount'], 'additional_general_discount' => '0.00',
+                'original_general_discount' => $inheritedGeneral, 'additional_general_discount' => '0.00',
                 'unit_price_overridden' => isset($changes['unit_price']), 'line_discount_override' => $override, 'net' => $net,
             ],
         ];
     }
 
     /** @param list<array{key:string, terms:array}> $lines */
-    public function settle(array $lines, ?array $general): array
+    public function settle(array $lines, ?array $general, ?array $replacement = null): array
+    {
+        $totals = ['gross' => '0.00', 'line_discount' => '0.00', 'original_general_discount' => '0.00', 'additional_general_discount' => '0.00', 'net' => '0.00'];
+        if ($replacement !== null) {
+            if ($replacement['type'] === 'percent' && bccomp($replacement['value'], '100', 2) >= 0) {
+                throw ValidationException::withMessages(['reservation_general_discount.value' => 'El descuento general debe ser menor que el 100 %.']);
+            }
+            $reserved = array_filter($lines, fn ($line) => isset($line['plan']['original']));
+            if ($reserved === []) {
+                throw ValidationException::withMessages(['reservation_general_discount' => 'Selecciona líneas de reserva con snapshot comercial para cambiar su descuento general.']);
+            }
+            $totals['replacement_general_discount'] = '0.00';
+            $shares = $this->allocateGeneral($reserved, $replacement, 'reservation_general_discount.value', 'sustituto');
+            foreach ($shares as $index => $share) {
+                $terms = &$lines[$index]['terms'];
+                $terms['replacement_general_discount'] = $share;
+                $terms['general_discount_override'] = $replacement;
+                $terms['net'] = bcsub($terms['net'], $share, 2);
+                unset($terms);
+            }
+        }
+
+        $shares = $this->allocateGeneral($lines, $general, 'discount.value', 'adicional');
+        foreach ($lines as $index => &$line) {
+            $terms = &$line['terms'];
+            $terms['additional_general_discount'] = $shares[$index];
+            $terms['net'] = bcsub($terms['net'], $shares[$index], 2);
+            if ($general !== null && bccomp($shares[$index], '0', 2) > 0) {
+                $terms['additional_general_terms'] = $general;
+            }
+            foreach ($totals as $key => $value) {
+                $totals[$key] = bcadd($value, $terms[$key] ?? '0.00', 2);
+            }
+            unset($terms);
+        }
+        unset($line);
+
+        return ['lines' => array_column($lines, 'terms'), 'totals' => $totals];
+    }
+
+    private function allocateGeneral(array $lines, ?array $discount, string $field, string $label): array
     {
         $eligible = '0.00';
         foreach ($lines as $line) {
             $eligible = bcadd($eligible, $line['terms']['net'], 2);
         }
-        $additional = $general === null ? '0.00' : self::discount($general, $eligible);
-        if (bccomp($additional, '0', 2) > 0 && bccomp($additional, $eligible, 2) >= 0) {
-            throw ValidationException::withMessages(['discount.value' => 'El descuento general adicional debe ser menor que la base restante.']);
+        $amount = $discount === null ? '0.00' : self::discount($discount, $eligible);
+        if (bccomp($amount, '0', 2) > 0 && bccomp($amount, $eligible, 2) >= 0) {
+            throw ValidationException::withMessages([$field => "El descuento general {$label} debe ser menor que la base restante."]);
         }
 
         // Allocate integral cents; larger remainders win, with a durable
         // cart line key as the tie-breaker.
         $base = bcmul($eligible, '100', 0);
-        $cents = bcmul($additional, '100', 0);
+        $cents = bcmul($amount, '100', 0);
         $residue = $cents;
         $shares = [];
         $order = [];
@@ -71,25 +112,20 @@ final class CreditReservationCommercialInvoice
             $shares[$index] = bcadd($shares[$index], '1', 0);
         }
 
-        $totals = ['gross' => '0.00', 'line_discount' => '0.00', 'original_general_discount' => '0.00', 'additional_general_discount' => '0.00', 'net' => '0.00'];
-        foreach ($lines as $index => &$line) {
-            $terms = &$line['terms'];
-            $terms['additional_general_discount'] = bcdiv($shares[$index], '100', 2);
-            $terms['net'] = bcsub($terms['net'], $terms['additional_general_discount'], 2);
-            if ($general !== null && bccomp($terms['additional_general_discount'], '0', 2) > 0) {
-                if (bccomp($terms['net'], '0', 2) <= 0) {
-                    throw ValidationException::withMessages(['discount.value' => 'El descuento general adicional agota el importe elegible de una línea.']);
-                }
-                $terms['additional_general_terms'] = $general;
+        foreach ($shares as $index => $share) {
+            $shares[$index] = bcdiv($share, '100', 2);
+            if (bccomp($shares[$index], '0', 2) > 0 && bccomp($shares[$index], $lines[$index]['terms']['net'], 2) >= 0) {
+                throw ValidationException::withMessages([$field => "El descuento general {$label} agota el importe elegible de una línea."]);
             }
-            foreach ($totals as $key => $value) {
-                $totals[$key] = bcadd($value, $terms[$key], 2);
-            }
-            unset($terms);
         }
-        unset($line);
 
-        return ['lines' => array_column($lines, 'terms'), 'totals' => $totals];
+        return $shares;
+    }
+
+    public static function effectiveGeneralDiscount(array $terms): string
+    {
+        return bcadd(bcadd($terms['original_general_discount'], $terms['replacement_general_discount'] ?? '0.00', 2),
+            $terms['additional_general_discount'], 2);
     }
 
     public static function assertMatchesSaleItem(array $line, SaleItem $item): void
@@ -98,7 +134,7 @@ final class CreditReservationCommercialInvoice
         if (! self::validDefinitiveTerms($line['commercial_contract_version'] ?? null, $terms, $line['original'] ?? [], (string) $item->quantity)) {
             throw ValidationException::withMessages(['items' => 'El plan de facturación v2 contiene importes definitivos incompletos o inconsistentes.']);
         }
-        $general = bcadd($terms['original_general_discount'], $terms['additional_general_discount'], 2);
+        $general = self::effectiveGeneralDiscount($terms);
         $values = [
             [$terms['unit_price'], $item->unit_price], [$terms['gross'], $item->total_before_discount],
             [$terms['line_discount'], $item->line_discount_amount], [$general, $item->general_discount_amount],
@@ -132,7 +168,20 @@ final class CreditReservationCommercialInvoice
         $changedPrice = bccomp($terms['unit_price'], $original['unit_price'], 2) !== 0;
         // An inherited partial can differ by one cent from quantity × price.
         $gross = $changedPrice ? self::round(bcmul($terms['unit_price'], $quantity, 8)) : $original['gross'];
-        $general = bcadd($terms['original_general_discount'], $terms['additional_general_discount'], 2);
+        $replacement = $terms['general_discount_override'] ?? null;
+        if ($replacement !== null && (! is_array($replacement)
+            || ! in_array($replacement['type'] ?? null, ['percent', 'fixed'], true)
+            || ! self::isMoney($replacement['value'] ?? null)
+            || ! is_string($replacement['reason'] ?? null) || trim($replacement['reason']) === ''
+            || ($replacement['type'] === 'percent' && bccomp($replacement['value'], '100', 2) >= 0)
+            || ! self::isMoney($terms['replacement_general_discount'] ?? null)
+            || (bccomp($replacement['value'], '0', 2) === 0 && bccomp($terms['replacement_general_discount'], '0', 2) !== 0))) {
+            return false;
+        }
+        if ($replacement === null && array_key_exists('replacement_general_discount', $terms)) {
+            return false;
+        }
+        $general = self::effectiveGeneralDiscount($terms);
         $override = $terms['line_discount_override'] ?? null;
         if ($override !== null && (! is_array($override)
             || ! in_array($override['type'] ?? null, ['percent', 'fixed'], true)
@@ -147,7 +196,7 @@ final class CreditReservationCommercialInvoice
             && bccomp($terms['gross'], $gross, 2) === 0
             && bccomp($terms['line_discount'], $lineDiscount, 2) === 0
             && ($override === null || bccomp($lineDiscount, '0', 2) === 0 || bccomp($lineDiscount, $gross, 2) < 0)
-            && bccomp($terms['original_general_discount'], $original['general_discount'], 2) === 0
+            && bccomp($terms['original_general_discount'], $replacement === null ? $original['general_discount'] : '0.00', 2) === 0
             && bccomp($terms['gross'], bcadd(bcadd($terms['line_discount'], $general, 2), $terms['net'], 2), 2) === 0;
     }
 

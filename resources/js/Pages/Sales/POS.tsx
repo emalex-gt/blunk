@@ -7,6 +7,7 @@ import { evaluateAssistantPricing } from '@/lib/assistantPricing';
 import { useToast } from '@/hooks/useToast';
 import { t } from '@/lib/i18n';
 import { clearDraft, loadDraft, makeDraftKey, saveDraft } from '@/lib/draftStorage';
+import { reservationInvoiceContract } from '@/lib/reservationInvoiceContract';
 import { discardOperationDraft, formatOperationDraftUpdatedAt, listOperationDrafts, OperationDraftRecord, saveOperationDraft } from '@/lib/operationDrafts';
 import { formatCurrency } from '@/utils/currency';
 import { limitDecimalPlaces } from '@/utils/decimalInput';
@@ -203,6 +204,7 @@ type ReservationV2Money = {
     gross: string;
     line_discount: string;
     original_general_discount: string;
+    replacement_general_discount?: string;
     additional_general_discount: string;
     net: string;
 };
@@ -361,6 +363,7 @@ type PosDraft = {
     pending_v2_submission?: boolean;
     checkout_type?: CheckoutType;
     reservation_invoice_version?: 2;
+    reservation_general_discount?: SaleDiscount;
     cart: {
         cart_line_id?: string;
         product_id: number;
@@ -1101,6 +1104,7 @@ export default function POS({
     const [showCheckoutModal, setShowCheckoutModal] = useState(false);
     const [checkoutFingerprint, setCheckoutFingerprint] = useState<string | null>(null);
     const [restoredReservationV2, setRestoredReservationV2] = useState(false);
+    const [classicReservationCheckout, setClassicReservationCheckout] = useState(false);
     const [reservationPreviewRevision, setReservationPreviewRevision] = useState(0);
     const reservationPreviewSequence = useRef(0);
     const [reservationPreviewScope, setReservationPreviewScope] = useState<{ key: string | null; revision: number }>({ key: null, revision: 0 });
@@ -1174,6 +1178,8 @@ export default function POS({
     const [showCategoryPicker, setShowCategoryPicker] = useState(false);
     const [categorySearch, setCategorySearch] = useState('');
     const [discount, setDiscount] = useState<SaleDiscount | null>(null);
+    const [reservationGeneralDiscount, setReservationGeneralDiscount] = useState<SaleDiscount | null>(null);
+    const [editingInheritedGeneral, setEditingInheritedGeneral] = useState(false);
     const [discountForm, setDiscountForm] = useState<SaleDiscount>({
         type: 'fixed',
         value: '',
@@ -1569,9 +1575,25 @@ export default function POS({
         return () => controller.abort();
     }, [creditInvoiceContractRequestKey]);
 
+    const snapshotCreditItems = useMemo(
+        () => creditInvoiceContractsVerified
+            ? cart.filter((item) => item.credit_line_id != null && creditInvoiceContracts[item.credit_line_id]?.snapshot_version === 1)
+            : [],
+        [cart, creditInvoiceContracts, creditInvoiceContractsVerified],
+    );
+    const hasNewCreditReservationSnapshot = snapshotCreditItems.length > 0;
+    const hasV2Draft = hasReservationCartLines && (restoredReservationV2 || reservationGeneralDiscount !== null || cart.some((item) => item.reservation_commercial));
+    const existingReservationVersion = hasV2Draft ? 2 : classicReservationCheckout && hasReservationCartLines ? 1 : null;
+    const reservationContract = reservationInvoiceContract(
+        reservation_commercial_v2 && !quotation_source && !quotation_edit_source,
+        hasNewCreditReservationSnapshot,
+        existingReservationVersion,
+    );
+    const reservationV2Blocked = reservationContract === 'blocked';
+    const useReservationV2 = reservationContract === 'v2';
+
     useEffect(() => {
-        if (!creditInvoiceContractsVerified || reservation_commercial_v2 && !quotation_source && !quotation_edit_source && cart.some((item) =>
-            item.credit_line_id && creditInvoiceContracts[item.credit_line_id]?.snapshot_version === 1)) {
+        if (!creditInvoiceContractsVerified || reservationContract !== 'classic') {
             return;
         }
 
@@ -1678,7 +1700,7 @@ export default function POS({
             timers.forEach((timer) => window.clearTimeout(timer));
             controllers.forEach((controller) => controller.abort());
         };
-    }, [cart, creditInvoiceContractsVerified, creditInvoiceContracts, reservation_commercial_v2, quotation_source, quotation_edit_source]);
+    }, [cart, creditInvoiceContractsVerified, creditInvoiceContracts, reservationContract]);
 
     useEffect(() => {
         if (!quotation_source || quotationLoadedRef.current) {
@@ -1779,6 +1801,7 @@ export default function POS({
         // intentionally continues to clear verification markers.
         setData('customer', normalizeCustomerValidationState(credit_invoice.customer, country, true));
         setDiscount(null);
+        setReservationGeneralDiscount(null);
         setDocumentType(singleDocumentType ?? (available_document_types[0] ?? 'receipt'));
         showMessage('Productos de reserva cargados con su precio histórico. Puedes ajustar la venta según tus permisos.');
     }, [available_document_types, country, credit_invoice, draftReady, incomingSourceKey, productsById, readySourceKey, restoreDraft, setData, singleDocumentType]);
@@ -2043,17 +2066,6 @@ export default function POS({
         const preview = creditInvoicePreviews[creditLineId];
         return preview?.status === 'ready' && preview.quantity === quantity ? preview.commercial : null;
     }, [creditInvoiceContracts, creditInvoiceContractsVerified, creditInvoicePreviews]);
-    const snapshotCreditItems = useMemo(
-        () => creditInvoiceContractsVerified
-            ? cart.filter((item) => item.credit_line_id != null && creditInvoiceContracts[item.credit_line_id]?.snapshot_version === 1)
-            : [],
-        [cart, creditInvoiceContracts, creditInvoiceContractsVerified],
-    );
-    const hasNewCreditReservationSnapshot = snapshotCreditItems.length > 0;
-    const hasV2Draft = hasReservationCartLines && (restoredReservationV2 || cart.some((item) => item.reservation_commercial));
-    const reservationV2Blocked = hasV2Draft && !reservation_commercial_v2;
-    const useReservationV2 = reservation_commercial_v2 && !quotation_source && !quotation_edit_source
-        && (hasNewCreditReservationSnapshot || hasV2Draft);
     const reservationFiscalLocked = pendingV2SubmissionKeyRef.current === idempotencyKey
         || ((useReservationV2 || hasV2Draft) && (fiscalDraftRecoveryBlocked || activeDraftRecoveryStatus?.status === 'finalized'));
     const isSnapshotItem = (item: CartItem) => item.credit_line_id != null
@@ -2062,6 +2074,18 @@ export default function POS({
         && !reservationFiscalLocked && !processing
         && isSnapshotItem(item)
         && creditInvoiceContracts[item.credit_line_id!]?.commercial.monetary_allocation_state === 'complete';
+    const canEditReservationGeneral = canApplyDiscount && snapshotCreditItems.length > 0
+        && snapshotCreditItems.every(canEditReservationTerms);
+    const reservationGeneralPayload = hasNewCreditReservationSnapshot && reservationGeneralDiscount
+        ? { reservation_general_discount: reservationGeneralDiscount } : {};
+
+    useEffect(() => {
+        if (!hasReservationCartLines) {
+            setReservationGeneralDiscount(null);
+            setClassicReservationCheckout(false);
+        }
+    }, [hasReservationCartLines]);
+
     const commercialDiscountPayload = discount ? {
         type: discount.type, value: discount.value.trim(), reason: discount.reason.trim(),
     } : null;
@@ -2093,6 +2117,7 @@ export default function POS({
             customer_id: data.customer.id,
             items: commercialItems,
             discount: commercialDiscountPayload,
+            ...reservationGeneralPayload,
         }) : null;
     const reservationPreviewKey = reservationPreviewBody === null ? null : JSON.stringify([
         businessId, activeBranchId, fiscalCustomerPayload(data.customer), creditInvoiceContractRequestKey, reservationPreviewBody,
@@ -2387,6 +2412,7 @@ export default function POS({
             ...(pendingV2SubmissionKeyRef.current === idempotencyKey ? { pending_v2_submission: true } : {}),
             checkout_type: effectiveCheckoutType,
             ...(useReservationV2 || hasV2Draft ? { reservation_invoice_version: 2 as const } : {}),
+            ...(hasReservationCartLines && reservationGeneralDiscount ? { reservation_general_discount: reservationGeneralDiscount } : {}),
             cart: cart.map((item) => ({
                 cart_line_id: cartLineId(item),
                 product_id: item.product.id,
@@ -2531,7 +2557,10 @@ export default function POS({
         // Every draft recovery must revalidate current reservation balances, even
         // when the same credit line was already loaded in the previous cart.
         setCreditInvoiceContractRefresh((version) => version + 1);
-        setRestoredReservationV2(draft.reservation_invoice_version === 2);
+        const draftUsesV2 = draft.reservation_invoice_version === 2 || Boolean(draft.pending_v2_submission);
+        setRestoredReservationV2(draftUsesV2);
+        setClassicReservationCheckout(lineIds.length > 0 && !draftUsesV2);
+        setReservationGeneralDiscount(draft.reservation_invoice_version === 2 ? draft.reservation_general_discount ?? null : null);
         setCheckoutFingerprint(null);
         lastSubmittedReservationFingerprint.current = null;
         setDiscount(draft.reservation_invoice_version === 2
@@ -2609,6 +2638,8 @@ export default function POS({
         pendingV2SubmissionKeyRef.current = null;
         setCart([]);
         setRestoredReservationV2(false);
+        setClassicReservationCheckout(false);
+        setReservationGeneralDiscount(null);
         setCheckoutFingerprint(null);
         lastSubmittedReservationFingerprint.current = null;
         setSearch('');
@@ -2888,8 +2919,9 @@ export default function POS({
         }
     }
 
-    function openDiscountModal() {
-        setDiscountForm(discount ?? {
+    function openDiscountModal(inherited = false) {
+        setEditingInheritedGeneral(inherited);
+        setDiscountForm((inherited ? reservationGeneralDiscount : discount) ?? {
             type: 'fixed',
             value: '',
             reason: '',
@@ -2900,13 +2932,14 @@ export default function POS({
 
     function applyDiscount() {
         if (useReservationV2 && (!canApplyDiscount || reservationFiscalLocked)) return;
+        if (editingInheritedGeneral && !canEditReservationGeneral) return;
         const nextDiscount = {
             ...discountForm,
             value: limitDecimalPlaces(discountForm.value.trim(), 2),
             reason: discountForm.reason.trim(),
         };
         const error = useReservationV2
-            ? (!/^\d+(?:\.\d{1,2})?$/.test(nextDiscount.value) || Number(nextDiscount.value) <= 0
+            ? (!/^\d+(?:\.\d{1,2})?$/.test(nextDiscount.value) || (!editingInheritedGeneral && Number(nextDiscount.value) <= 0)
                 || (nextDiscount.type === 'percent' && Number(nextDiscount.value) >= 100) || !nextDiscount.reason
                 ? 'Ingresa un descuento válido y un motivo.' : null)
             : discountError(nextDiscount, discountEligibleSubtotal);
@@ -2918,6 +2951,12 @@ export default function POS({
         }
 
         if (useReservationV2) nextDiscount.value = reservationMoney(nextDiscount.value);
+        if (editingInheritedGeneral) {
+            renewOperationKeyAfterFailedMutation();
+            setReservationGeneralDiscount(nextDiscount);
+            setShowDiscountModal(false);
+            return;
+        }
         if (!useReservationV2 || JSON.stringify(discount) !== JSON.stringify(nextDiscount)) {
             renewOperationKeyAfterFailedMutation();
         }
@@ -4450,12 +4489,14 @@ export default function POS({
         saleSubmitLockedRef.current = true;
         beginOperationSubmit();
         lastSubmittedReservationFingerprint.current = reservationPreview?.fingerprint ?? null;
+        if (hasReservationCartLines && !useReservationV2) setClassicReservationCheckout(true);
         if (useReservationV2) persistV2Submission(true);
         transform(() => ({
             idempotency_key: idempotencyKey,
             ...(useReservationV2 && reservationPreview ? {
                 reservation_invoice_version: 2,
                 reservation_preview_fingerprint: reservationPreview.fingerprint,
+                ...reservationGeneralPayload,
             } : {}),
             trace_id: posTrace?.id ?? null,
             note: data.note,
@@ -4543,6 +4584,8 @@ export default function POS({
 
                 setCart([]);
                 setRestoredReservationV2(false);
+                setClassicReservationCheckout(false);
+                setReservationGeneralDiscount(null);
                 setCheckoutFingerprint(null);
                 lastSubmittedReservationFingerprint.current = null;
                 setSearch('');
@@ -4925,6 +4968,7 @@ export default function POS({
         data.note,
         draftBranchId,
         discount,
+        reservationGeneralDiscount,
         documentType,
         draftKey,
         draftReady,
@@ -6113,11 +6157,27 @@ export default function POS({
                                         && !(reservation_commercial_v2 && requiresCreditInvoiceContractVerification) && (
                                         <button
                                             type="button"
-                                            onClick={openDiscountModal}
+                                            onClick={() => openDiscountModal()}
                                             className="rounded-lg border border-orange-500/40 bg-orange-500/15 px-3 py-2 text-sm font-semibold text-orange-300 hover:bg-orange-500/25"
                                         >
                                         {useReservationV2 ? 'Descuento general adicional' : 'Aplicar descuento'}
                                         </button>
+                                    )}
+                                    {canEditReservationGeneral && (
+                                        <>
+                                            <button type="button" onClick={() => openDiscountModal(true)}
+                                                className="rounded-lg border border-orange-500/40 px-3 py-2 text-sm font-semibold text-orange-300 hover:bg-orange-500/25">
+                                                Descuento general heredado
+                                            </button>
+                                            {reservationGeneralDiscount && (
+                                                <button type="button" onClick={() => {
+                                                    renewOperationKeyAfterFailedMutation();
+                                                    setReservationGeneralDiscount(null);
+                                                }} className="rounded-lg px-3 py-2 text-sm font-semibold text-orange-300 hover:bg-orange-500/25">
+                                                    Restaurar descuento general
+                                                </button>
+                                            )}
+                                        </>
                                     )}
                                     <button
                                         type="button"
@@ -6152,6 +6212,9 @@ export default function POS({
                                     const reservationChanges = [
                                         priceEdited ? 'Precio editado' : null,
                                         lineDiscountEdited ? (definitive ? `Desc. línea ${reservationMoneyLabel(definitive.line_discount)}` : 'Desc. línea editado') : null,
+                                        definitive?.replacement_general_discount !== undefined
+                                            ? 'Desc. heredado modificado'
+                                            : reservationGeneralDiscount && !definitive ? 'Desc. heredado por confirmar' : null,
                                         Number(definitive?.additional_general_discount ?? 0) > 0
                                             ? 'Desc. general aplicado'
                                             : discount && !definitive ? 'Desc. general por confirmar' : null,
@@ -6419,6 +6482,8 @@ export default function POS({
                                                                 ['Precio heredado', original?.unit_price ?? contract?.unit_price],
                                                                 ['Descuento de línea heredado', original?.line_discount],
                                                                 ['Descuento general heredado', original?.general_discount],
+                                                                ...(definitive?.replacement_general_discount !== undefined
+                                                                    ? [['Descuento general sustituto', definitive.replacement_general_discount]] : []),
                                                                 ['Precio definitivo', definitive?.unit_price],
                                                                 ['Descuento de línea definitivo', definitive?.line_discount],
                                                                 ['Descuento general adicional', definitive?.additional_general_discount],
@@ -7077,6 +7142,9 @@ export default function POS({
                                 {useReservationV2 && inheritedGeneralDiscount > 0 && (
                                     <Summary label="Desc. general heredado" value={`-${formatCurrency(inheritedGeneralDiscount, country)}`} />
                                 )}
+                                {useReservationV2 && reservationPreview?.totals.replacement_general_discount !== undefined && (
+                                    <Summary label="Desc. general sustituto" value={formatCurrency(-Number(reservationPreview.totals.replacement_general_discount), country)} />
+                                )}
                                 <Summary label="Total venta" value={requiresCreditInvoiceContractVerification || snapshotCommercialUnavailable
                                     ? (creditInvoiceContractStatus === 'error' ? 'No disponible' : 'Calculando…')
                                     : formatCurrency(total, country)} />
@@ -7481,7 +7549,7 @@ export default function POS({
                 <div className="fixed inset-0 z-[90] flex items-center justify-center bg-slate-950/50 p-4 backdrop-blur-sm">
                     <section className="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-6 shadow-2xl">
                         <h2 className="text-lg font-semibold text-slate-950">
-                            Aplicar descuento
+                            {editingInheritedGeneral ? 'Sustituir descuento general heredado' : 'Aplicar descuento'}
                         </h2>
                         <div className="mt-5 space-y-4">
                             <label className="block">
@@ -7503,7 +7571,7 @@ export default function POS({
                                 <span className="text-sm font-semibold text-slate-700">Valor</span>
                                 <input
                                     type="number"
-                                    min="0.01"
+                                    min={editingInheritedGeneral ? '0' : '0.01'}
                                     step="0.01"
                                     value={discountForm.value}
                                     onChange={(event) => setDiscountForm((current) => ({
@@ -7527,7 +7595,9 @@ export default function POS({
                                 />
                             </label>
 
-                            <div className="rounded-xl border border-slate-200 bg-slate-50 px-4 py-3 text-sm">
+                            {editingInheritedGeneral ? (
+                                <p className="text-sm text-slate-600">Aplica a las líneas de reserva seleccionadas. Ingresa cero para quitar el descuento heredado.</p>
+                            ) : <div className="rounded-xl border border-slate-200 bg-slate-50 px-4 py-3 text-sm">
                                 <div className="flex justify-between gap-3 text-slate-600">
                                     <span>Base para descuento adicional</span>
                                     <strong className="whitespace-nowrap text-slate-900">
@@ -7542,7 +7612,7 @@ export default function POS({
                                         -{formatCurrency(calculateDiscountAmount(discountForm, discountEligibleSubtotal), country)}
                                     </strong>
                                 </div>}
-                            </div>
+                            </div>}
 
                             {discountFormError && (
                                 <div className="rounded-xl border border-red-100 bg-red-50 px-4 py-3 text-sm font-semibold text-red-700">
