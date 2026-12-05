@@ -5200,6 +5200,22 @@ class CriticalPosFelFlowTest extends TestCase
         $line = CreditReceiptLine::query()->firstOrFail();
         $customer = CreditReceipt::query()->findOrFail($line->credit_receipt_id)->customer()->firstOrFail();
         $this->openCashRegister($business, $user);
+        $this->post(route('credits.invoice-selection'), ['line_ids' => [$line->id]])->assertRedirect(route('sales.create'));
+        $this->get(route('sales.create'))->assertInertia(fn ($page) => $page
+            ->where('credit_invoice.lines.0.credit_line_id', $line->id)
+            ->where('credit_available', false)
+            ->has('reservation_invoice_context'));
+
+        $counts = [];
+        foreach (['credit_receipts', 'credit_receipt_lines', 'stock_movements', 'customer_account_movements', 'credit_receipt_line_invoice'] as $table) {
+            $counts[$table] = DB::table($table)->count();
+        }
+        $attempt = $this->creditPayload($product, 1);
+        $this->postJson(route('credits.receipts.store'), $attempt)->assertUnprocessable()->assertJsonValidationErrors('reservation_invoice');
+        foreach ($counts as $table => $count) {
+            $this->assertDatabaseCount($table, $count);
+        }
+        $this->assertSame('2.0000', (string) $line->fresh()->qty_pending);
 
         $this->actingAs($user)
             ->post(route('sales.store'), $this->salePayload(
@@ -5227,6 +5243,24 @@ class CriticalPosFelFlowTest extends TestCase
             'amount' => 200,
         ]);
         $this->assertSame(8.0, (float) ProductBranchStock::query()->where('product_id', $product->id)->value('stock'));
+
+        $this->post(route('credits.receipts.store'), $attempt)->assertRedirect()->assertSessionHasNoErrors();
+        $remaining = CreditReceiptLine::query()->where('qty_pending', '>', 0)->sole();
+        $draftId = $this->postJson(route('operation-drafts.store'), [
+            'type' => 'pos_sale', 'branch_id' => $remaining->branch_id,
+            'payload' => ['cart' => [['credit_line_id' => $remaining->id]]],
+        ])->assertCreated()->json('draft.id');
+        $newReservation = $this->creditPayload($product, 1);
+        $this->postJson(route('credits.receipts.store'), $newReservation + ['draft_id' => $draftId])
+            ->assertUnprocessable()->assertJsonValidationErrors('reservation_invoice');
+
+        $restored = $this->postJson(route('credits.invoice-selection'), ['line_ids' => [$remaining->id]])
+            ->assertOk()->json('reservation_invoice_context');
+        $this->postJson(route('credits.receipts.store'), $newReservation)->assertUnprocessable()->assertJsonValidationErrors('reservation_invoice');
+        $this->deleteJson(route('credits.invoice-selection.cancel'), ['context' => $restored])->assertNoContent();
+        $this->get(route('sales.create'))->assertInertia(fn ($page) => $page
+            ->where('reservation_invoice_context', null)->where('credit_available', true));
+        $this->post(route('credits.receipts.store'), $newReservation)->assertRedirect()->assertSessionHasNoErrors();
     }
 
     public function test_v2_reservation_preview_checkout_and_cancellation_keep_original_and_definitive_amounts_separate(): void
@@ -5263,6 +5297,9 @@ class CriticalPosFelFlowTest extends TestCase
         $this->withSession(['active_branch_id' => $other->id])->postJson(route('credits.invoice-preview'), $preview)
             ->assertUnprocessable()->assertJsonValidationErrors('lines');
         $this->withSession(['active_branch_id' => $main->id]);
+        $this->postJson(route('credits.invoice-selection'), ['line_ids' => [$line->id]])->assertOk();
+        $this->postJson(route('credits.receipts.store'), $this->creditPayload($product, 1))
+            ->assertUnprocessable()->assertJsonValidationErrors('reservation_invoice');
         $this->assertDatabaseCount('credit_receipt_line_invoice', 0);
         $this->postJson(route('credits.invoice-preview'), array_replace($preview, ['reservation_invoice_version' => 3]))->assertUnprocessable();
         $payload['reservation_preview_fingerprint'] = $this->reservationPreviewFingerprint($payload);
@@ -5278,7 +5315,12 @@ class CriticalPosFelFlowTest extends TestCase
             ->assertJsonPath('sale_id', $sale->id)
             ->assertJsonPath('document_type', 'receipt')
             ->assertJsonPath('sale_url', route('sales.show', $sale));
+        $this->get(route('sales.create'))->assertInertia(fn ($page) => $page->where('reservation_invoice_context', null));
+        $newContext = $this->postJson(route('credits.invoice-selection'), ['line_ids' => [$line->id]])
+            ->assertOk()->json('reservation_invoice_context');
         $this->post(route('sales.store'), $payload)->assertSessionHasNoErrors();
+        $this->get(route('sales.create'))->assertInertia(fn ($page) => $page->where('reservation_invoice_context', $newContext));
+        $this->deleteJson(route('credits.invoice-selection.cancel'), ['context' => $newContext])->assertNoContent();
         $changed = $payload;
         $changed['items'][0]['reservation_commercial']['unit_price'] = '11.00';
         $this->postJson(route('sales.store'), $changed)->assertConflict();

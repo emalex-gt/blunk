@@ -360,6 +360,9 @@ Route::middleware('auth')->group(function () {
             Route::post('/credits/invoice-selection', [CreditReceiptController::class, 'invoiceSelection'])
                 ->middleware('permission:credits.invoice')
                 ->name('credits.invoice-selection');
+            Route::delete('/credits/invoice-selection', [CreditReceiptController::class, 'cancelInvoiceSelection'])
+                ->middleware('permission:pos.view')
+                ->name('credits.invoice-selection.cancel');
             Route::get('/credits/invoice-lines', [CreditReceiptController::class, 'invoiceLines'])
                 ->middleware('permission:credits.invoice')
                 ->name('credits.invoice-lines');

@@ -961,6 +961,7 @@ export default function POS({
     credit_sales_available = false,
     allow_negative_stock = false,
     credit_invoice = null,
+    reservation_invoice_context = null,
     reservation_commercial_v2 = false,
     quotation_source = null,
     quotation_edit_source = null,
@@ -989,6 +990,7 @@ export default function POS({
     allow_negative_stock?: boolean;
     show_other_branches_stock_in_pos?: boolean;
     credit_invoice?: CreditInvoicePayload | null;
+    reservation_invoice_context?: string | null;
     reservation_commercial_v2?: boolean;
     quotation_source?: QuotationSource | null;
     quotation_edit_source?: QuotationEditSource | null;
@@ -1185,6 +1187,11 @@ export default function POS({
     const [creditInvoiceContractRefresh, setCreditInvoiceContractRefresh] = useState(0);
     const [creditInvoiceContractsLoadedFor, setCreditInvoiceContractsLoadedFor] = useState('');
     const hasReservationCartLines = cart.some((item) => item.credit_line_id != null);
+    const [restoredInvoiceContext, setRestoredInvoiceContext] = useState<{ draftKey: string; id: string } | null>(null);
+    const reservationInvoiceContext = restoredInvoiceContext?.draftKey === draftKey
+        ? restoredInvoiceContext.id : reservation_invoice_context;
+    const reservationInvoiceActive = Boolean(reservationInvoiceContext || credit_invoice || hasReservationCartLines);
+    const canGenerateCreditReservation = credit_available && !reservationInvoiceActive;
     // A saved POS draft restores credit_line_id without the Inertia credit_invoice prop.
     // Fetch contracts for the active cart too; quantity edits must not refetch them.
     const creditInvoiceLineIdsKey = useMemo(() => {
@@ -1256,8 +1263,8 @@ export default function POS({
         discount: null,
     });
     const availableCheckoutTypes = useMemo<CheckoutType[]>(
-        () => [...available_document_types, ...(credit_available && (!reservation_commercial_v2 || !hasReservationCartLines) ? ['credit' as const] : [])],
-        [available_document_types, credit_available, hasReservationCartLines, reservation_commercial_v2],
+        () => [...available_document_types, ...(canGenerateCreditReservation ? ['credit' as const] : [])],
+        [available_document_types, canGenerateCreditReservation],
     );
     const availableDocumentTypesKey = availableCheckoutTypes.join('|');
     const documentOptions = useMemo(() => {
@@ -2492,7 +2499,25 @@ export default function POS({
         return { cart, customer, issues };
     }
 
-    function applyPosDraftRestore(draft: PosDraft, prepared: ReturnType<typeof preparePosDraftRestore>) {
+    async function applyPosDraftRestore(draft: PosDraft, prepared: ReturnType<typeof preparePosDraftRestore>) {
+        const lineIds = [...new Set(prepared.cart.flatMap((item) => item.credit_line_id == null ? [] : [item.credit_line_id]))];
+        if (lineIds.length > 0) {
+            try {
+                const response = await fetch(route('credits.invoice-selection'), {
+                    method: 'POST',
+                    headers: { Accept: 'application/json', 'Content-Type': 'application/json', ...posCsrfHeaders() },
+                    body: JSON.stringify({ line_ids: lineIds }),
+                });
+                const result = await readJsonResponse(response);
+                if (!response.ok || typeof result?.reservation_invoice_context !== 'string') {
+                    throw new Error(result?.message ?? 'No se pudo reactivar la facturación de la reserva.');
+                }
+                setRestoredInvoiceContext({ draftKey, id: result.reservation_invoice_context });
+            } catch (error) {
+                toast.error(error instanceof Error ? error.message : 'No se pudo reactivar la facturación de la reserva.');
+                return false;
+            }
+        }
         const restoredDiscount = draft.discount_type && draft.discount_value
             ? {
                 type: draft.discount_type,
@@ -2535,9 +2560,10 @@ export default function POS({
         setMainPaymentMethod(draft.main_payment_method ?? 'cash');
         setPaymentCondition(draft.payment_condition === 'credit' && credit_sales_available ? 'credit' : 'paid');
         setSplitPayment(Boolean(draft.split_payment));
+        return true;
     }
 
-    function restorePosDraft(draft: PosDraft, productMap = productsById) {
+    async function restorePosDraft(draft: PosDraft, productMap = productsById) {
         const prepared = preparePosDraftRestore(draft, productMap);
 
         if (prepared.issues.length > 0 || prepared.cart.length !== (draft.cart ?? []).length) {
@@ -2545,9 +2571,7 @@ export default function POS({
             return false;
         }
 
-        applyPosDraftRestore(draft, prepared);
-
-        return true;
+        return applyPosDraftRestore(draft, prepared);
     }
 
     function resetPaymentsForNewSale() {
@@ -2832,12 +2856,36 @@ export default function POS({
 
     function requestClearSale() {
         if (reservationFiscalLocked && activeDraftRecoveryStatus?.status !== 'finalized') return;
-        if (cart.length > 0 || isMeaningfulCustomer(data.customer) || data.note.trim() !== '' || discount) {
+        if (reservationInvoiceActive || cart.length > 0 || isMeaningfulCustomer(data.customer) || data.note.trim() !== '' || discount) {
             setShowClearSaleModal(true);
             return;
         }
 
         clearPosDraftAndState();
+    }
+
+    async function leaveReservationInvoice() {
+        if (!reservationInvoiceContext) return;
+        const response = await fetch(route('credits.invoice-selection.cancel'), {
+            method: 'DELETE',
+            headers: { Accept: 'application/json', 'Content-Type': 'application/json', ...posCsrfHeaders() },
+            body: JSON.stringify({ context: reservationInvoiceContext }),
+        });
+        if (!response.ok) {
+            throw new Error('No se pudo salir de la facturación de la reserva. Intenta nuevamente.');
+        }
+        setRestoredInvoiceContext(null);
+        router.reload({ only: ['credit_invoice', 'credit_available', 'reservation_invoice_context'] });
+    }
+
+    async function confirmClearSale() {
+        try {
+            await leaveReservationInvoice();
+            setShowClearSaleModal(false);
+            clearPosDraftAndState();
+        } catch (error) {
+            toast.error(error instanceof Error ? error.message : 'No se pudo salir de la facturación de la reserva.');
+        }
     }
 
     function openDiscountModal() {
@@ -3803,6 +3851,7 @@ export default function POS({
             });
             clearPosDraftAndState();
             setHasHeldSale(true);
+            await leaveReservationInvoice();
             showMessage(t('pos.sale_held'));
             toast.success('Borrador guardado.');
         } catch (error) {
@@ -3920,9 +3969,10 @@ export default function POS({
 
         clearFiscalRecoveryState();
         const resolvedFailure = ['failed', 'fiscal_rejected'].includes(fiscalStatus.status);
-        applyPosDraftRestore(draft.payload.pending_v2_submission && resolvedFailure
+        const restored = await applyPosDraftRestore(draft.payload.pending_v2_submission && resolvedFailure
             ? { ...draft.payload, pending_v2_submission: false, failed_submission: true }
             : draft.payload, prepared);
+        if (!restored) return;
         if (!['not_found', 'fiscal_rejected'].includes(fiscalStatus.status)) {
             rememberFiscalStatus(fiscalStatus, draft.payload.idempotency_key ?? '', draftBranchId);
         }
@@ -4189,6 +4239,10 @@ export default function POS({
         }
 
         if (effectiveCheckoutType === 'credit') {
+            if (!canGenerateCreditReservation) {
+                toast.warning('Sal de la facturación de la reserva antes de generar otra.');
+                return;
+            }
             const docType = data.customer.doc_type.trim().toUpperCase();
             const docNumber = data.customer.doc_number.trim().toUpperCase();
             const normalizedCui = docNumber.replace(/[\s\-/]+/g, '');
@@ -4485,6 +4539,7 @@ export default function POS({
 
                 latestSubmitSucceededRef.current = true;
                 pendingV2SubmissionKeyRef.current = null;
+                setRestoredInvoiceContext(null);
 
                 setCart([]);
                 setRestoredReservationV2(false);
@@ -5280,7 +5335,7 @@ export default function POS({
                 <div className="mx-auto grid w-full max-w-[1800px] min-w-0 items-start gap-3 p-3 sm:p-4 min-[900px]:grid-cols-[minmax(0,1fr)_minmax(300px,360px)] lg:grid-cols-[minmax(0,1fr)_minmax(340px,420px)] xl:grid-cols-[minmax(0,1fr)_minmax(380px,460px)] 2xl:min-h-[calc(100vh-4rem)] 2xl:grid-cols-[minmax(0,1fr)_minmax(480px,560px)] 2xl:gap-5 2xl:p-5">
                     <section className="flex min-w-0 flex-col rounded-2xl border border-slate-200/80 bg-white/95 shadow-[0_8px_30px_rgba(15,23,42,0.06)] 2xl:max-h-[calc(100vh-6.5rem)]">
                         <div className="border-b border-slate-200 p-4">
-                            {credit_invoice && (
+                            {reservationInvoiceActive && (
                                 <div className="mb-4 rounded-xl border border-orange-100 bg-orange-50 px-4 py-3 text-sm font-semibold text-orange-700">
                                     Facturando productos a crédito.
                                 </div>
@@ -6962,7 +7017,7 @@ export default function POS({
                                             <div className="mt-1 text-xs text-slate-500">Certifica FEL con Digifact.</div>
                                         </button>
                                         )}
-                                        {credit_available && (
+                                        {canGenerateCreditReservation && (
                                             <button
                                                 type="button"
                                                 onClick={() => {
@@ -7235,7 +7290,7 @@ export default function POS({
                             <button
                                 type="button"
                                 disabled={recheckingPreviousSale}
-                                onClick={() => {
+                                onClick={async () => {
                                     if (recheckingPreviousSale) return;
                                     if (!hasVerifiableDraftOperation(restoreDraft)) {
                                         const message = 'No se puede continuar este borrador sin verificar su identificación de operación.';
@@ -7244,7 +7299,7 @@ export default function POS({
                                         return;
                                     }
 
-                                    const restored = restorePosDraft(restoreDraft);
+                                    const restored = await restorePosDraft(restoreDraft);
                                     if (!restored) {
                                         return;
                                     }
@@ -7536,10 +7591,7 @@ export default function POS({
                             </button>
                             <button
                                 type="button"
-                                onClick={() => {
-                                    setShowClearSaleModal(false);
-                                    clearPosDraftAndState();
-                                }}
+                                onClick={() => void confirmClearSale()}
                                 className="rounded-xl bg-orange-600 px-4 py-2 text-sm font-semibold text-white shadow-sm hover:bg-orange-700"
                             >
                                 Limpiar venta

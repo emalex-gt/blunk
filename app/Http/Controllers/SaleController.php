@@ -54,6 +54,7 @@ use App\Support\ManualPricePolicy;
 use App\Support\OperationDrafts;
 use App\Support\OperationsLog;
 use App\Support\PosFelTrace;
+use App\Support\PosReservationInvoiceContext;
 use App\Support\Permissions;
 use App\Support\PriceLists;
 use App\Support\CheckoutPaymentMethods;
@@ -103,6 +104,7 @@ class SaleController extends Controller
         $priceTypes = PriceLists::active($businessId);
         $defaultPriceType = $priceTypes->firstWhere('is_default', true) ?: $priceTypes->first();
         $creditInvoice = $this->creditInvoicePayload($request, $businessId);
+        $reservationInvoiceContext = PosReservationInvoiceContext::current($request, $businessId, $activeBranch->id);
         $quotationEditSource = $this->quotationEditSource($request, $business, $activeBranch);
         $quotationSource = $quotationEditSource
             ? null
@@ -147,11 +149,13 @@ class SaleController extends Controller
                 'remember_last_customer_product_price' => (bool) ($tenantSettings?->remember_last_customer_product_price ?? false),
             ],
             'available_document_types' => $availableDocumentTypes,
-            'credit_available' => Credits::reservationsEnabled($businessId) && Permissions::userHas($request->user(), Permissions::CREDITS_CREATE),
+            'credit_available' => ! $reservationInvoiceContext && ! $creditInvoice
+                && Credits::reservationsEnabled($businessId) && Permissions::userHas($request->user(), Permissions::CREDITS_CREATE),
             'credit_sales_available' => Credits::salesEnabled($businessId) && Permissions::userHas($request->user(), Permissions::CREDITS_SALES_CREATE),
             'allow_negative_stock' => (bool) ($tenantSettings?->allow_negative_stock ?? false),
             'show_other_branches_stock_in_pos' => (bool) ($tenantSettings?->show_other_branches_stock_in_pos ?? false),
             'credit_invoice' => $creditInvoice,
+            'reservation_invoice_context' => $reservationInvoiceContext['id'] ?? null,
             'reservation_commercial_v2' => CreditReservationCommercialInvoice::enabled()
                 && Credits::reservationsEnabled($businessId)
                 && Permissions::userHas($request->user(), Permissions::CREDITS_INVOICE)
@@ -530,6 +534,10 @@ class SaleController extends Controller
 
         $hasCreditReservationLine = collect($data['items'])
             ->contains(fn (array $item): bool => filled($item['credit_line_id'] ?? null));
+        $invoiceContext = $hasCreditReservationLine
+            ? PosReservationInvoiceContext::current($request, $business->id, $activeBranch->id) : null;
+        $completedInvoiceContext = $invoiceContext && array_intersect($invoiceContext['line_ids'], array_column($data['items'], 'credit_line_id'))
+            ? $invoiceContext['id'] : null;
         $commercialV2 = $this->validateReservationCommercialRequest($data);
 
         $idempotencyPayloads = $this->saleIdempotencyPayloadCandidates(
@@ -1398,6 +1406,9 @@ class SaleController extends Controller
             }
 
             $sale = $intent->finalizedSale()->firstOrFail();
+            if ($completedInvoiceContext && ! $idempotencyResult->replayed) {
+                PosReservationInvoiceContext::clear($request, $business->id, $activeBranch->id, $completedInvoiceContext);
+            }
             $document = $sale->electronicDocument;
             $message = 'Factura FEL certificada correctamente.';
             if (filled($document?->series) || filled($document?->number)) {
@@ -1494,6 +1505,9 @@ class SaleController extends Controller
 
         if (! $idempotencyResult->replayed) {
             OperationDrafts::markConverted($data['draft_id'] ?? null, 'pos_sale', 'sale', $saleId, $request);
+        }
+        if ($completedInvoiceContext && ! $idempotencyResult->replayed) {
+            PosReservationInvoiceContext::clear($request, $business->id, $activeBranch->id, $completedInvoiceContext);
         }
 
         $redirect = redirect()->route('sales.create')->with('success', 'Venta finalizada.');

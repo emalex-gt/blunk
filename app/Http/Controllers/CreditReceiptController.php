@@ -25,6 +25,7 @@ use App\Support\Inventory\ProductQuantityPolicy;
 use App\Support\Inventory\StockPolicy;
 use App\Support\OperationDrafts;
 use App\Support\Permissions;
+use App\Support\PosReservationInvoiceContext;
 use App\Support\StockAvailability;
 use App\Services\Credits\CreditReservationAllocation;
 use App\Services\Credits\CreditReservationFiscalHoldService;
@@ -184,11 +185,18 @@ class CreditReceiptController extends Controller
     {
         $businessId = currentBusinessId();
         $this->ensureCreditsAvailable($request, Permissions::CREDITS_CREATE);
+        $activeBranch = BranchInventory::activeBranch($businessId);
+        if (PosReservationInvoiceContext::current($request, $businessId, $activeBranch->id)) {
+            throw ValidationException::withMessages([
+                'reservation_invoice' => 'Sal de la facturación de la reserva antes de generar otra.',
+            ]);
+        }
 
         $data = $request->validate([
             'idempotency_key' => ['required', 'string', 'min:8', 'max:120'],
             'branch_id' => ['nullable', 'integer'],
             'draft_id' => ['nullable', 'integer', 'exists:operation_drafts,id'],
+            'reservation_invoice_version' => ['prohibited'],
             'customer' => ['required', 'array'],
             'customer.id' => ['nullable', 'integer', 'exists:customers,id'],
             'customer.name' => ['nullable', 'string', 'max:255'],
@@ -202,6 +210,7 @@ class CreditReceiptController extends Controller
             'note' => ['nullable', 'string', 'max:2000'],
             'items' => ['required', 'array', 'min:1'],
             'items.*.product_id' => ['required', 'integer', 'exists:products,id'],
+            'items.*.credit_line_id' => ['prohibited'],
             'items.*.quantity' => ['required', 'numeric', 'gt:0'],
             'items.*.unit_price' => ['nullable', 'numeric', 'decimal:0,2', 'gt:0'],
             'items.*.line_discount_amount' => ['nullable', 'numeric', 'decimal:0,2', 'min:0'],
@@ -220,7 +229,15 @@ class CreditReceiptController extends Controller
             $docNumber = CustomerIdentity::CF;
         }
 
-        $activeBranch = BranchInventory::activeBranch($businessId);
+        if (isset($data['draft_id'])) {
+            $draft = OperationDrafts::activeQueryFor($request, 'pos_sale', $activeBranch->id)->find($data['draft_id']);
+            $draftItems = $draft?->payload['cart'] ?? $draft?->payload['items'] ?? [];
+            if (collect($draftItems)->contains(fn ($item) => filled(data_get($item, 'credit_line_id')))) {
+                throw ValidationException::withMessages([
+                    'reservation_invoice' => 'Un borrador de facturación de reserva no puede generar otra reserva.',
+                ]);
+            }
+        }
 
         if (filled($data['branch_id'] ?? null)) {
             $submittedBranchId = (int) $data['branch_id'];
@@ -539,7 +556,7 @@ class CreditReceiptController extends Controller
         return back()->with('success', 'Línea de crédito cancelada.');
     }
 
-    public function invoiceSelection(Request $request): RedirectResponse
+    public function invoiceSelection(Request $request): RedirectResponse|JsonResponse
     {
         $this->ensureCreditsAvailable($request, Permissions::CREDITS_INVOICE);
 
@@ -566,9 +583,24 @@ class CreditReceiptController extends Controller
             throw ValidationException::withMessages(['line_ids' => 'Algunas líneas de crédito ya no están pendientes.']);
         }
 
+        $lineIds = array_values(array_unique(array_map('intval', $data['line_ids'])));
+        $context = PosReservationInvoiceContext::start($request, $businessId, $branchId, $lineIds);
+        if ($request->expectsJson()) {
+            return response()->json(['reservation_invoice_context' => $context]);
+        }
+
         return redirect()->route('sales.create')
             ->with('success', 'Selección enviada al POS.')
-            ->with('credit_invoice_line_ids', array_values(array_unique($data['line_ids'])));
+            ->with('credit_invoice_line_ids', $lineIds);
+    }
+
+    public function cancelInvoiceSelection(Request $request): \Illuminate\Http\Response
+    {
+        $data = $request->validate(['context' => ['required', 'uuid']]);
+        $businessId = currentBusinessId();
+        PosReservationInvoiceContext::clear($request, $businessId, BranchInventory::activeBranch($businessId)->id, $data['context']);
+
+        return response()->noContent();
     }
 
     public function invoiceLines(Request $request, CreditReservationInvoiceReadService $readService): JsonResponse
