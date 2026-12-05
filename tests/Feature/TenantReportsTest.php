@@ -64,6 +64,58 @@ class TenantReportsTest extends TestCase
             ]);
     }
 
+    public function test_general_reports_accept_the_exact_calendar_limit_at_month_end(): void
+    {
+        [, $user] = $this->tenant();
+        $this->actingAs($user);
+
+        foreach ([
+            ['2026-01-10', '2026-03-10'],
+            ['2026-01-01', '2026-04-01'],
+            ['2026-01-31', '2026-04-30'],
+            ['2023-11-30', '2024-02-29'],
+        ] as [$from, $to]) {
+            $this->get(route('reports.sales', ['date_from' => $from, 'date_to' => $to]))
+                ->assertOk()->assertInertia(fn (Assert $page) => $page->where('filters.date_from', $from)->where('filters.date_to', $to));
+        }
+
+        foreach ([
+            ['2026-01-31', '2026-05-01', 'date_to'],
+            ['2026-05-01', '2026-04-30', 'date_to'],
+            ['2026-02-30', '2026-03-10', 'date_from'],
+            ['yesterday', '2026-03-10', 'date_from'],
+        ] as [$from, $to, $field]) {
+            $this->getJson(route('reports.profit', ['date_from' => $from, 'date_to' => $to]))
+                ->assertUnprocessable()->assertJsonValidationErrors($field);
+        }
+        $this->getJson(route('reports.daily', ['date' => '2026-02-30']))
+            ->assertUnprocessable()->assertJsonValidationErrors('date');
+    }
+
+    public function test_general_report_exports_share_calendar_validation_and_safe_defaults(): void
+    {
+        [$business, $user] = $this->tenant();
+        $this->actingAs($user);
+        $this->travelTo(now(tenantTimezone($business))->setDate(2026, 4, 30)->setTime(12, 0));
+        try {
+            foreach (['excel', 'csv', 'pdf'] as $format) {
+                $export = fn (array $filters) => route('reports.export', ['report' => 'sales', 'format' => $format] + $filters);
+                $this->getJson($export(['date_from' => '2026-01-31', 'date_to' => '2026-05-01']))
+                    ->assertUnprocessable()->assertJsonValidationErrors('date_to');
+                $this->getJson($export(['date_from' => '2026-01-31', 'date_to' => '2026-02-30']))
+                    ->assertUnprocessable()->assertJsonValidationErrors('date_to');
+                $this->get($export(['date_from' => '2026-01-31', 'date_to' => '2026-04-30']))
+                    ->assertOk()->assertDownload('sales.'.($format === 'excel' ? 'xlsx' : $format));
+            }
+
+            $csv = $this->get(route('reports.export', ['report' => 'sales', 'format' => 'csv']))
+                ->assertOk()->assertDownload('sales.csv');
+            $this->assertStringContainsString('date_from: 2026-04-30 | date_to: 2026-04-30', $csv->streamedContent());
+        } finally {
+            $this->travelBack();
+        }
+    }
+
     public function test_inventory_adjustments_report_uses_manual_movements_and_current_branch_stock(): void
     {
         [$business, $user, $main, $other] = $this->tenant();

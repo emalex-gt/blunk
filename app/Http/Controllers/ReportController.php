@@ -26,6 +26,7 @@ use App\Support\PriceLists;
 use App\Support\ProductPurchaseCostHistory;
 use App\Support\Reports\BranchReportScope;
 use App\Support\Reports\ReportDateRange;
+use App\Support\CsvSpreadsheet;
 use App\Support\StockAvailability;
 use App\Services\Dashboard\DashboardContext;
 use App\Services\Dashboard\DashboardService;
@@ -89,7 +90,7 @@ class ReportController extends Controller
         $business = Business::query()->select('id', 'country')->find($businessId);
         $scope = BranchReportScope::current($businessId);
         $today = now(tenantTimezone($business))->toDateString();
-        $range = ReportDateRange::fromRequest($request, $business, $today, $today);
+        $range = ReportDateRange::forReport($request, $business, $today, $today);
         $customerSearch = trim((string) $request->query('customer_search', ''));
         $sellerId = $request->integer('seller_id') ?: null;
         $paymentMethod = (string) $request->query('payment_method', 'all');
@@ -589,7 +590,7 @@ class ReportController extends Controller
         $businessId = currentBusinessId();
         $business = Business::query()->select('id', 'country')->find($businessId);
         $scope = BranchReportScope::current($businessId);
-        $range = ReportDateRange::monthToDate($request, $business);
+        $range = ReportDateRange::forReport($request, $business);
         $categoryId = $request->integer('category_id') ?: null;
         $productSearch = trim((string) $request->query('product_search', ''));
         $sellerId = $request->integer('seller_id') ?: null;
@@ -754,7 +755,7 @@ class ReportController extends Controller
         $businessId = currentBusinessId();
         $business = Business::query()->select('id', 'country')->findOrFail($businessId);
         $scope = BranchReportScope::current($businessId);
-        $range = ReportDateRange::monthToDate($request, $business);
+        $range = ReportDateRange::forReport($request, $business);
         $categoryId = $request->integer('category_id') ?: null;
         $productSearch = trim((string) $request->query('product_search', ''));
 
@@ -1036,17 +1037,11 @@ class ReportController extends Controller
 
     private function inventoryAdjustmentRange(Request $request, Business $business): ReportDateRange
     {
-        $request->validate([
-            'date_from' => ['nullable', 'date_format:Y-m-d'],
-            'date_to' => ['nullable', 'date_format:Y-m-d'],
-        ]);
         $today = now(tenantTimezone($business));
         $from = $today->copy()->subMonthNoOverflow()->toDateString();
         $to = $today->toDateString();
-        if (! $request->filled('date_from')) $request->query->set('date_from', $from);
-        if (! $request->filled('date_to')) $request->query->set('date_to', $to);
 
-        return ReportDateRange::fromRequest($request, $business, $from, $to);
+        return ReportDateRange::forReport($request, $business, $from, $to);
     }
 
     public function inventory(Request $request): Response
@@ -1205,7 +1200,7 @@ class ReportController extends Controller
         $businessId = currentBusinessId();
         $business = Business::query()->select('id', 'country')->find($businessId);
         $scope = BranchReportScope::current($businessId);
-        $range = ReportDateRange::monthToDate($request, $business);
+        $range = ReportDateRange::forReport($request, $business);
 
         $query = Sale::query()
             ->where('business_id', $businessId)
@@ -1372,7 +1367,7 @@ class ReportController extends Controller
         $businessId = currentBusinessId();
         $business = Business::query()->select('id', 'country')->find($businessId);
         $scope = BranchReportScope::current($businessId);
-        $range = ReportDateRange::monthToDate($request, $business);
+        $range = ReportDateRange::forReport($request, $business);
         $productSearch = trim((string) $request->query('product_search', ''));
 
         $query = DB::table('sales')
@@ -1423,7 +1418,7 @@ class ReportController extends Controller
         $businessId = currentBusinessId();
         $business = Business::query()->select('id', 'country')->find($businessId);
         $scope = BranchReportScope::current($businessId);
-        $range = ReportDateRange::monthToDate($request, $business);
+        $range = ReportDateRange::forReport($request, $business);
         $base = DB::table('sales')
             ->where('business_id', $businessId)
             ->where('branch_id', $scope->branch->id)
@@ -1461,7 +1456,7 @@ class ReportController extends Controller
         $businessId = currentBusinessId();
         $business = Business::query()->select('id', 'country')->find($businessId);
         $scope = BranchReportScope::current($businessId);
-        $range = ReportDateRange::monthToDate($request, $business);
+        $range = ReportDateRange::forReport($request, $business);
         $customerId = $request->integer('customer_id') ?: null;
         $customerSearch = trim((string) $request->query('customer_search', ''));
 
@@ -1551,7 +1546,7 @@ class ReportController extends Controller
         $businessId = currentBusinessId();
         $business = Business::query()->select('id', 'country')->find($businessId);
         $scope = BranchReportScope::current($businessId);
-        $range = ReportDateRange::monthToDate($request, $business);
+        $range = ReportDateRange::forReport($request, $business);
         $base = DB::table('sale_items')
             ->join('sales', 'sale_items.sale_id', '=', 'sales.id')
             ->where('sale_items.business_id', $businessId)
@@ -1598,7 +1593,7 @@ class ReportController extends Controller
         $businessId = currentBusinessId();
         $business = Business::query()->select('id', 'country')->find($businessId);
         $scope = BranchReportScope::current($businessId);
-        $range = ReportDateRange::monthToDate($request, $business);
+        $range = ReportDateRange::forReport($request, $business);
         $rows = DB::table('sale_items')
             ->join('sales', 'sale_items.sale_id', '=', 'sales.id')
             ->leftJoin('users', 'sales.created_by', '=', 'users.id')
@@ -1677,6 +1672,7 @@ class ReportController extends Controller
             'emptyMessage' => $extra['emptyMessage'] ?? 'No hay datos para los filtros seleccionados.',
             'backUrl' => $extra['backUrl'] ?? null,
             'maxRangeLabel' => $extra['maxRangeLabel'] ?? 'Rango máximo: 3 meses',
+            'limitDateRange' => $routeName !== 'reports.purchase-cost-history' && isset($extra['filters']['date_from'], $extra['filters']['date_to']),
         ]);
     }
 
@@ -1763,7 +1759,8 @@ class ReportController extends Controller
     public function export(Request $request, string $report, string $format): SymfonyResponse
     {
         abort_unless(isset(self::REPORT_EXPORTS[$report]), 404);
-        abort_unless(in_array($format, ['excel', 'pdf'], true), 404);
+        $formats = $report === 'purchase-cost-history' ? ['excel', 'pdf'] : ['excel', 'csv', 'pdf'];
+        abort_unless(in_array($format, $formats, true), 404);
         abort_unless(Permissions::userHas($request->user(), Permissions::REPORTS_EXPORT), 403);
 
         $config = self::REPORT_EXPORTS[$report];
@@ -1878,7 +1875,7 @@ class ReportController extends Controller
     {
         $filename = str($filename)->slug()->toString() ?: 'reporte';
 
-        if ($format === 'excel') {
+        if (in_array($format, ['excel', 'csv'], true)) {
             $sheet = [
                 [$payload['title']],
                 ['Empresa', $payload['businessName']],
@@ -1896,6 +1893,16 @@ class ReportController extends Controller
                 foreach ($payload['summary'] as $item) {
                     $sheet[] = [$item['label'], $item['value']];
                 }
+            }
+
+            if ($format === 'csv') {
+                return response()->streamDownload(function () use ($sheet): void {
+                    $output = fopen('php://output', 'w');
+                    foreach ($sheet as $row) {
+                        fputcsv($output, array_map(CsvSpreadsheet::safeCell(...), $row), escape: '');
+                    }
+                    fclose($output);
+                }, "{$filename}.csv", ['Content-Type' => 'text/csv; charset=UTF-8']);
             }
 
             return Excel::download(new ArrayTableExport(

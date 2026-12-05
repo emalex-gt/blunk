@@ -5,6 +5,7 @@ namespace App\Support\Reports;
 use App\Models\Business;
 use Illuminate\Http\Request;
 use Illuminate\Support\Carbon;
+use Illuminate\Support\Facades\Validator;
 use Illuminate\Validation\ValidationException;
 
 class ReportDateRange
@@ -33,9 +34,23 @@ class ReportDateRange
     public static function daily(Request $request, ?Business $business): self
     {
         $timezone = tenantTimezone($business);
-        $date = $request->query('date', now($timezone)->toDateString());
+        $date = self::validatedDates($request, ['date'])['date'] ?? now($timezone)->toDateString();
 
-        return self::fromRequest($request, $business, (string) $date, (string) $date);
+        return self::fromLocalDates($date, $date, $timezone, strict: true);
+    }
+
+    public static function forReport(Request $request, ?Business $business, ?string $defaultFrom = null, ?string $defaultTo = null): self
+    {
+        $timezone = tenantTimezone($business);
+        $today = now($timezone);
+        $dates = self::validatedDates($request, ['date_from', 'date_to']);
+
+        return self::fromLocalDates(
+            $dates['date_from'] ?? $defaultFrom ?? $today->copy()->startOfMonth()->toDateString(),
+            $dates['date_to'] ?? $defaultTo ?? $today->toDateString(),
+            $timezone,
+            strict: true,
+        );
     }
 
     public static function fromRequest(Request $request, ?Business $business, string $defaultFrom, string $defaultTo): self
@@ -44,15 +59,34 @@ class ReportDateRange
         $dateFrom = Carbon::parse((string) $request->query('date_from', $defaultFrom), $timezone)->toDateString();
         $dateTo = Carbon::parse((string) $request->query('date_to', $defaultTo), $timezone)->toDateString();
 
+        return self::fromLocalDates($dateFrom, $dateTo, $timezone, strict: false);
+    }
+
+    private static function validatedDates(Request $request, array $fields): array
+    {
+        return Validator::make($request->query(), array_fill_keys($fields, ['nullable', 'date_format:Y-m-d']), [
+            'date_format' => 'Ingresa una fecha válida en formato AAAA-MM-DD.',
+        ])->validate();
+    }
+
+    private static function fromLocalDates(string $dateFrom, string $dateTo, string $timezone, bool $strict): self
+    {
         $startLocal = Carbon::parse($dateFrom, $timezone)->startOfDay();
         $endLocal = Carbon::parse($dateTo, $timezone)->endOfDay();
 
         if ($endLocal->lt($startLocal)) {
+            if ($strict) {
+                throw ValidationException::withMessages([
+                    'date_to' => 'La fecha Hasta debe ser igual o posterior a la fecha Desde.',
+                ]);
+            }
+
             [$startLocal, $endLocal] = [$endLocal->copy()->startOfDay(), $startLocal->copy()->endOfDay()];
             [$dateFrom, $dateTo] = [$startLocal->toDateString(), $endLocal->toDateString()];
         }
 
-        if ($startLocal->diffInMonths($endLocal) > 3 || $startLocal->copy()->addMonthsNoOverflow(3)->endOfDay()->lt($endLocal)) {
+        if ($startLocal->copy()->addMonthsNoOverflow(3)->endOfDay()->lt($endLocal)
+            || (! $strict && $startLocal->diffInMonths($endLocal) > 3)) {
             throw ValidationException::withMessages([
                 'date_from' => 'El rango máximo permitido es de 3 meses.',
                 'date_to' => 'El rango máximo permitido es de 3 meses.',

@@ -1,5 +1,6 @@
 import AuthenticatedLayout from '@/Layouts/AuthenticatedLayout';
 import { formatCurrency } from '@/utils/currency';
+import { reportDateErrors } from '@/lib/reportDateRange';
 import { Head, Link, router, usePage } from '@inertiajs/react';
 import { ReactNode } from 'react';
 import { FormEvent, useEffect, useMemo, useState } from 'react';
@@ -70,6 +71,7 @@ type Props = {
     emptyMessage?: string;
     backUrl?: string | null;
     maxRangeLabel?: string;
+    limitDateRange?: boolean;
 };
 
 type ReservationRow = {
@@ -132,6 +134,7 @@ export default function GenericReport({
     emptyMessage = 'No hay datos para los filtros seleccionados.',
     backUrl = null,
     maxRangeLabel = 'Rango máximo: 3 meses',
+    limitDateRange = false,
 }: Props) {
     const page = usePage();
     const business = page.props.business as { country?: string | null } | null;
@@ -139,6 +142,7 @@ export default function GenericReport({
     const country = business?.country ?? 'GT';
     const fixedFilterValues = useMemo(() => stringifyFilters(fixedFilters), [fixedFilters]);
     const [form, setForm] = useState<Record<string, string>>(() => ({ ...stringifyFilters(filters), ...fixedFilterValues }));
+    const [dateValidationAttempted, setDateValidationAttempted] = useState(false);
     const [reservationExplanation, setReservationExplanation] = useState<ReservationExplanation | null>(null);
     const [reservationLoading, setReservationLoading] = useState(false);
     const [reservationError, setReservationError] = useState<string | null>(null);
@@ -146,6 +150,8 @@ export default function GenericReport({
     const data = rows?.data ?? [];
 
     const filterKeys = useMemo(() => Object.keys(filters), [filters]);
+    const dateErrors = limitDateRange ? reportDateErrors(form.date_from ?? '', form.date_to ?? '') : {};
+    const exportFilters = requestFilters(limitDateRange || filterKeys.includes('date') ? stringifyFilters(filters) : form, fixedFilterValues);
 
     function setField(key: string, value: string) {
         setForm((current) => ({ ...current, [key]: value }));
@@ -153,13 +159,20 @@ export default function GenericReport({
 
     function submit(event: FormEvent) {
         event.preventDefault();
+        setDateValidationAttempted(true);
+        if (Object.keys(dateErrors).length > 0) return;
         router.get(route(routeName), requestFilters(form, fixedFilterValues), {
             preserveScroll: true,
             preserveState: true,
+            onSuccess: (result) => {
+                setForm({ ...stringifyFilters(result.props.filters as Props['filters'] ?? {}), ...fixedFilterValues });
+                setDateValidationAttempted(false);
+            },
         });
     }
 
     function clear() {
+        setDateValidationAttempted(false);
         setForm(fixedFilterValues);
         router.get(route(routeName), fixedFilterValues, { preserveScroll: true });
     }
@@ -220,29 +233,35 @@ export default function GenericReport({
                             </div>
                             <div className="flex flex-wrap gap-2">
                                 <a
-                                    href={exportUrl(routeName, 'excel', requestFilters(form, fixedFilterValues))}
+                                    href={exportUrl(routeName, 'excel', exportFilters)}
                                     className="rounded-lg border border-slate-200 px-3 py-2 text-xs font-semibold text-slate-700 transition hover:bg-slate-50"
                                 >
                                     Exportar Excel
                                 </a>
                                 <a
-                                    href={exportUrl(routeName, 'pdf', requestFilters(form, fixedFilterValues))}
+                                    href={exportUrl(routeName, 'pdf', exportFilters)}
                                     className="rounded-lg border border-slate-200 px-3 py-2 text-xs font-semibold text-slate-700 transition hover:bg-slate-50"
                                 >
                                     Exportar PDF
                                 </a>
+                                {!productContext && (
+                                    <a href={exportUrl(routeName, 'csv', exportFilters)}
+                                        className="rounded-lg border border-slate-200 px-3 py-2 text-xs font-semibold text-slate-700 transition hover:bg-slate-50">
+                                        Exportar CSV
+                                    </a>
+                                )}
                             </div>
                         </div>
 
                         <form onSubmit={submit} className="grid gap-3 md:grid-cols-4">
                             {filterKeys.includes('date') && (
-                                <DateField label="Fecha" value={form.date ?? ''} onChange={(value) => setField('date', value)} />
+                                <DateField label="Fecha" value={form.date ?? ''} onChange={(value) => setField('date', value)} error={errors.date} />
                             )}
                             {filterKeys.includes('date_from') && (
-                                <DateField label="Desde" value={form.date_from ?? ''} onChange={(value) => setField('date_from', value)} error={errors.date_from} />
+                                <DateField label="Desde" value={form.date_from ?? ''} onChange={(value) => setField('date_from', value)} error={(dateValidationAttempted ? dateErrors.date_from : undefined) ?? errors.date_from} />
                             )}
                             {filterKeys.includes('date_to') && (
-                                <DateField label="Hasta" value={form.date_to ?? ''} onChange={(value) => setField('date_to', value)} error={errors.date_to} />
+                                <DateField label="Hasta" value={form.date_to ?? ''} onChange={(value) => setField('date_to', value)} error={(dateValidationAttempted ? dateErrors.date_to : undefined) ?? errors.date_to} />
                             )}
                             {filterKeys.includes('payment_method') && (
                                 <SelectField label="Forma de pago" value={form.payment_method ?? 'all'} onChange={(value) => setField('payment_method', value)}>
@@ -500,7 +519,7 @@ function requestFilters(form: Record<string, string>, fixedFilters: Record<strin
     return { ...cleanForm(form), ...fixedFilters };
 }
 
-function exportUrl(routeName: string, format: 'excel' | 'pdf', form: Record<string, string>) {
+function exportUrl(routeName: string, format: 'excel' | 'csv' | 'pdf', form: Record<string, string>) {
     return route('reports.export', {
         report: routeName.replace(/^reports\./, ''),
         format,
