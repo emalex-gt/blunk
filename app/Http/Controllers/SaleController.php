@@ -1593,8 +1593,9 @@ class SaleController extends Controller
             'items.product:id,code,barcode',
             'items.priceType:id,name',
             'payments:id,sale_id,method,amount,reference,details',
-            'electronicDocument',
+            'electronicDocument.cancellationRequest',
         ]);
+        $felCancellation = $sale->electronicDocument?->cancellationRequest;
         $canViewFelDocuments = $this->userCanViewFelDocuments($request);
         $isSuperAdmin = (bool) $request->user()?->is_super_admin;
         $felResponseMetadata = is_array($sale->fel_raw_response)
@@ -1611,6 +1612,9 @@ class SaleController extends Controller
             ]),
             'paymentConfirmations' => app(\App\Services\PaymentConfirmationService::class)
                 ->documentLinks('sale', $sale->business_id, $sale->branch_id, [$sale->id])[$sale->id] ?? [],
+            'contingencyOffer' => $felCancellation
+                ? app(FelCancellationFinalizer::class)->offer($felCancellation, $sale, $request->user())
+                : null,
             'sale' => [
                 'id' => $sale->id,
                 'business_number' => $sale->business_number,
@@ -1620,6 +1624,9 @@ class SaleController extends Controller
                 'created_at_local' => $sale->created_at?->copy()->timezone($timezone)->format('Y-m-d H:i'),
                 'cancelled_at_local' => $sale->cancelled_at?->copy()->timezone($timezone)->format('Y-m-d H:i'),
                 'cancellation_reason' => $sale->cancellation_reason,
+                'fel_cancellation_label' => $felCancellation?->commercialStatusLabel(),
+                'fel_cancellation_closure_pending' => $felCancellation?->hasContingencyReversal()
+                    && $felCancellation->canFinalizeLocally() && ! $felCancellation->finalized_at,
                 'total' => (float) $sale->total,
                 'subtotal_before_discount' => (float) ($sale->subtotal_before_discount ?? $sale->total),
                 'discount_type' => $sale->discount_type,
@@ -1862,7 +1869,16 @@ class SaleController extends Controller
                 app(FelCancellationFinalizer::class)->finalize(
                     $cancellationRequest, $request->user(), $businessId, $data['idempotency_key'],
                 );
-            } catch (FelException $exception) {
+            } catch (\Throwable $exception) {
+                if ($exception instanceof \Symfony\Component\HttpKernel\Exception\HttpExceptionInterface) {
+                    throw $exception;
+                }
+                if ($cancellationRequest->hasContingencyReversal() && $cancellationRequest->canFinalizeLocally()) {
+                    return back()->with('warning', FelCancellationRequest::CONTINGENCY_CLOSURE_PENDING);
+                }
+                if (! $exception instanceof FelException) {
+                    throw $exception;
+                }
                 throw ValidationException::withMessages([
                     'sale' => $exception->getMessage() ?: 'No se pudo finalizar localmente la anulación fiscal.',
                 ]);
@@ -1982,6 +1998,25 @@ class SaleController extends Controller
         return redirect()->route('sales.show', $sale)->with('success', 'Venta anulada correctamente.');
     }
 
+    public function cancelFelContingency(Request $request, Sale $sale, FelCancellationFinalizer $finalizer): RedirectResponse
+    {
+        $this->ensureSaleBelongsToCurrentBusiness($sale);
+        $data = $request->validate([
+            'request_id' => ['required', 'integer'],
+            'reason' => ['required', 'string', 'min:3', 'max:500'],
+            'confirmed' => ['accepted'],
+        ]);
+        $cancellation = FelCancellationRequest::query()->where('business_id', $sale->business_id)
+            ->where('sale_id', $sale->id)->findOrFail($data['request_id']);
+        try {
+            $finalizer->cancelInternally($sale, $cancellation, $request->user(), $data['reason']);
+        } catch (FelException $exception) {
+            return back()->withErrors(['contingency' => $exception->getMessage()]);
+        }
+
+        return redirect()->route('sales.show', $sale)->with('success', 'Reversión comercial registrada. Consulta el estado fiscal de la venta.');
+    }
+
     public function receipt(Sale $sale)
     {
         $this->ensureSaleBelongsToCurrentBusiness($sale);
@@ -1999,6 +2034,7 @@ class SaleController extends Controller
             'items.product:id,code,barcode',
             'payments:id,sale_id,method,amount,reference,details',
             'branch:id,business_id,name,address,municipality,department,phone,logo_url',
+            'electronicDocument.cancellationRequest',
         ]);
 
         $receiptFormat = $settings?->receipt_format === 'document' ? 'document' : 'ticket';
@@ -2020,6 +2056,7 @@ class SaleController extends Controller
             'delivery' => $printDetails['delivery'],
             'createdAtLocal' => $sale->created_at?->copy()->timezone($timezone)->format('Y-m-d H:i'),
             'cancelledAtLocal' => $sale->cancelled_at?->copy()->timezone($timezone)->format('Y-m-d H:i'),
+            'felCancellationLabel' => $sale->electronicDocument?->cancellationRequest?->commercialStatusLabel(),
         ]);
     }
 
@@ -2088,7 +2125,7 @@ class SaleController extends Controller
             'createdBy:id,name',
             'items.product:id,code,barcode',
             'payments:id,sale_id,method,amount,reference,details',
-            'electronicDocument',
+            'electronicDocument.cancellationRequest',
             'branch:id,business_id,name,logo_url,fel_establishment_code,fel_establishment_name,fel_address,fel_postal_code,fel_municipality,fel_department,fel_country',
         ]);
 
@@ -2170,6 +2207,7 @@ class SaleController extends Controller
                 'certified_at' => ($sale->fel_certified_at ?: $sale->electronicDocument?->certification_date)
                     ?->copy()->timezone($timezone)->format('Y-m-d H:i:s'),
                 'status' => $sale->electronicDocument?->status,
+                'cancellation_label' => $sale->electronicDocument?->cancellationRequest?->commercialStatusLabel(),
                 'cancelled_at' => $sale->electronicDocument?->cancelled_at
                     ?->copy()->timezone($timezone)->format('Y-m-d H:i:s'),
                 'cancellation_reason' => $sale->cancellation_reason,
@@ -3743,6 +3781,14 @@ class SaleController extends Controller
     private function authorizeSaleBranch(Request $request, Sale $sale): void
     {
         $businessId = currentBusinessId();
+
+        if ($sale->branch_id === null) {
+            $sale->loadMissing('electronicDocument.cancellationRequest');
+            $cancellation = $sale->electronicDocument?->cancellationRequest;
+            if ($cancellation?->hasContingencyReversal()) {
+                app(BranchAccessService::class)->assertCanAccessBranch($request->user(), (int) $cancellation->commercial_branch_id, $businessId);
+            }
+        }
 
         if (BranchInventory::branchesEnabled($businessId) && $sale->branch_id) {
             app(BranchAccessService::class)->assertCanAccessBranch($request->user(), (int) $sale->branch_id, $businessId);

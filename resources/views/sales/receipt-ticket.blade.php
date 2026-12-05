@@ -69,7 +69,7 @@
 
     @if ($sale->status === 'cancelled')
         <section>
-            <div class="cancelled-badge">*** VENTA ANULADA ***</div>
+            <div class="cancelled-badge">{{ $felCancellationLabel ?? '*** VENTA ANULADA ***' }}</div>
             <div class="cancelled-info">
                 @if ($sale->cancellation_reason)
                     <div><strong>Motivo:</strong> {{ $sale->cancellation_reason }}</div>

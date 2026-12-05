@@ -116,6 +116,7 @@ Route::middleware(['auth', 'super.admin'])
         Route::get('/fel-incidents/cancellations/{cancellation}/evidence/{event}/document', [SuperAdminFelIncidentController::class, 'downloadCancellationEvidence'])->whereNumber('event')->name('fel-incidents.cancellations.evidence.document');
         Route::post('/fel-incidents/cancellations/{cancellation}/approve', [SuperAdminFelIncidentController::class, 'approveCancellationEvidence'])->name('fel-incidents.cancellations.approve');
         Route::post('/fel-incidents/cancellations/{cancellation}/retry', [SuperAdminFelIncidentController::class, 'retryCancellation'])->name('fel-incidents.cancellations.retry');
+        Route::post('/fel-incidents/cancellations/{cancellation}/restore-incident', [SuperAdminFelIncidentController::class, 'restoreCancellationIncident'])->name('fel-incidents.cancellations.restore-incident');
         Route::post('/fel-incidents/cancellations/{cancellation}/finalize', [SuperAdminFelIncidentController::class, 'finalizeCancellation'])->name('fel-incidents.cancellations.finalize');
         Route::post('/fel-incidents/intents/{intent}/reconcile', [SuperAdminFelIncidentController::class, 'reconcileIntent'])->name('fel-incidents.intents.reconcile');
         Route::post('/fel-incidents/intents/{intent}/retry', [SuperAdminFelIncidentController::class, 'retryIntent'])->name('fel-incidents.intents.retry');
@@ -245,6 +246,8 @@ Route::middleware('auth')->group(function () {
             ->name('sales.cancelled');
         Route::get('/sales/{sale}', [SaleController::class, 'show'])->middleware(['module:pos', 'permission:sales.view'])->name('sales.show');
         Route::post('/sales/{sale}/cancel', [SaleController::class, 'cancel'])->middleware(['module:pos', 'permission:sales.cancel'])->name('sales.cancel');
+        Route::post('/sales/{sale}/fel-contingency', [SaleController::class, 'cancelFelContingency'])
+            ->middleware(['module:pos', 'permission:sales.cancel', 'permission:sales.cancel_fel_contingency'])->name('sales.fel-contingency');
         Route::get('/sales/{sale}/receipt', [SaleController::class, 'receipt'])->middleware(['module:pos', 'permission:sales.print'])->name('sales.receipt');
         Route::post('/sales/{sale}/fel/retry', [SaleController::class, 'retryFelCertification'])->middleware(['module:fel_gt', 'permission:fel.certify'])->name('sales.fel.retry');
         Route::get('/sales/{sale}/fel-document', [SaleController::class, 'felDocument'])->middleware(['module:fel_gt', 'permission:fel.documents.view,signed'])->name('sales.fel-document');

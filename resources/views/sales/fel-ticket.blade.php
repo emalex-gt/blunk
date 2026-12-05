@@ -68,6 +68,8 @@
             <div class="center">Motivo: {{ $fel['cancellation_reason'] }}</div>
         @endif
         <div class="separator"></div>
+    @elseif (!empty($fel['cancellation_label']))
+        <div class="center" style="margin-bottom: 8px; font-weight: bold;">{{ $fel['cancellation_label'] }}</div>
     @endif
     <header class="center">
         @if (! empty($company['logo_url']))

@@ -24,7 +24,7 @@ class OperationalMonitorController extends Controller
         $query = OperationalIncident::query()->with(['business:id,name', 'acknowledgedBy:id,name', 'resolvedBy:id,name'])->latest('last_occurred_at');
         foreach (['status', 'severity', 'type'] as $field) if (filled($filters[$field] ?? null)) $query->where($field, $filters[$field]);
         if (filled($filters['environment'] ?? null)) {
-            $query->whereIn('type', ['fel_stale_intents', 'fel_critical_incidents'])
+            $query->whereIn('type', ['fel_stale_intents', 'fel_critical_incidents', 'fel_cancellations_pending'])
                 ->where(function ($query) use ($filters): void {
                     $query->where('metadata->environment', $filters['environment']);
                     if ($filters['environment'] === 'unknown') {

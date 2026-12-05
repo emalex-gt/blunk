@@ -5,8 +5,10 @@ namespace Tests\Feature;
 use App\Models\Branch;
 use App\Models\Business;
 use App\Models\CashRegisterSession;
+use App\Models\Customer;
 use App\Models\ElectronicDocument;
 use App\Models\FelCancellationRequest;
+use App\Models\FelIncident;
 use App\Models\Product;
 use App\Models\ProductBranchStock;
 use App\Models\Sale;
@@ -19,9 +21,11 @@ use App\Services\Fel\FelCancellationRequestService;
 use App\Services\Fel\FelException;
 use App\Services\Fel\Providers\Digifact\DigifactClient;
 use App\Services\Fel\Providers\Digifact\DigifactNucJsonBuilder;
+use App\Support\AccountsReceivable;
 use App\Support\BranchInventory;
 use App\Support\Permissions;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Database\QueryException;
 use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Http\Client\Request;
 use Illuminate\Http\UploadedFile;
@@ -405,6 +409,479 @@ class DigifactCancellationContractTest extends TestCase
     private function realCancellationNotice(): array
     {
         return json_decode(file_get_contents(base_path('tests/Fixtures/Digifact/GT/cancel-fel-gt-documento-ya-cancelado.json')), true, 512, JSON_THROW_ON_ERROR);
+    }
+
+    #[DataProvider('contingencyProviderOutcomes')]
+    public function test_contingency_reverses_commerce_and_promotes_one_incident_without_changing_fiscal_state(string $outcome): void
+    {
+        [$business, $document] = $this->certifiedDocument();
+        $xml = base64_encode('<DTE>Documento sintético</DTE>');
+        $document->update(['xml_base64' => $xml]);
+        $certification = $document->fresh()->certification_date->toIso8601String();
+        $actor = $this->contingencyActor($business);
+        $sale = $document->sale;
+        $origin = $this->historicalSession(Branch::query()->findOrFail($sale->branch_id), $actor);
+        $this->historicalPayment($sale, $origin, 'transfer', '100.00');
+        $calls = 0;
+        Http::fake(function () use ($outcome, &$calls) {
+            $calls++;
+            if ($outcome === 'timeout') {
+                throw new ConnectionException('cancellation timeout');
+            }
+
+            return $outcome === 'notice'
+                ? Http::response($this->realCancellationNotice(), 400)
+                : Http::response(['Codigo' => 9019, 'Mensaje' => 'Rechazo de prueba.']);
+        });
+        $request = $this->requestCancellation($document);
+        $this->assertSame($outcome === 'rejected' ? FelCancellationRequest::REJECTED : FelCancellationRequest::UNKNOWN, $request->status);
+        $incident = $request->incident()->sole();
+        $this->assertSame('warning', $incident->severity);
+        $original = $request->response_payload;
+        $fiscalStatuses = [$sale->certification_status, $sale->fel_status];
+        $finalizer = app(FelCancellationFinalizer::class);
+        $this->assertSame($request->id, $finalizer->offer($request, $sale, $actor)['request_id']);
+        $reason = 'Reversión comercial sintética';
+        $finalizer->cancelInternally($sale, $request, $actor, $reason);
+        $finalizer->cancelInternally($sale, $request, $actor, $reason);
+        $current = $request->fresh();
+        $this->assertSame($request->status, $current->status);
+        $this->assertSame('cancelled', $sale->fresh()->status);
+        $this->assertSame($fiscalStatuses, [$sale->fresh()->certification_status, $sale->fresh()->fel_status]);
+        $this->assertSame('certified', $document->fresh()->status);
+        $this->assertSame($document->uuid, $document->fresh()->uuid);
+        $this->assertSame($xml, $document->fresh()->xml_base64);
+        $this->assertSame($certification, $document->fresh()->certification_date->toIso8601String());
+        $this->assertSame($original, $current->response_payload);
+        $this->assertTrue($current->hasContingencyReversal());
+        $this->assertSame($actor->id, $current->commercial_reversed_by);
+        $this->assertSame($reason, $current->commercial_reversal_reason);
+        $this->assertNull($current->confirmed_at);
+        $this->assertNull($current->finalized_at);
+        $this->assertSame(1, $current->events()->where('kind', 'commercial_reversed')->count());
+        $this->assertDatabaseCount('fel_incidents', 1);
+        $this->assertDatabaseHas('fel_incidents', ['id' => $incident->id, 'severity' => 'P0', 'status' => 'open']);
+        $this->assertDatabaseHas('cash_register_closing_corrections', [
+            'sale_id' => $sale->id, 'original_cash_register_session_id' => $origin->id, 'branch_id' => $sale->branch_id, 'amount' => -100,
+        ]);
+        $this->assertDatabaseCount('cash_register_closing_corrections', 1);
+        $this->assertDatabaseCount('cash_movements', 0);
+        $this->actingAs($actor)->post(route('super-admin.fel-incidents.resolve', $incident))->assertSessionHasErrors('incident');
+        $this->actingAs($actor)->post(route('super-admin.fel-incidents.review', $incident))->assertSessionHasNoErrors();
+        $this->assertSame('review', $incident->fresh()->status);
+        if ($outcome === 'notice') {
+            $this->post(route('super-admin.fel-incidents.cancellations.evidence', $current), $this->recoveryEvidence('unresolvable') + [
+                'document' => $this->evidenceFile(),
+            ])->assertSessionHasNoErrors();
+            $this->assertSame('unresolvable', $current->events()->where('kind', 'evidence_recorded')->sole()->data['outcome']);
+            $this->assertSame('review', $incident->fresh()->status);
+            $this->assertSame('certified', $document->fresh()->status);
+        }
+        $this->assertSame(1, $calls);
+    }
+
+    public static function contingencyProviderOutcomes(): array
+    {
+        return [['rejected'], ['timeout'], ['notice']];
+    }
+
+    public function test_contingency_rolls_back_commercial_effects_and_marker_if_the_urgent_incident_cannot_be_saved(): void
+    {
+        [$business, $document] = $this->certifiedDocument();
+        $actor = $this->contingencyActor($business);
+        $sale = $document->sale;
+        $product = Product::query()->create([
+            'business_id' => $business->id, 'name' => 'Producto para rollback', 'code' => 'R2-ROLLBACK',
+            'sale_price' => '100.00', 'cost_price' => '10.00', 'stock' => '7.0000', 'is_active' => true,
+        ]);
+        $stock = ProductBranchStock::query()->create([
+            'business_id' => $business->id, 'product_id' => $product->id, 'branch_id' => $sale->branch_id, 'stock' => '7.0000',
+        ]);
+        $sale->items()->create([
+            'business_id' => $business->id, 'product_id' => $product->id, 'product_name' => $product->name,
+            'quantity' => '1.0000', 'unit_price' => '100.00', 'unit_cost' => '10.00', 'total' => '100.00',
+        ]);
+        $branch = Branch::query()->findOrFail($sale->branch_id);
+        $origin = $this->historicalSession($branch, $actor);
+        $open = $this->historicalSession($branch, $actor);
+        $open->update(['status' => 'open', 'closed_at' => null]);
+        $this->historicalPayment($sale, $origin, 'cash', '100.00');
+        Http::fake(['*CancelFelGT' => Http::response(['Codigo' => 9019])]);
+        $request = $this->requestCancellation($document);
+        DB::statement("ALTER TABLE fel_incidents ADD CONSTRAINT test_disallow_urgent CHECK (severity <> 'P0')");
+
+        try {
+            app(FelCancellationFinalizer::class)->cancelInternally($document->sale, $request, $actor, 'Prueba de rollback');
+            $this->fail('La incidencia urgente debe formar parte de la transacción.');
+        } catch (QueryException $exception) {
+            $this->assertSame('23514', $exception->errorInfo[0]);
+            $this->assertStringContainsString('test_disallow_urgent', $exception->getMessage());
+        } finally {
+            DB::statement('ALTER TABLE fel_incidents DROP CONSTRAINT test_disallow_urgent');
+        }
+
+        $this->assertSame('completed', $document->sale->fresh()->status);
+        $this->assertNull($request->fresh()->commercial_reversed_at);
+        $this->assertSame(0, $request->events()->where('kind', 'commercial_reversed')->count());
+        $this->assertSame('warning', $request->incident()->sole()->severity);
+        $this->assertDatabaseCount('cash_register_closing_corrections', 0);
+        $this->assertDatabaseCount('cash_movements', 0);
+        $this->assertDatabaseCount('stock_movements', 0);
+        $this->assertSame('7.0000', $stock->fresh()->stock);
+        Http::assertSentCount(1);
+    }
+
+    #[DataProvider('contingencyFiscalRecoveryCases')]
+    public function test_contingency_fiscal_recovery_closes_the_incident_without_repeating_commerce(bool $retry): void
+    {
+        [$business, $document] = $this->certifiedDocument();
+        $actor = $this->contingencyActor($business);
+        Http::fake(['*CancelFelGT' => Http::sequence()->push(['Codigo' => 9019])->push(['Codigo' => '1', 'Autorizacion' => self::UUID])]);
+        $request = $this->requestCancellation($document);
+        $service = app(FelCancellationRequestService::class);
+        $finalizer = app(FelCancellationFinalizer::class);
+        $sale = $document->sale;
+        $branch = Branch::query()->findOrFail($sale->branch_id);
+        $session = $this->historicalSession($branch, $actor);
+        $this->historicalPayment($sale, $session, 'cash', '100.00');
+        $open = $this->historicalSession($branch, $actor);
+        $open->update(['status' => 'open', 'closed_at' => null]);
+        $finalizer->cancelInternally($sale, $request, $actor, 'Prueba de recuperación fiscal');
+        $open->update(['status' => 'closed', 'closed_at' => now()]);
+        $business->tenantFelSetting()->update(['cancel_contingency_enabled' => false]);
+        $pending = $request->fresh();
+        if ($retry) {
+            $token = $service->retryToken($pending, $service->attemptContext($pending));
+            $this->assertNotNull($token);
+            $confirmed = $service->retry($pending, $actor, $token, self::REVIEW_NOTE);
+        } else {
+            $proof = $service->recordEvidence($pending, $actor, $this->recoveryEvidence('cancelled') + [
+                'cancelled_at' => now('America/Guatemala')->subMinute()->format('Y-m-d\TH:i'),
+            ], $this->evidenceFile());
+            $confirmed = $service->approveEvidence($pending, $actor, $proof->id, $proof->data['reference'], self::REVIEW_NOTE);
+        }
+        $this->assertSame(FelCancellationRequest::CONFIRMED, $confirmed->status);
+        $this->assertNotNull($confirmed->finalized_at);
+        $this->assertSame('P0', $confirmed->incident()->sole()->severity);
+        $finalizer->finalize($confirmed, $actor, $business->id);
+        $finalizer->finalize($confirmed, $actor, $business->id);
+        $this->assertSame('cancelled', $document->fresh()->status);
+        $this->assertNotNull($confirmed->fresh()->finalized_at);
+        $this->assertSame('resolved', $confirmed->incident()->sole()->status);
+        $this->assertSame($request->response_payload, $confirmed->fresh()->response_payload);
+        $this->assertDatabaseCount('cash_movements', 1);
+        $this->assertDatabaseCount('cash_register_closing_corrections', 1);
+        Http::assertSentCount($retry ? 2 : 1);
+    }
+
+    public static function contingencyFiscalRecoveryCases(): array
+    {
+        return ['reintento autorizado' => [true], 'conciliación documental' => [false]];
+    }
+
+    public function test_contingency_reverses_a_receivable_charge_once_before_fiscal_recovery(): void
+    {
+        [$business, $document] = $this->certifiedDocument();
+        $actor = $this->contingencyActor($business);
+        $customer = Customer::query()->create(['business_id' => $business->id, 'name' => 'Cliente sintético de cartera', 'country' => 'GT']);
+        $sale = $document->sale;
+        $sale->update([
+            'customer_id' => $customer->id, 'is_credit_sale' => true, 'credit_balance' => '100.00',
+            'amount_paid' => '0.00', 'payment_status' => 'unpaid',
+        ]);
+        $charge = AccountsReceivable::createCharge($sale, $actor->id);
+        $this->assertSame('100.00', $charge->account()->sole()->current_balance);
+        Http::fake(['*CancelFelGT' => Http::sequence()->push(['Codigo' => 9019])
+            ->push(['Codigo' => 1, 'Autorizacion' => self::UUID])]);
+        $request = $this->requestCancellation($document);
+        $finalizer = app(FelCancellationFinalizer::class);
+        $reason = 'Reversión sintética de cartera';
+        $finalizer->cancelInternally($sale, $request, $actor, $reason);
+        $finalizer->cancelInternally($sale, $request, $actor, $reason);
+        $this->assertSame('0.00', $charge->account()->sole()->current_balance);
+        $this->assertSame('0.00', $sale->fresh()->credit_balance);
+        $this->assertDatabaseHas('customer_account_movements', [
+            'sale_id' => $sale->id, 'type' => 'cancellation', 'amount' => '100.00', 'branch_id' => $sale->branch_id,
+        ]);
+        $this->assertDatabaseCount('customer_account_movements', 2);
+
+        $service = app(FelCancellationRequestService::class);
+        $request->refresh();
+        $token = $service->retryToken($request, $service->attemptContext($request));
+        $this->assertNotNull($token);
+        $confirmed = $service->retry($request, $actor, $token, self::REVIEW_NOTE);
+        $this->assertNotNull($confirmed->finalized_at);
+        $this->assertSame('0.00', $charge->account()->sole()->current_balance);
+        $this->assertDatabaseCount('customer_account_movements', 2);
+        $this->assertDatabaseCount('cash_movements', 0);
+        Http::assertSentCount(2);
+    }
+
+    public function test_contingency_keeps_fiscal_confirmation_if_the_incident_cannot_be_closed(): void
+    {
+        [$business, $document] = $this->certifiedDocument();
+        $actor = $this->contingencyActor($business);
+        Http::fake(['*CancelFelGT' => Http::response(['Codigo' => 9019])]);
+        $request = $this->requestCancellation($document);
+        $finalizer = app(FelCancellationFinalizer::class);
+        $finalizer->cancelInternally($document->sale, $request, $actor, 'Prueba de cierre fiscal');
+        $service = app(FelCancellationRequestService::class);
+        $proof = $service->recordEvidence($request, $actor, $this->recoveryEvidence('cancelled') + [
+            'cancelled_at' => now('America/Guatemala')->subMinute()->format('Y-m-d\TH:i'),
+        ], $this->evidenceFile());
+        DB::statement("ALTER TABLE fel_incidents ADD CONSTRAINT test_disallow_resolution CHECK (status <> 'resolved')");
+        try {
+            $this->actingAs($actor)->post(route('super-admin.fel-incidents.cancellations.approve', $request), [
+                'evidence_id' => $proof->id, 'reference' => $proof->data['reference'], 'review_note' => self::REVIEW_NOTE,
+                'independently_verified' => '1',
+            ])->assertSessionHasNoErrors()->assertSessionHas('warning', FelCancellationRequest::CONTINGENCY_CLOSURE_PENDING);
+        } finally {
+            DB::statement('ALTER TABLE fel_incidents DROP CONSTRAINT test_disallow_resolution');
+        }
+        $request->refresh();
+        $this->assertSame(FelCancellationRequest::CONFIRMED, $request->status);
+        $this->assertNotNull($request->confirmed_at);
+        $this->assertNotNull($request->finalization_error);
+        $this->assertStringContainsString('23514', $request->finalization_error);
+        $this->assertNull($service->retryToken($request, $service->attemptContext($request)));
+        $this->assertNull($request->finalized_at);
+        $this->assertSame('certified', $document->fresh()->status);
+        $this->assertSame('open', $request->incident()->sole()->status);
+
+        $finalizer->finalize($request, $actor, $business->id);
+        $this->assertSame('resolved', $request->incident()->sole()->status);
+        $this->assertSame('cancelled', $document->fresh()->status);
+        $this->assertDatabaseCount('cash_register_closing_corrections', 1);
+        Http::assertSentCount(1);
+    }
+
+    public function test_fiscal_response_survives_a_failed_incident_insert_and_is_recovered_without_resending(): void
+    {
+        [, $document] = $this->certifiedDocument();
+        $payload = $this->realCancellationNotice();
+        Http::fake(['*CancelFelGT' => Http::response($payload, 400)]);
+        DB::statement("ALTER TABLE fel_incidents ADD CONSTRAINT test_disallow_registration CHECK (type <> 'fel_cancellation')");
+        try {
+            $request = $this->requestCancellation($document);
+            $this->assertSame(FelCancellationRequest::UNKNOWN, $request->status);
+            $this->assertEquals($payload, $request->response_payload);
+            $this->assertEquals($payload, $request->events()->where('kind', 'attempt_result')->sole()->data['response']);
+            $this->assertStringContainsString('23514', $request->incident_sync_error);
+            $this->assertFalse($request->incident()->exists());
+            $service = app(FelCancellationRequestService::class);
+            $this->assertNull($service->retryToken($request, $service->attemptContext($request)));
+        } finally {
+            DB::statement('ALTER TABLE fel_incidents DROP CONSTRAINT test_disallow_registration');
+        }
+
+        $admin = User::factory()->create(['is_super_admin' => true]);
+        $url = route('super-admin.fel-incidents.cancellations.restore-incident', $request);
+        $this->actingAs($admin)->post($url)->assertSessionHas('success', 'Incidencia registrada.');
+        $this->post($url)->assertSessionHas('success', 'Incidencia registrada.');
+        $this->assertNull($request->fresh()->incident_sync_error);
+        $this->assertSame('warning', $request->incident()->sole()->severity);
+        $this->assertSame(1, $request->events()->where('kind', 'attempt_result')->count());
+        Http::assertSentCount(1);
+    }
+
+    public function test_documented_impossibility_blocks_retry_until_a_new_digifact_clarification_is_approved(): void
+    {
+        [, $document] = $this->certifiedDocument();
+        $admin = User::factory()->create(['is_super_admin' => true]);
+        Http::fake(['*CancelFelGT' => Http::sequence()->push(['Codigo' => 9019])->push(['Codigo' => '1', 'Autorizacion' => self::UUID])]);
+        $request = $this->requestCancellation($document);
+        $service = app(FelCancellationRequestService::class);
+        $context = $service->attemptContext($request);
+        $this->assertNotNull($service->retryToken($request, $context));
+        $impossibility = $service->recordEvidence($request, $admin, $this->recoveryEvidence('unresolvable'), $this->evidenceFile());
+        $this->assertSame($context['id'], $impossibility->data['attempt_id']);
+        $this->assertSame(self::UUID, $impossibility->data['uuid']);
+        $this->assertSame($admin->id, $impossibility->actor_id);
+        $this->assertSame('open', $request->incident()->sole()->status);
+        $service->recordEvidence($request, $admin, $this->recoveryEvidence('inconclusive'), $this->evidenceFile());
+        $this->assertNull($service->retryToken($request, $service->attemptContext($request)));
+        try {
+            $service->recordEvidence($request, $admin, $this->recoveryEvidence('active') + ['prior_attempt_closed' => true], $this->evidenceFile());
+            $this->fail('La evidencia de vigencia debe aclarar la imposibilidad documentada.');
+        } catch (ValidationException $exception) {
+            $this->assertStringContainsString('aclaración posterior', $exception->getMessage());
+        }
+        Http::assertSentCount(1);
+
+        $this->travel(1)->minute();
+        try {
+            $clarification = $service->recordEvidence($request, $admin, $this->recoveryEvidence('active') + [
+                'prior_attempt_closed' => true, 'clarifies_event_id' => $impossibility->id,
+            ], UploadedFile::fake()->createWithContent('aclaracion.pdf', "%PDF-1.4\n% aclaración sintética\n%%EOF"));
+            $this->assertNull($service->retryToken($request, $service->attemptContext($request)));
+            $confirmed = $service->approveEvidence($request, $admin, $clarification->id, $clarification->data['reference'], self::REVIEW_NOTE);
+            $this->assertSame(FelCancellationRequest::CONFIRMED, $confirmed->status);
+            $this->assertSame($impossibility->id, $clarification->data['clarifies_event_id']);
+        } finally {
+            $this->travelBack();
+        }
+        Http::assertSentCount(2);
+    }
+
+    public function test_contingency_requires_permission_configuration_and_commercial_preconditions(): void
+    {
+        [$business, $document] = $this->certifiedDocument();
+        $actor = $this->contingencyActor($business);
+        $withoutPermission = User::factory()->create(['is_super_admin' => true]);
+        Http::fake(['*CancelFelGT' => Http::response(['Codigo' => 9019])]);
+        $request = $this->requestCancellation($document);
+        $sale = $document->sale;
+        $finalizer = app(FelCancellationFinalizer::class);
+        $reason = 'Prueba de requisitos comerciales';
+        $this->assertNull($finalizer->offer($request, $sale, $withoutPermission));
+        try {
+            $finalizer->cancelInternally($sale, $request, $withoutPermission, $reason);
+            $this->fail('El permiso excepcional debe ser explícito.');
+        } catch (HttpExceptionInterface $exception) {
+            $this->assertSame(403, $exception->getStatusCode());
+        }
+        $business->tenantFelSetting()->update(['cancel_contingency_enabled' => false]);
+        $this->assertNull($finalizer->offer($request, $sale, $actor));
+        try {
+            $finalizer->cancelInternally($sale, $request, $actor, $reason);
+            $this->fail('La configuración impide una contingencia nueva.');
+        } catch (FelException $exception) {
+            $this->assertStringContainsString('no admite', $exception->getMessage());
+        }
+        $business->tenantFelSetting()->update(['cancel_contingency_enabled' => true]);
+        $sale->update(['is_credit_sale' => true, 'amount_paid' => 10]);
+        try {
+            $finalizer->cancelInternally($sale, $request, $actor, $reason);
+            $this->fail('Una venta con abonos no puede anularse.');
+        } catch (FelException $exception) {
+            $this->assertStringContainsString('abonos registrados', $exception->getMessage());
+        }
+        $sale->update(['is_credit_sale' => false]);
+        $origin = $this->historicalSession(Branch::query()->findOrFail($sale->branch_id), $actor);
+        $this->historicalPayment($sale, $origin, 'cash', '100.00');
+        $this->assertNull($finalizer->offer($request, $sale, $actor));
+        try {
+            $finalizer->cancelInternally($sale, $request, $actor, $reason);
+            $this->fail('La contingencia de efectivo requiere caja abierta.');
+        } catch (ValidationException $exception) {
+            $this->assertArrayHasKey('cash_register', $exception->errors());
+        }
+        $this->assertSame('completed', $sale->fresh()->status);
+        $this->assertNull($request->fresh()->commercial_reversed_at);
+        $this->assertSame('warning', $request->incident()->sole()->severity);
+        Http::assertSentCount(1);
+    }
+
+    private function contingencyActor(Business $business): User
+    {
+        $business->tenantFelSetting()->update(['cancel_contingency_enabled' => true]);
+        $actor = User::factory()->create(['is_super_admin' => true]);
+        Permissions::assignDirectPermissions($actor, [Permissions::SALES_CANCEL_FEL_CONTINGENCY]);
+
+        return $actor;
+    }
+
+    public function test_contingency_requires_access_to_the_historical_branch_and_tenant(): void
+    {
+        Permissions::syncDefaults();
+        [$business, $document] = $this->certifiedDocument(withBranch: false);
+        $business->tenantFelSetting()->update(['cancel_contingency_enabled' => true]);
+        $default = BranchInventory::defaultBranchForBusiness($business);
+        $origin = Branch::query()->create(['business_id' => $business->id, 'name' => 'Origen', 'code' => 'R2-ORIG', 'is_active' => true]);
+        $actor = User::factory()->create(['business_id' => $business->id, 'all_branches_access' => false, 'role' => 'cashier']);
+        Permissions::assignDirectPermissions($actor, [Permissions::SALES_CANCEL, Permissions::SALES_CANCEL_FEL_CONTINGENCY]);
+        app(\App\Services\BranchAccessService::class)->replaceAccess($actor, false, [$default->id]);
+        $otherBusiness = Business::query()->create(['name' => 'Negocio de prueba no autorizado', 'country' => 'GT', 'currency' => 'GTQ', 'is_active' => true]);
+        $other = User::factory()->create(['business_id' => $otherBusiness->id, 'role' => 'cashier']);
+        Permissions::assignDirectPermissions($other, [Permissions::SALES_CANCEL, Permissions::SALES_CANCEL_FEL_CONTINGENCY]);
+        $withoutSalesCancel = User::factory()->create(['business_id' => $business->id, 'all_branches_access' => false, 'role' => 'cashier']);
+        Permissions::assignDirectPermissions($withoutSalesCancel, [Permissions::SALES_CANCEL_FEL_CONTINGENCY]);
+        app(\App\Services\BranchAccessService::class)->replaceAccess($withoutSalesCancel, false, [$origin->id]);
+        Permissions::syncDefaults();
+        $this->assertTrue(Permissions::userHas($actor, Permissions::SALES_CANCEL));
+        $this->assertTrue(Permissions::userHas($actor, Permissions::SALES_CANCEL_FEL_CONTINGENCY));
+        $this->assertTrue(Permissions::userHas($withoutSalesCancel, Permissions::SALES_CANCEL_FEL_CONTINGENCY));
+        $this->assertFalse(Permissions::userHas($withoutSalesCancel, Permissions::SALES_CANCEL));
+        $sale = $document->sale;
+        $this->historicalPayment($sale, $this->historicalSession($origin, $actor), 'transfer', '100.00');
+        Http::fake(['*CancelFelGT' => Http::response(['Codigo' => 9019])]);
+        $request = $this->requestCancellation($document);
+        $finalizer = app(FelCancellationFinalizer::class);
+        foreach ([$actor, $other, $withoutSalesCancel] as $unauthorized) {
+            $this->assertNull($finalizer->offer($request, $sale, $unauthorized));
+            try {
+                $finalizer->cancelInternally($sale, $request, $unauthorized, 'Contingencia no autorizada');
+                $this->fail('Se requiere acceso a la sucursal y al negocio de origen.');
+            } catch (HttpExceptionInterface $exception) {
+                $this->assertSame(403, $exception->getStatusCode());
+            }
+        }
+        $this->assertNull($request->fresh()->commercial_reversed_at);
+        app(\App\Services\BranchAccessService::class)->replaceAccess($actor, false, [$origin->id]);
+        $finalizer->cancelInternally($sale, $request, $actor->refresh(), 'Contingencia autorizada');
+        $this->assertSame($origin->id, $request->fresh()->commercial_branch_id);
+        $this->assertNull($sale->fresh()->branch_id);
+        app(\App\Services\BranchAccessService::class)->replaceAccess($actor, false, [$default->id]);
+        try {
+            $finalizer->cancelInternally($sale, $request, $actor->refresh(), 'Contingencia autorizada');
+            $this->fail('La repetición necesita acceso a la sucursal histórica registrada.');
+        } catch (HttpExceptionInterface $exception) {
+            $this->assertSame(403, $exception->getStatusCode());
+        }
+        $this->assertDatabaseCount('cash_register_closing_corrections', 1);
+        $this->assertSame($origin->id, $request->fresh()->commercial_branch_id);
+        Http::assertSentCount(1);
+    }
+
+    public function test_contingency_keeps_history_in_review_when_the_branch_cannot_be_resolved(): void
+    {
+        [$business, $document] = $this->certifiedDocument(withBranch: false);
+        $actor = $this->contingencyActor($business);
+        $request = $this->historicalCancellationRequest($document, FelCancellationRequest::UNKNOWN);
+        $sale = $document->sale;
+        $finalizer = app(FelCancellationFinalizer::class);
+        Http::fake();
+
+        $this->assertNull($finalizer->offer($request, $sale, $actor));
+        try {
+            $finalizer->cancelInternally($sale, $request, $actor, 'Contingencia sin sucursal histórica');
+            $this->fail('La contingencia requiere una sucursal histórica inequívoca.');
+        } catch (FelException $exception) {
+            $this->assertStringContainsString('Falta evidencia histórica', $exception->getMessage());
+        }
+        $this->assertNull($sale->fresh()->branch_id);
+        $this->assertSame('completed', $sale->fresh()->status);
+        $this->assertSame(FelCancellationRequest::UNKNOWN, $request->fresh()->status);
+        $this->assertNull($request->fresh()->commercial_reversed_at);
+        $this->assertNull($request->fresh()->commercial_branch_id);
+        $this->assertDatabaseCount('cash_register_closing_corrections', 0);
+        $this->assertDatabaseCount('stock_movements', 0);
+        Http::assertNothingSent();
+    }
+
+    public function test_fiscal_only_recovery_requires_a_marker_or_a_historical_finalization(): void
+    {
+        [$business, $document] = $this->certifiedDocument();
+        $sale = $document->sale;
+        $sale->update(['status' => 'cancelled']);
+        $confirmed = $this->historicalCancellationRequest($document, FelCancellationRequest::CONFIRMED);
+        $actor = User::factory()->create(['is_super_admin' => true]);
+        Http::fake();
+        $finalizer = app(FelCancellationFinalizer::class);
+        try {
+            $finalizer->finalize($confirmed, $actor, $business->id);
+            $this->fail('El estado de venta por sí solo no acredita una reversión comercial.');
+        } catch (FelException) {
+            $this->assertNull($confirmed->fresh()->finalized_at);
+            $this->assertSame('certified', $document->fresh()->status);
+        }
+        $confirmed->update(['finalized_at' => now(), 'finalized_by' => $actor->id]);
+        $finalizer->finalize($confirmed, $actor, $business->id);
+        $this->assertNull($confirmed->fresh()->commercial_reversed_at);
+        $this->assertSame('cancelled', $document->fresh()->status);
+        $this->assertDatabaseCount('stock_movements', 0);
+        $this->assertDatabaseCount('cash_register_closing_corrections', 0);
+        Http::assertNothingSent();
     }
 
     #[DataProvider('previouslyCancelledReplies')]
@@ -940,6 +1417,9 @@ class DigifactCancellationContractTest extends TestCase
         $this->assertSame('cancelled', $first->status);
         $this->assertSame($first->id, $second->id);
         $this->assertNotNull($confirmed->refresh()->finalized_at);
+        $this->assertNotNull($confirmed->commercial_reversed_at);
+        $this->assertSame('normal', $confirmed->commercial_reversal_source);
+        $this->assertSame($actor->id, $confirmed->commercial_reversed_by);
         $this->assertSame('cancelled', $document->refresh()->status);
         $this->assertNotNull($document->cancelled_at);
         $this->assertSame('cancelled', $first->refresh()->certification_status);

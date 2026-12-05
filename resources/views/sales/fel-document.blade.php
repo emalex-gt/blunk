@@ -84,6 +84,8 @@
                 <p>Motivo: {{ $fel['cancellation_reason'] }}</p>
             @endif
         </section>
+    @elseif (!empty($fel['cancellation_label']))
+        <p><strong>{{ $fel['cancellation_label'] }}</strong></p>
     @endif
     <header class="document-header">
         <div>

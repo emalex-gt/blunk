@@ -3,23 +3,30 @@
 namespace App\Services\Fel;
 
 use App\Models\ElectronicDocument;
+use App\Models\CashRegisterSession;
+use App\Models\CustomerCreditAccount;
 use App\Models\FelCancellationRequest;
 use App\Models\Sale;
+use App\Models\TenantFelSetting;
 use App\Models\User;
 use App\Services\Credits\CreditReservationInvoiceAllocationService;
+use App\Services\Fel\Providers\Digifact\DigifactCancellationResponse;
 use App\Services\SaleStockCancellationService;
 use App\Support\AccountsReceivable;
 use App\Support\CashRegister;
 use App\Support\CashRegisterClosingCorrections;
 use App\Support\Credits;
 use App\Support\IdempotencyService;
+use App\Support\Permissions;
+use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\QueryException;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Validation\ValidationException;
 use Symfony\Component\HttpKernel\Exception\HttpExceptionInterface;
 
 /**
- * Applies local effects only after a separately durable fiscal cancellation
- * has been confirmed. This service never contacts a provider.
+ * Applies the commercial reversal and closes the fiscal component separately.
+ * This service never contacts a provider.
  */
 class FelCancellationFinalizer
 {
@@ -27,6 +34,7 @@ class FelCancellationFinalizer
         private readonly SaleStockCancellationService $stockCancellation,
         private readonly CreditReservationInvoiceAllocationService $creditAllocations,
         private readonly FelCancellationBranchResolver $branches,
+        private readonly FelCancellationIncidents $incidents,
     ) {
     }
 
@@ -34,11 +42,18 @@ class FelCancellationFinalizer
     {
         abort_unless($actor->is_super_admin || (int) $actor->business_id === $businessId, 403);
 
+        return app(FelCancellationRequestService::class)->withDispatchLock($request,
+            fn () => $this->finalizeWithLock($request, $actor, $businessId, $idempotencyKey));
+    }
+
+    private function finalizeWithLock(FelCancellationRequest $request, User $actor, int $businessId, ?string $idempotencyKey): Sale
+    {
         try {
             return DB::transaction(function () use ($request, $actor, $businessId, $idempotencyKey) {
-                $alreadyFinalized = FelCancellationRequest::query()->where('business_id', $businessId)
-                    ->whereKey($request->id)->whereNotNull('finalized_at')->exists();
-                if (! $alreadyFinalized) {
+                $snapshot = FelCancellationRequest::query()->where('business_id', $businessId)
+                    ->whereKey($request->id)->firstOrFail(['finalized_at', 'commercial_reversed_at', 'commercial_reversal_source']);
+                $alreadyFinalized = $snapshot->finalized_at !== null;
+                if (! $alreadyFinalized && ! $snapshot->hasContingencyReversal()) {
                     Credits::lockSaleInventoryConfiguration($businessId, (int) $request->sale_id);
                 }
 
@@ -57,15 +72,18 @@ class FelCancellationFinalizer
                     ->lockForUpdate()
                     ->findOrFail($lockedRequest->electronic_document_id);
 
-                $sale = Sale::query()
-                    ->where('business_id', $businessId)
-                    ->lockForUpdate()
-                    ->with(['business', 'items', 'payments', 'electronicDocument'])
-                    ->findOrFail($lockedRequest->sale_id);
+                $saleQuery = Sale::query()->where('business_id', $businessId)->whereKey($lockedRequest->sale_id)
+                    ->with(['business', 'items', 'payments', 'electronicDocument']);
+                $hasReceivableAccount = false;
+                if ($lockedRequest->finalized_at || $lockedRequest->hasContingencyReversal()) {
+                    $sale = $saleQuery->lockForUpdate()->firstOrFail();
+                } else {
+                    [$sale, $hasReceivableAccount] = $this->lockCommercialSale($saleQuery);
+                }
 
                 $this->assertFiscalIdentity($lockedRequest, $document, $sale);
 
-                // Only an explicit completion record permits the fiscal-only path.
+                // R1 finalized_at remains authoritative for historical completed cancellations.
                 if ($lockedRequest->finalized_at) {
                     $this->branches->authorizeFiscalRepair($actor, $sale);
                     $this->synchronizeElectronicDocumentCancellation($document, $sale, $lockedRequest);
@@ -76,11 +94,22 @@ class FelCancellationFinalizer
                     throw new FelException('La finalización registrada de la anulación cambió. Se requiere revisión.');
                 }
 
+                if ($lockedRequest->hasContingencyReversal()) {
+                    $this->authorizeRecordedBranch($lockedRequest, $sale, $actor);
+                    if ($sale->status !== 'cancelled') {
+                        throw new FelException('La reversión comercial registrada no coincide con el estado de la venta.');
+                    }
+                    $this->complete($lockedRequest, $document, $sale, $actor);
+
+                    return $sale->refresh();
+                }
+
                 $branch = $this->branches->resolve($sale);
                 $this->branches->authorize($actor, $sale, $branch);
                 $branchId = (int) $branch->id;
-                $operation = function () use ($lockedRequest, $document, $sale, $actor, $businessId, $branchId): array {
-                    $this->finalizeLocally($lockedRequest, $document, $sale, $actor, $businessId, $branchId);
+                $operation = function () use ($lockedRequest, $document, $sale, $actor, $businessId, $branchId, $hasReceivableAccount): array {
+                    $this->reverseCommerce($lockedRequest, $sale, $actor, $businessId, $branchId, $lockedRequest->reason, 'normal', $hasReceivableAccount);
+                    $this->complete($lockedRequest, $document, $sale, $actor);
 
                     return ['result_id' => $sale->id, 'response_payload' => ['sale_id' => $sale->id]];
                 };
@@ -116,37 +145,164 @@ class FelCancellationFinalizer
         }
     }
 
-    private function finalizeLocally(FelCancellationRequest $lockedRequest, ElectronicDocument $document, Sale $sale, User $actor, int $businessId, int $branchId): void
+    public function offer(FelCancellationRequest $request, Sale $sale, User $actor): ?array
     {
-        if (($sale->status ?? 'completed') === 'cancelled') {
-            throw new FelException('La venta ya fue anulada sin una finalización local registrada para esta solicitud fiscal.');
+        if (! in_array($request->status, [FelCancellationRequest::REJECTED, FelCancellationRequest::UNKNOWN], true)
+            || $request->commercial_reversed_at || ! $this->canOperateContingency($actor, (int) $sale->business_id)) {
+            return null;
         }
 
+        try {
+            return app(FelCancellationRequestService::class)->withDispatchLock($request, function () use ($request, $sale, $actor) {
+                $current = $request->fresh();
+                $sale = $sale->fresh(['business', 'payments']);
+                if (! $current || ! $sale || ! $this->isEligible($current, $sale)
+                    || ! TenantFelSetting::query()->where('business_id', $sale->business_id)->value('cancel_contingency_enabled')) {
+                    return null;
+                }
+                $this->assertFiscalIdentity($current, $current->electronicDocument, $sale);
+                $branch = $this->branches->resolve($sale);
+                $this->branches->authorize($actor, $sale, $branch);
+                $this->commercialCashSession($sale, (int) $branch->id, false);
+                $last = $current->events()->whereIn('kind', ['attempt_result', 'attempt_late_result'])->latest('id')->value('data');
+                $response = $last['response'] ?? $current->response_payload;
+
+                return [
+                    'request_id' => $current->id,
+                    'status' => $current->status,
+                    'code' => FelCancellationDiagnostics::sanitize(data_get($response, 'Codigo', data_get($response, 'codigo'))),
+                    'message' => FelCancellationDiagnostics::sanitize($last['provider_message'] ?? $current->last_error),
+                ];
+            });
+        } catch (FelException|ValidationException|HttpExceptionInterface) {
+            return null;
+        }
+    }
+
+    public function cancelInternally(Sale $sale, FelCancellationRequest $request, User $actor, string $reason): Sale
+    {
+        $businessId = (int) $sale->business_id;
+        abort_unless($this->canOperateContingency($actor, $businessId)
+            && (int) $request->business_id === $businessId && (int) $request->sale_id === (int) $sale->id, 403);
+
+        return app(FelCancellationRequestService::class)->withDispatchLock($request,
+            fn () => DB::transaction(function () use ($sale, $request, $actor, $reason, $businessId) {
+                Credits::lockSaleInventoryConfiguration($businessId, (int) $sale->id);
+                $locked = FelCancellationRequest::query()->lockForUpdate()->findOrFail($request->id);
+                $document = $locked->electronicDocument()->lockForUpdate()->firstOrFail();
+                $saleQuery = Sale::query()->where('business_id', $businessId)->whereKey($sale->id)->with(['items', 'payments']);
+                $hasReceivableAccount = false;
+                if ($locked->hasContingencyReversal()) {
+                    $current = $saleQuery->lockForUpdate()->firstOrFail();
+                } else {
+                    [$current, $hasReceivableAccount] = $this->lockCommercialSale($saleQuery);
+                }
+                $this->assertFiscalIdentity($locked, $document, $current);
+                if ($locked->hasContingencyReversal()) {
+                    $this->authorizeRecordedBranch($locked, $current, $actor);
+                    if ($current->status !== 'cancelled' || $locked->commercial_reversal_reason !== $reason) {
+                        throw new FelException('La reversión comercial ya fue registrada. Consulta el detalle de la venta.');
+                    }
+
+                    return $current;
+                }
+                $settings = TenantFelSetting::query()->where('business_id', $businessId)->sharedLock()->first();
+                if (! $settings?->cancel_contingency_enabled || ! $this->isEligible($locked->setRelation('electronicDocument', $document), $current)) {
+                    throw new FelException('La solicitud ya no admite anulación interna de contingencia.');
+                }
+                abort_unless($this->canOperateContingency($actor->refresh(), $businessId), 403);
+                $branch = $this->branches->resolve($current);
+                $this->branches->authorize($actor, $current, $branch);
+                $this->reverseCommerce($locked, $current, $actor, $businessId, (int) $branch->id, $reason, 'contingency', $hasReceivableAccount);
+                $this->incidents->register($locked, $actor->id);
+
+                return $current->refresh();
+            }));
+    }
+
+    private function canOperateContingency(User $actor, int $businessId): bool
+    {
+        return ($actor->is_super_admin || (int) $actor->business_id === $businessId)
+            && Permissions::userHas($actor, Permissions::SALES_CANCEL)
+            && Permissions::userHas($actor, Permissions::SALES_CANCEL_FEL_CONTINGENCY);
+    }
+
+    private function isEligible(FelCancellationRequest $request, Sale $sale): bool
+    {
+        return (int) $request->business_id === (int) $sale->business_id
+            && (int) $request->sale_id === (int) $sale->id
+            && $sale->status === 'completed'
+            && $sale->business?->country === 'GT'
+            && $request->provider === 'digifact'
+            && in_array($request->environment, ['test', 'production'], true)
+            && filled($request->uuid)
+            && $request->electronicDocument?->status === 'certified'
+            && ! $request->confirmed_at && ! $request->finalized_at && ! $request->commercial_reversed_at
+            && ! DigifactCancellationResponse::confirms($request->recovery_confirmation['response'] ?? $request->response_payload ?? [], $request->uuid)
+            && in_array($request->status, [FelCancellationRequest::REJECTED, FelCancellationRequest::UNKNOWN], true);
+    }
+
+    private function authorizeRecordedBranch(FelCancellationRequest $request, Sale $sale, User $actor): void
+    {
+        $branch = $request->commercialBranch()->where('business_id', $sale->business_id)->first();
+        if (! $branch) {
+            throw new FelException('La sucursal de la reversión comercial requiere revisión.');
+        }
+        $this->branches->authorize($actor, $sale, $branch);
+    }
+
+    private function commercialCashSession(Sale $sale, int $branchId, bool $lock): ?CashRegisterSession
+    {
         if ($sale->is_credit_sale && (float) $sale->amount_paid > 0) {
             throw new FelException('No se puede anular una venta al crédito con abonos registrados.');
         }
 
         $cashAmount = CashRegister::cashAmountFromPayments($sale->payments->where('status', 'captured'));
-        $cashSession = $cashAmount > 0
+        return $cashAmount > 0
             ? CashRegister::requireOpenSession(
-                $businessId,
+                (int) $sale->business_id,
                 'Debes abrir caja antes de finalizar una anulación de venta con pago en efectivo.',
-                true,
+                $lock,
                 $branchId,
             ) : null;
+    }
 
-        AccountsReceivable::cancelSaleCharge($sale, $actor, $branchId);
+    private function lockCommercialSale(Builder $saleQuery): array
+    {
+        $identity = (clone $saleQuery)->withoutEagerLoads()->firstOrFail(['business_id', 'customer_id', 'is_credit_sale']);
+        $account = CustomerCreditAccount::query()->where('business_id', $identity->business_id)->where('customer_id', $identity->customer_id);
+        $hasReceivableAccount = $identity->is_credit_sale && $identity->customer_id
+            && (clone $account)->lockForUpdate()->first(['id']) !== null;
+
+        // FIFO locks the account before the sale. Read amounts only under the sale lock.
+        $sale = $saleQuery->lockForUpdate()->firstOrFail();
+        if ($sale->is_credit_sale !== $identity->is_credit_sale || $sale->customer_id !== $identity->customer_id
+            || ($sale->is_credit_sale && $sale->customer_id && ! $hasReceivableAccount && $account->exists())) {
+            throw new FelException('La cuenta de la venta cambió durante la anulación. Vuelve a intentarlo.');
+        }
+
+        return [$sale, $hasReceivableAccount];
+    }
+
+    private function reverseCommerce(FelCancellationRequest $lockedRequest, Sale $sale, User $actor, int $businessId, int $branchId, string $reason, string $source, bool $hasReceivableAccount): void
+    {
+        if (($sale->status ?? 'completed') !== 'completed' || $lockedRequest->commercial_reversed_at) {
+            throw new FelException('La venta no admite otra reversión comercial.');
+        }
+        $cashSession = $this->commercialCashSession($sale, $branchId, true);
+
+        if ($hasReceivableAccount) {
+            AccountsReceivable::cancelSaleCharge($sale, $actor, $branchId);
+        }
         $this->stockCancellation->restore($sale, $actor, branchId: $branchId);
         // The same snapshot-aware, idempotent reversal used by ordinary sales.
-        // This runs only after CONFIRMED fiscal cancellation, atomically
-        // with the other commercial cancellation effects.
         $this->creditAllocations->reverseSale($sale);
 
         if ($cashSession) {
             CashRegister::recordMovement(
                 $cashSession,
                 'sale_cash_cancel',
-                -1 * $cashAmount,
+                -1 * CashRegister::cashAmountFromPayments($sale->payments->where('status', 'captured')),
                 'sale',
                 $sale->id,
                 stockMovementNote('sale_cancel', $sale->business_number ?: $sale->id),
@@ -158,7 +314,7 @@ class FelCancellationFinalizer
             'status' => 'cancelled',
             'cancelled_at' => now(),
             'cancelled_by' => $actor->id,
-            'cancellation_reason' => $lockedRequest->reason,
+            'cancellation_reason' => $reason,
         ]);
         app(\App\Services\ManualBillingControlService::class)->cancel($sale);
 
@@ -166,10 +322,28 @@ class FelCancellationFinalizer
             $sale,
             $cashSession ?: CashRegister::currentOpenSession($businessId, true, $branchId),
             $actor->id,
-            $lockedRequest->reason,
+            $reason,
             $branchId,
         );
 
+        $lockedRequest->update([
+            'commercial_reversed_at' => now(),
+            'commercial_reversed_by' => $actor->id,
+            'commercial_branch_id' => $branchId,
+            'commercial_reversal_reason' => $reason,
+            'commercial_reversal_source' => $source,
+        ]);
+        if ($source === 'contingency') {
+            $lockedRequest->events()->create([
+                'kind' => 'commercial_reversed',
+                'actor_id' => $actor->id,
+                'data' => FelCancellationDiagnostics::sanitize(['branch_id' => $branchId, 'reason' => $reason, 'fiscal_status' => $lockedRequest->status]),
+            ]);
+        }
+    }
+
+    private function complete(FelCancellationRequest $lockedRequest, ElectronicDocument $document, Sale $sale, User $actor): void
+    {
         $lockedRequest->update([
             'finalized_at' => now(),
             'finalized_by' => $actor->id,
@@ -177,6 +351,7 @@ class FelCancellationFinalizer
         ]);
 
         $this->synchronizeElectronicDocumentCancellation($document, $sale, $lockedRequest);
+        $this->incidents->resolve($lockedRequest, $actor);
     }
 
     private function synchronizeElectronicDocumentCancellation(

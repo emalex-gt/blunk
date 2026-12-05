@@ -6,9 +6,12 @@ use App\Services\Fel\Providers\Digifact\DigifactCancellationResponse;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\HasMany;
+use Illuminate\Database\Eloquent\Relations\HasOne;
 
 class FelCancellationRequest extends Model
 {
+    public const CONTINGENCY_CLOSURE_PENDING = 'La anulación fiscal está confirmada y la reversión comercial ya se ejecutó. El cierre administrativo está pendiente. Solo procede reintentar la finalización local.';
+
     public const PENDING = 'pending';
     public const CONFIRMED = 'confirmed';
     public const REJECTED = 'rejected';
@@ -35,6 +38,12 @@ class FelCancellationRequest extends Model
         'confirmed_at',
         'finalized_at',
         'resolved_at',
+        'commercial_reversed_at',
+        'commercial_reversed_by',
+        'commercial_branch_id',
+        'commercial_reversal_source',
+        'commercial_reversal_reason',
+        'incident_sync_error',
     ];
 
     protected $casts = [
@@ -45,6 +54,7 @@ class FelCancellationRequest extends Model
         'confirmed_at' => 'datetime',
         'finalized_at' => 'datetime',
         'resolved_at' => 'datetime',
+        'commercial_reversed_at' => 'datetime',
     ];
 
     public function business(): BelongsTo
@@ -65,6 +75,40 @@ class FelCancellationRequest extends Model
     public function events(): HasMany
     {
         return $this->hasMany(FelCancellationEvent::class);
+    }
+
+    public function incident(): HasOne
+    {
+        return $this->hasOne(FelIncident::class);
+    }
+
+    public function commercialBranch(): BelongsTo
+    {
+        return $this->belongsTo(Branch::class, 'commercial_branch_id');
+    }
+
+    public function commercialOperator(): BelongsTo
+    {
+        return $this->belongsTo(User::class, 'commercial_reversed_by');
+    }
+
+    public function hasContingencyReversal(): bool
+    {
+        return $this->commercial_reversed_at !== null && $this->commercial_reversal_source === 'contingency';
+    }
+
+    public function commercialStatusLabel(): ?string
+    {
+        if ($this->finalized_at) {
+            return 'Anulada fiscalmente';
+        }
+        if ($this->hasContingencyReversal()) {
+            return $this->canFinalizeLocally()
+                ? 'Anulada internamente — FEL confirmada, cierre pendiente'
+                : 'Anulada internamente — FEL pendiente';
+        }
+
+        return $this->canFinalizeLocally() ? 'Anulación fiscal confirmada — finalización comercial pendiente' : null;
     }
 
     public function requestedBy(): BelongsTo

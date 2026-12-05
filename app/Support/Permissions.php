@@ -31,10 +31,11 @@ class Permissions
     public const FUEL_MANAGE_PUMPS = 'fuel.manage_pumps';
     public const FUEL_MANAGE_TERMINALS = 'fuel.manage_terminals';
 
-    private const EXPLICIT_ASSIGNMENT_PERMISSIONS = [self::FUEL_MANAGE_PUMPS, self::FUEL_MANAGE_TERMINALS];
+    private const EXPLICIT_ASSIGNMENT_PERMISSIONS = [self::FUEL_MANAGE_PUMPS, self::FUEL_MANAGE_TERMINALS, self::SALES_CANCEL_FEL_CONTINGENCY];
 
     public const SALES_VIEW = 'sales.view';
     public const SALES_CANCEL = 'sales.cancel';
+    public const SALES_CANCEL_FEL_CONTINGENCY = 'sales.cancel_fel_contingency';
     public const SALES_PRINT = 'sales.print';
     public const SALES_DISCOUNT_APPLY = 'sales.discount.apply';
     public const QUOTATIONS_VIEW = 'quotations.view';
@@ -207,6 +208,7 @@ class Permissions
             self::FUEL_MANAGE_TERMINALS => ['name' => 'Administrar terminales de Blunk Fuel', 'group' => 'Fuel'],
             self::SALES_VIEW => ['name' => 'Ver ventas', 'group' => 'Ventas'],
             self::SALES_CANCEL => ['name' => 'Anular ventas', 'group' => 'Ventas'],
+            self::SALES_CANCEL_FEL_CONTINGENCY => ['name' => 'Anular internamente ventas FEL en contingencia', 'group' => 'Ventas'],
             self::SALES_PRINT => ['name' => 'Imprimir ventas', 'group' => 'Ventas'],
             self::SALES_DISCOUNT_APPLY => ['name' => 'Aplicar descuento general', 'group' => 'Ventas'],
             self::QUOTATIONS_VIEW => ['name' => 'Ver cotizaciones', 'group' => 'Cotizaciones'],
@@ -570,7 +572,7 @@ class Permissions
                 if ($role->is_system) {
                     $defaultIds = array_map(fn (string $permission) => $permissionIds[$permission], $permissions);
                     $explicitIds = array_map(fn (string $permission) => $permissionIds[$permission], self::EXPLICIT_ASSIGNMENT_PERMISSIONS);
-                    // Reconcile owner defaults without touching explicitly assigned Fuel permissions.
+                    // Reconcile owner defaults without touching explicitly assigned exceptional permissions.
                     $role->permissions()->wherePivotNotIn('permission_id', [...$defaultIds, ...$explicitIds])->detach();
                     $role->permissions()->syncWithoutDetaching($defaultIds);
                 }
@@ -677,7 +679,7 @@ class Permissions
             return [];
         }
 
-        // Managing Fuel equipment requires an explicit assignment, including for platform admins.
+        // Exceptional permissions require an explicit assignment, including for platform admins.
         $implicitPermissions = $user->is_super_admin
             ? array_values(array_diff(array_keys(self::catalog()), self::EXPLICIT_ASSIGNMENT_PERMISSIONS))
             : [];

@@ -106,9 +106,18 @@ class ReportController extends Controller
 
         $query = Sale::query()
             ->where('sales.business_id', $businessId)
-            ->where('sales.branch_id', $scope->branch->id)
+            ->where(fn ($query) => $query->where('sales.branch_id', $scope->branch->id)
+                ->orWhere(fn ($historical) => $historical->whereNull('sales.branch_id')
+                    ->whereHas('electronicDocument.cancellationRequest', fn ($cancellation) => $cancellation
+                        ->where('business_id', $businessId)->where('commercial_branch_id', $scope->branch->id)
+                        ->where('commercial_reversal_source', 'contingency')->whereNotNull('commercial_reversed_at'))))
             ->whereBetween('sales.created_at', [$range->start, $range->end])
-            ->with(['createdBy:id,name', 'payments:id,sale_id,method,amount']);
+            ->with([
+                'createdBy:id,name',
+                'payments:id,sale_id,method,amount',
+                'electronicDocument:id',
+                'electronicDocument.cancellationRequest:id,electronic_document_id,uuid,status,confirmed_at,finalized_at,commercial_reversed_at,commercial_reversal_source,recovery_confirmation,response_payload',
+            ]);
 
         if ($status === 'completed') {
             $query->where(fn ($query) => $query->where('sales.status', 'completed')->orWhereNull('sales.status'));
@@ -205,7 +214,8 @@ class ReportController extends Controller
                     ->unique()
                     ->join(', ') ?: ($paymentMethodLabels[$sale->payment_method] ?? ($sale->payment_method ?: '-')),
                 'total' => (float) $sale->total,
-                'status' => $sale->status === 'cancelled' ? 'Anulada' : 'Completada',
+                'status' => $sale->electronicDocument?->cancellationRequest?->commercialStatusLabel()
+                    ?? ($sale->status === 'cancelled' ? 'Anulada' : 'Completada'),
                 'detail_url' => route('sales.show', $sale),
             ]);
 

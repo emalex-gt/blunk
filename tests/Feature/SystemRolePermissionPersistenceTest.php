@@ -213,6 +213,30 @@ class SystemRolePermissionPersistenceTest extends TestCase
         }
     }
 
+    public function test_fel_contingency_permission_remains_explicit_after_synchronizing_roles(): void
+    {
+        $permission = Permissions::SALES_CANCEL_FEL_CONTINGENCY;
+        $business = $this->business();
+        $owner = User::factory()->create(['business_id' => $business->id, 'is_super_admin' => false]);
+        $superAdmin = User::factory()->create(['is_super_admin' => true]);
+        $cashier = User::factory()->create(['business_id' => $business->id, 'is_super_admin' => false]);
+        Permissions::assignRole($owner, 'owner');
+        Permissions::assignRole($superAdmin, 'super_admin');
+        Permissions::assignRole($cashier, 'cashier');
+        foreach ([$owner, $superAdmin, $cashier] as $user) {
+            $this->assertFalse(Permissions::userHas($user, $permission));
+        }
+        $owner->roles()->sole()->permissions()->attach(Permission::query()->where('key', $permission)->sole()->id);
+        Permissions::assignDirectPermissions($superAdmin, [$permission]);
+        Permissions::syncDefaults();
+        $this->assertTrue(Permissions::userHas($owner, $permission));
+        $this->assertTrue(Permissions::userHas($superAdmin, $permission));
+        $this->assertFalse(Permissions::userHas($cashier, $permission));
+        foreach (Permissions::defaultRolePermissions() as $defaults) {
+            $this->assertNotContains($permission, $defaults);
+        }
+    }
+
     public function test_permission_seeder_restores_operational_permissions_to_the_existing_global_owner(): void
     {
         $owner = Role::query()->whereNull('business_id')->where('key', 'owner')->sole();

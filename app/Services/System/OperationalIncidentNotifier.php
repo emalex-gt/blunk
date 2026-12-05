@@ -51,7 +51,7 @@ class OperationalIncidentNotifier
 
     private function fiscalContext(OperationalIncident $incident): array
     {
-        if (! in_array($incident->type, ['fel_stale_intents', 'fel_critical_incidents'], true)) {
+        if (! in_array($incident->type, ['fel_stale_intents', 'fel_critical_incidents', 'fel_cancellations_pending'], true)) {
             return [];
         }
 

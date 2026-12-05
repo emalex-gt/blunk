@@ -6,6 +6,7 @@ type Incident = {
     id: number;
     business: { id: number; name: string } | null;
     sale_id: number;
+    cancellation_request_id: number | null;
     internal_reference: string;
     type: string;
     severity: string;
@@ -27,6 +28,7 @@ type CancellationRow = {
     uuid: string;
     environment: string;
     status: string;
+    commercial_reversed: boolean;
     error: string | null;
     provider_code?: string | number | null;
 };
@@ -37,11 +39,21 @@ type CancellationDetail = CancellationRow & {
     issuer: string | null;
     receiver: string | null;
     total: string | null;
+    currency: string | null;
+    sale_status: string | null;
+    branch_name: string | null;
+    commercial_reversed_at: string | null;
+    commercial_reason: string | null;
+    commercial_operator: string | null;
+    provider_message: string | null;
     branch_id: number | null;
     finalized: boolean;
     can_finalize: boolean;
     attempt_phase: string;
     retry_token: string | null;
+    impossibility_evidence_id: number | null;
+    incident_sync_error: string | null;
+    incident_registration_pending: boolean;
     provider_cancellation_notice: { reported_cancelled_at: string | null; recorded_at: string | null } | null;
     require_second_admin: boolean;
     original_response: Record<string, unknown> | null;
@@ -71,7 +83,7 @@ function CancellationRecovery({ item }: { item: CancellationDetail }) {
     const evidence = item.reviewable_evidence;
     const field = 'rounded-lg border-gray-300 text-sm';
 
-    function submit(event: FormEvent<HTMLFormElement>, action: 'retry' | 'evidence' | 'approve' | 'finalize') {
+    function submit(event: FormEvent<HTMLFormElement>, action: 'retry' | 'evidence' | 'approve' | 'finalize' | 'restore-incident') {
         event.preventDefault();
         if (busy) return;
         const values = new FormData(event.currentTarget);
@@ -91,8 +103,10 @@ function CancellationRecovery({ item }: { item: CancellationDetail }) {
     return <div className="mt-4 space-y-4 border-t border-gray-200 pt-4 text-sm">
         <h3 className="font-semibold">Solicitud {item.id} · {item.business} · Venta {item.sale_id}</h3>
         <p className="break-all">{item.uuid} · {item.provider} · {item.environment}</p>
-        <p>Emisor {item.issuer ?? '—'} · Receptor {item.receiver ?? '—'} · Total {item.total ?? '—'} · Sucursal {item.branch_id ?? 'Por identificar'}</p>
-        <p>{item.finalized ? 'Finalizada localmente' : cancellationStatus[item.status] ?? item.status}</p>
+        <p>Emisor {item.issuer ?? '—'} · Receptor {item.receiver ?? '—'} · Total {item.total ?? '—'} {item.currency} · Sucursal {item.branch_name ?? item.branch_id ?? 'Por identificar'}</p>
+        <p>Estado fiscal {cancellationStatus[item.status] ?? item.status} · Venta {item.sale_status === 'cancelled' ? 'anulada comercialmente' : 'vigente'}{item.finalized && ' · Solicitud finalizada'}</p>
+        {item.commercial_reversed && <p className="rounded-lg bg-amber-50 p-3 break-words">Contingencia registrada por {item.commercial_operator ?? '—'} el {formatLocalDateTime(item.commercial_reversed_at)}. Motivo {item.commercial_reason}</p>}
+        {item.provider_message && <p className="break-words">Digifact {item.provider_code != null ? `${item.provider_code} · ` : ''}{item.provider_message}</p>}
         {item.status === 'pending' && !notice && <p>{item.attempt_phase === 'reserved'
             ? 'Envío reservado. La recuperación comprueba que ningún proceso siga activo.'
             : 'No consta un resultado definitivo. Verifica el intento con la fuente antes de autorizar otro envío.'}</p>}
@@ -102,6 +116,12 @@ function CancellationRecovery({ item }: { item: CancellationDetail }) {
             <p>Registro local de la respuesta {notice.recorded_at ? <time dateTime={notice.recorded_at}>{notice.recorded_at}</time> : 'no disponible'}</p>
         </div>}
         {item.error && (!notice || !canReview) && <p className="text-red-700">{item.error}</p>}
+        {item.commercial_reversed && item.can_finalize && !item.finalized && <p className="text-amber-800">La anulación fiscal está confirmada y la reversión comercial ya se ejecutó. El cierre administrativo está pendiente. Solo procede reintentar la finalización local.</p>}
+        {item.incident_sync_error && <p className="text-red-700">{item.incident_sync_error}</p>}
+        {item.incident_registration_pending && <form onSubmit={(event) => submit(event, 'restore-incident')}>
+            <button disabled={busy} className="rounded-lg border px-3 py-1.5">Recuperar incidencia sin llamar a Digifact</button>
+        </form>}
+        {canReview && item.impossibility_evidence_id && <p className="text-amber-800">Existe evidencia de imposibilidad fiscal. Solo una aclaración posterior de Digifact permite reconsiderar el envío.</p>}
         {feedback && <p role="status" className="rounded-lg bg-gray-50 p-2">{feedback}</p>}
         {item.retry_token && (
             <form onSubmit={(event) => submit(event, 'retry')} className="space-y-2 rounded-lg border p-3">
@@ -123,7 +143,8 @@ function CancellationRecovery({ item }: { item: CancellationDetail }) {
                     <label className="grid gap-1">Resultado
                         <select name="outcome" className={field} value={outcome} onChange={(event) => setOutcome(event.target.value)}>
                             <option value="inconclusive">No concluyente</option><option value="cancelled">Anulación verificada</option>
-                            {!notice && <option value="active">Vigencia verificada por Digifact</option>}
+                            <option value="unresolvable">Anulación fiscal imposible, con respaldo documental</option>
+                            {!notice && <option value="active">{item.impossibility_evidence_id ? 'Aclaración de Digifact sobre la imposibilidad fiscal' : 'Vigencia verificada por Digifact'}</option>}
                         </select>
                     </label>
                     {[
@@ -138,6 +159,7 @@ function CancellationRecovery({ item }: { item: CancellationDetail }) {
                     <label className="grid gap-1">Evidencia privada (PDF, PNG o JPEG, hasta 2 MiB)<input required type="file" name="document" accept="application/pdf,image/png,image/jpeg" className={field} /></label>
                 </div>
                 {outcome === 'active' && <label className="block"><input required type="checkbox" name="prior_attempt_closed" value="1" /> Digifact confirma que el intento anterior terminó y no hay una anulación en curso.</label>}
+                {outcome === 'active' && item.impossibility_evidence_id && <input type="hidden" name="clarifies_event_id" value={item.impossibility_evidence_id} />}
                 <label className="grid gap-1">Resultado exacto y pasos para verificar la evidencia<textarea required name="notes" minLength={15} maxLength={4000} className={field} /></label>
                 <button disabled={busy} className="rounded-lg border px-3 py-1.5">Guardar evidencia sin enviar a Digifact</button>
             </form>
@@ -204,6 +226,7 @@ type LegacyReconciliation = {
 
 const statusLabels: Record<string, string> = {
     open: 'Abierta',
+    review: 'En revisión',
     reviewed: 'Revisada',
     resolved: 'Alerta cerrada',
 };
@@ -323,7 +346,7 @@ export default function Index({ incidents, intents, reconciliations, cancellatio
                 {cancellations.data.length === 0 && <p className="text-sm text-gray-500">Sin solicitudes pendientes.</p>}
                 {cancellations.data.map((item) => <div key={item.id} className="flex flex-wrap justify-between gap-2 border-b py-2 text-sm">
                     <div>
-                        <p>{item.business} · Venta {item.sale_id} · {cancellationStatus[item.status] ?? item.status}</p>
+                        <p>{item.business} · Venta {item.sale_id} · {cancellationStatus[item.status] ?? item.status}{item.commercial_reversed && ' · Contingencia comercial'}</p>
                         {item.error && <p className="text-gray-600">{item.provider_code != null ? `${item.provider_code} · ` : ''}{item.error}</p>}
                     </div>
                     <Link preserveScroll className="underline" href={route('super-admin.fel-incidents.index', { cancellation: item.id })}>Revisar solicitud {item.id}</Link>
@@ -389,7 +412,7 @@ export default function Index({ incidents, intents, reconciliations, cancellatio
                                         </td>
                                         <td className="px-4 py-3 text-gray-600">#{incident.sale_id}</td>
                                         <td className="px-4 py-3 font-mono text-xs text-gray-700">{incident.internal_reference}</td>
-                                        <td className="px-4 py-3 text-gray-600">{incident.type}</td>
+                                        <td className="px-4 py-3 text-gray-600">{incident.type}{incident.severity === 'P0' && <span className="ml-2 font-semibold text-red-700">Urgente</span>}</td>
                                         <td className="px-4 py-3">
                                             <span className="rounded-full bg-amber-100 px-2 py-1 text-xs font-semibold text-amber-700">
                                                 {statusLabels[incident.status] ?? incident.status}
@@ -398,12 +421,15 @@ export default function Index({ incidents, intents, reconciliations, cancellatio
                                         <td className="px-4 py-3 text-gray-600">{formatLocalDateTime(incident.created_at)}</td>
                                         <td className="px-4 py-3">
                                             <div className="flex justify-end gap-2">
-                                                <Link
+                                                {incident.cancellation_request_id ? <Link
+                                                    href={route('super-admin.fel-incidents.index', { cancellation: incident.cancellation_request_id })}
+                                                    className="rounded-md border border-gray-300 px-3 py-1.5 text-xs font-semibold text-gray-700 hover:bg-gray-100"
+                                                >Revisar anulación</Link> : incident.sale_id && <Link
                                                     href={route('sales.show', incident.sale_id)}
                                                     className="rounded-md border border-gray-300 px-3 py-1.5 text-xs font-semibold text-gray-700 hover:bg-gray-100"
                                                 >
                                                     Ver venta
-                                                </Link>
+                                                </Link>}
                                                 {incident.status === 'open' && (
                                                     <button
                                                         type="button"
@@ -413,7 +439,7 @@ export default function Index({ incidents, intents, reconciliations, cancellatio
                                                         Marcar revisada
                                                     </button>
                                                 )}
-                                                {incident.status !== 'resolved' && (
+                                                {!incident.cancellation_request_id && incident.status !== 'resolved' && (
                                                     <button
                                                         type="button"
                                                         onClick={() => resolve(incident.id)}

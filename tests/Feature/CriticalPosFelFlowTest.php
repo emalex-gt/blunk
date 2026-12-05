@@ -5548,6 +5548,139 @@ class CriticalPosFelFlowTest extends TestCase
         Http::assertSentCount(1);
     }
 
+    #[\PHPUnit\Framework\Attributes\DataProvider('contingencyReservationVersions')]
+    public function test_fel_contingency_restores_a_discounted_decimal_reservation_exactly_once(bool $v2): void
+    {
+        config(['credit-reservations.commercial_invoice_v2' => $v2, 'digifact.cancel_invoice_enabled' => true]);
+        [$business, $user] = $this->tenant(country: 'GT', modules: ['pos', 'cash_register', 'credits', 'discounts', 'fel_gt', 'reports'],
+            role: 'owner', allowManualPrice: true, allowInvoices: true, enableCredits: true);
+        $this->felSettings($business)->update(['token' => 'cached-token', 'token_expires_at' => now()->addHour(), 'cancel_contingency_enabled' => true]);
+        $this->setConfirmedFelBranchLocation($business);
+        $product = $this->product($business, stock: 10, salePrice: 10);
+        $product->update(['allow_decimal_quantity' => true]);
+        $reservation = $this->creditPayload($product, 1);
+        $reservation['items'][0]['quantity'] = '1.5000';
+        $reservation['discount'] = ['type' => 'fixed', 'value' => '0.45', 'reason' => 'Descuento de prueba'];
+        $this->actingAs($user)->post(route('credits.receipts.store'), $reservation)->assertSessionHasNoErrors();
+        $line = CreditReceiptLine::query()->sole();
+        $customer = $line->receipt()->firstOrFail()->customer()->firstOrFail();
+        $this->openCashRegister($business, $user);
+        $this->mockRealIntentPayload($this->successfulIntentCertification('FEL-CONTINGENCY-RESERVATION'));
+        $payload = $this->salePayload($product, '1.5000', 14.55, 'invoice',
+            $customer->only(['id', 'name', 'doc_type', 'doc_number', 'country']),
+            itemOverrides: ['credit_line_id' => $line->id]);
+        if ($v2) {
+            $payload['reservation_invoice_version'] = 2;
+            $payload['items'][0]['reservation_commercial'] = ['unit_price' => '9.00'];
+            $preview = $this->postJson(route('credits.invoice-preview'), [
+                'reservation_invoice_version' => 2, 'customer_id' => $customer->id, 'items' => $payload['items'],
+            ])->assertOk()->json('data');
+            $payload['reservation_preview_fingerprint'] = $preview['fingerprint'];
+            $payload['payments'][0]['amount'] = $preview['totals']['net'];
+        }
+        $this->post(route('sales.store'), $payload)->assertSessionHasNoErrors();
+
+        $sale = Sale::query()->sole();
+        $allocation = CreditReceiptLineInvoice::query()->sole();
+        $original = $allocation->only(['amount', 'line_discount_amount', 'general_discount_amount', 'definitive_commercial']);
+        $this->assertSame('14.55', $allocation->amount);
+        $this->assertSame($v2 ? '13.05' : '14.55', $sale->total);
+        if ($v2) {
+            $this->assertSame('13.05', $allocation->definitive_commercial['net']);
+            $this->assertSame('1.50', bcsub($allocation->amount, $sale->total, 2));
+        }
+        $this->assertSame('0.0000', $line->fresh()->qty_pending);
+        $this->assertFalse(Permissions::userHas($user, Permissions::SALES_CANCEL_FEL_CONTINGENCY));
+        Http::fake(['*CancelFelGT' => Http::sequence()->push(['Codigo' => 9019])
+            ->push(['Codigo' => 1, 'Autorizacion' => $sale->fel_uuid])]);
+        $this->post(route('sales.cancel', $sale), ['reason' => 'Anular factura de prueba', 'idempotency_key' => 'contingency-fiscal-attempt'])
+            ->assertSessionHasErrors('sale');
+        $request = FelCancellationRequest::query()->sole();
+        $data = ['request_id' => $request->id, 'reason' => 'Contingencia de prueba', 'confirmed' => true];
+        $this->post(route('sales.fel-contingency', $sale), $data)->assertForbidden();
+        Permissions::assignDirectPermissions($user, [Permissions::SALES_CANCEL_FEL_CONTINGENCY]);
+        $this->post(route('sales.fel-contingency', $sale), array_replace($data, ['confirmed' => false]))->assertSessionHasErrors('confirmed');
+        $this->post(route('sales.fel-contingency', $sale), $data)->assertSessionHasNoErrors();
+        $reversedAt = $allocation->fresh()->reversed_at;
+        $this->post(route('sales.fel-contingency', $sale), $data)->assertSessionHasNoErrors();
+
+        $this->assertNotNull($reversedAt);
+        $this->assertEquals($reversedAt, $allocation->fresh()->reversed_at);
+        $this->assertSame($original, $allocation->fresh()->only(array_keys($original)));
+        $this->assertSame('1.5000', $line->fresh()->qty_pending);
+        $this->assertSame('1.5000', $line->fresh()->qty_reserved);
+        $this->assertSame('0.0000', $line->fresh()->qty_invoiced);
+        $this->assertSame('14.55', $line->fresh()->pending_total);
+        $this->assertSame('14.55', $line->receipt()->firstOrFail()->pending_total);
+        $this->assertSame('1.5000', StockMovement::query()->where('type', 'sale_cancel')->sole()->quantity);
+        $this->assertSame('certified', $sale->electronicDocument()->firstOrFail()->status);
+        $this->assertSame(1, CreditReceiptLineInvoice::query()->where('sale_id', $sale->id)->count());
+        $this->assertDatabaseCount('cash_register_closing_corrections', 0);
+        $this->assertNull($request->fresh()->finalized_at);
+        $this->get(route('reports.sales', ['status' => 'cancelled']))
+            ->assertInertia(fn ($page) => $page->where('rows.data.0.status', 'Anulada internamente — FEL pendiente'));
+        $this->get(route('reports.sales', ['status' => 'completed']))
+            ->assertInertia(fn ($page) => $page->where('rows.total', 0));
+        $this->get(route('sales.fel-document', $sale))
+            ->assertSee('Anulada internamente — FEL pendiente')->assertDontSee('FACTURA FEL ANULADA');
+        Http::assertSentCount(1);
+        if ($v2) {
+            $this->assertContingencySalesExports($user, 'Anulada internamente — FEL pendiente');
+        }
+
+        $superAdmin = User::factory()->create(['is_super_admin' => true]);
+        $service = app(FelCancellationRequestService::class);
+        $pending = $request->fresh();
+        $token = $service->retryToken($pending, $service->attemptContext($pending));
+        $this->assertNotNull($token);
+        $confirmed = $service->retry($pending, $superAdmin, $token, 'Verifiqué la solicitud y autorizo el envío sintético.');
+        $this->assertNotNull($confirmed->finalized_at);
+        $this->assertSame('cancelled', $sale->electronicDocument()->firstOrFail()->status);
+        $this->assertSame('resolved', $confirmed->incident()->sole()->status);
+        $this->assertEquals($reversedAt, $allocation->fresh()->reversed_at);
+        $this->assertSame($original, $allocation->fresh()->only(array_keys($original)));
+        $this->assertSame('1.5000', $line->fresh()->qty_pending);
+        $this->assertSame('1.5000', $line->fresh()->qty_reserved);
+        $this->assertSame('0.0000', $line->fresh()->qty_invoiced);
+        $this->assertSame('14.55', $line->fresh()->pending_total);
+        $this->assertSame('14.55', $line->receipt()->firstOrFail()->pending_total);
+        $this->assertSame('1.5000', StockMovement::query()->where('type', 'sale_cancel')->sole()->quantity);
+        $this->assertSame(bcsub('0', $sale->total, 2), CashMovement::query()->where('type', 'sale_cash_cancel')->sole()->amount);
+        $this->assertSame(1, CreditReceiptLineInvoice::query()->where('sale_id', $sale->id)->count());
+        $this->assertDatabaseCount('cash_register_closing_corrections', 0);
+        if ($v2) {
+            $this->assertContingencySalesExports($user, 'Anulada fiscalmente');
+        }
+        Http::assertSentCount(2);
+    }
+
+    private function assertContingencySalesExports(User $user, string $label): void
+    {
+        $controller = app(\App\Http\Controllers\ReportController::class);
+        $payloadMethod = new \ReflectionMethod($controller, 'reportExportPayload');
+        foreach (['excel', 'pdf'] as $format) {
+            $url = route('reports.sales.export.'.$format, ['status' => 'cancelled']);
+            $download = $this->get($url)->assertOk()->assertDownload($format === 'excel' ? 'sales.xlsx' : 'sales.pdf');
+            if ($format === 'excel') {
+                $sheet = \PhpOffice\PhpSpreadsheet\IOFactory::load($download->baseResponse->getFile()->getPathname());
+                $this->assertContains($label, collect($sheet->getActiveSheet()->toArray())->flatten()->all());
+                $sheet->disconnectWorksheets();
+                continue;
+            }
+            $request = \Illuminate\Http\Request::create($url, 'GET');
+            $request->setUserResolver(fn () => $user);
+            $payload = $payloadMethod->invoke($controller, $request, 'sales');
+            $this->assertCount(1, $payload['rows']);
+            $this->assertContains($label, $payload['rows'][0]);
+            $this->assertStringContainsString($label, view('exports.table', $payload)->render());
+        }
+    }
+
+    public static function contingencyReservationVersions(): array
+    {
+        return ['clásica' => [false], 'comercial V2' => [true]];
+    }
+
     public function test_v2_reservation_enforces_the_manual_price_floor_after_combined_discounts(): void
     {
         config(['credit-reservations.commercial_invoice_v2' => true]);

@@ -13,6 +13,7 @@ class TenantFelSetting extends Model
         'provider',
         'environment',
         'enabled',
+        'cancel_contingency_enabled',
         'issuer_tax_id',
         'username',
         'password',
@@ -39,6 +40,7 @@ class TenantFelSetting extends Model
 
     protected $casts = [
         'enabled' => 'boolean',
+        'cancel_contingency_enabled' => 'boolean',
         'password' => 'encrypted',
         'token' => 'encrypted',
         'certificate_password' => 'encrypted',

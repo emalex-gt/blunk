@@ -46,7 +46,9 @@ class FelCancellationRequestService
             return $request;
         }
 
-        return $this->withDispatchLock($request, fn (PDO $pdo) => $this->send($request, $attempt, $pdo));
+        $result = $this->withDispatchLock($request, fn (PDO $pdo) => $this->send($request, $attempt, $pdo));
+
+        return $this->completeConfirmedContingency($result, $requestedBy);
     }
 
     public function markManualResolutionRequired(FelCancellationRequest $request, string $error): FelCancellationRequest
@@ -136,10 +138,10 @@ class FelCancellationRequestService
         $evidence['document_sha256'] = hash('sha256', $bytes);
         $evidence['document_size'] = strlen($bytes);
 
-        return DB::transaction(function () use ($request, $actor, $evidence, $bytes) {
+        $persist = fn () => DB::transaction(function () use ($request, $actor, $evidence, $bytes) {
             $locked = $this->lockRecoverable($request);
             $context = $this->attemptContext($locked);
-            $this->assertEvidenceDoesNotContradictNotice($evidence['outcome'], $context);
+            $this->assertEvidenceAllowsRecovery($locked, $evidence, $context);
             $observedAt = CarbonImmutable::parse($evidence['observed_at'], 'America/Guatemala')->utc();
             if ($observedAt->isFuture() || $observedAt->lt($context['since']->copy()->startOfSecond())) {
                 throw ValidationException::withMessages(['evidence' => 'La consulta externa debe haberse realizado después de la última actividad fiscal de este intento.']);
@@ -186,13 +188,17 @@ class FelCancellationRequestService
 
             return $this->event($locked, 'evidence_recorded', $actor->id, $evidence, base64_encode($bytes));
         });
+
+        return $evidence['outcome'] === 'unresolvable' ? $this->withDispatchLock($request, $persist) : $persist();
     }
 
     public function approveEvidence(FelCancellationRequest $request, User $actor, int $evidenceId, string $reference, string $reviewNote): FelCancellationRequest
     {
         abort_unless($actor->is_super_admin, 403);
 
-        return $this->withDispatchLock($request, fn (PDO $pdo) => $this->approveWithDispatchLock($request, $actor, $evidenceId, $reference, $reviewNote, $pdo));
+        $result = $this->withDispatchLock($request, fn (PDO $pdo) => $this->approveWithDispatchLock($request, $actor, $evidenceId, $reference, $reviewNote, $pdo));
+
+        return $this->completeConfirmedContingency($result, $actor->id);
     }
 
     public function retryToken(FelCancellationRequest $request, array $context): ?string
@@ -208,7 +214,7 @@ class FelCancellationRequestService
             && DigifactCancellationResponse::isRejectionHttpStatus($context['http_status']);
         $undispatched = $request->status === FelCancellationRequest::PENDING
             && $context['phase'] === 'reserved' && $context['tracks_dispatch'] && ! $context['requires_external_proof'];
-        if (! $rejected && ! $undispatched) {
+        if ((! $rejected && ! $undispatched) || $this->latestImpossibilityEvidence($request)) {
             return null;
         }
         $latestEvidence = $request->events()->where('kind', 'evidence_recorded')->latest('id')->first(['id', 'data']);
@@ -224,7 +230,7 @@ class FelCancellationRequestService
     {
         abort_unless($actor->is_super_admin, 403);
 
-        return $this->withDispatchLock($request, function (PDO $pdo) use ($request, $actor, $token, $note) {
+        $result = $this->withDispatchLock($request, function (PDO $pdo) use ($request, $actor, $token, $note) {
             [$locked, $attempt] = DB::transaction(function () use ($request, $actor, $token, $note) {
                 $locked = $this->lockRecoverable($request);
                 $context = $this->attemptContext($locked);
@@ -233,7 +239,7 @@ class FelCancellationRequestService
                     throw ValidationException::withMessages(['retry' => 'El intento cambió o requiere conciliación. Actualiza la solicitud antes de continuar.']);
                 }
                 $document = $locked->electronicDocument->setRelation('sale', $locked->sale);
-                $this->assertCanSend($document, $actor, retry: true);
+                $this->assertCanSend($document, $actor, retry: $locked);
                 $this->buildPayload($locked, $document, recovery: true);
                 $this->archiveHistoricalResult($locked);
 
@@ -245,6 +251,37 @@ class FelCancellationRequestService
 
             return $this->send($locked, $attempt, $pdo);
         });
+
+        return $this->completeConfirmedContingency($result, $actor->id);
+    }
+
+    private function completeConfirmedContingency(FelCancellationRequest $request, ?int $actorId): FelCancellationRequest
+    {
+        if ($request->hasContingencyReversal() && $request->canFinalizeLocally() && ! $request->finalized_at) {
+            // The provider confirmation was committed before this fiscal-only transaction.
+            try {
+                app(FelCancellationFinalizer::class)->finalize($request, User::query()->findOrFail($actorId), (int) $request->business_id);
+            } catch (Throwable $exception) {
+                $diagnostic = $exception instanceof QueryException
+                    ? 'SQLSTATE '.($exception->errorInfo[0] ?? $exception->getCode())
+                    : FelCancellationDiagnostics::sanitize($exception->getMessage());
+                Log::warning('Confirmed FEL contingency requires local completion', [
+                    'request_id' => $request->id, 'exception' => $exception::class, 'diagnostic' => $diagnostic,
+                ]);
+                try {
+                    FelCancellationRequest::query()->whereKey($request->id)->whereNull('finalized_at')
+                        ->whereNull('finalization_error')->update(['finalization_error' => $diagnostic]);
+                } catch (QueryException $persistenceError) {
+                    Log::warning('FEL local completion diagnostic was not saved', [
+                        'request_id' => $request->id, 'sqlstate' => $persistenceError->errorInfo[0] ?? $persistenceError->getCode(),
+                    ]);
+                }
+            }
+
+            return $request->refresh();
+        }
+
+        return $request;
     }
 
     private function approveWithDispatchLock(FelCancellationRequest $request, User $actor, int $evidenceId, string $reference, string $reviewNote, PDO $pdo): FelCancellationRequest
@@ -260,7 +297,7 @@ class FelCancellationRequestService
             }
             $this->evidenceDocument($locked, $evidence->id, $actor);
             $context = $this->attemptContext($locked);
-            $this->assertEvidenceDoesNotContradictNotice($evidence->data['outcome'], $context);
+            $this->assertEvidenceAllowsRecovery($locked, $evidence->data, $context);
             $observedAt = CarbonImmutable::parse($evidence->data['observed_at']);
             if ($evidence->data['attempt_id'] !== $context['id']
                 || $evidence->data['attempt_phase'] !== $context['phase']
@@ -269,7 +306,7 @@ class FelCancellationRequestService
                 throw ValidationException::withMessages(['evidence' => 'La evidencia quedó obsoleta. Registra una nueva verificación del intento actual.']);
             }
             if ($evidence->data['outcome'] === 'active') {
-                $this->assertCanSend($locked->electronicDocument->setRelation('sale', $locked->sale), $actor, retry: true);
+                $this->assertCanSend($locked->electronicDocument->setRelation('sale', $locked->sale), $actor, retry: $locked);
             }
 
             $this->event($locked, 'evidence_approved', $actor->id, [
@@ -298,11 +335,33 @@ class FelCancellationRequestService
         return $attempt ? $this->send($locked, $attempt, $pdo) : $locked;
     }
 
-    private function assertEvidenceDoesNotContradictNotice(string $outcome, array $context): void
+    public function latestImpossibilityEvidence(FelCancellationRequest $request): ?FelCancellationEvent
     {
-        if ($outcome === 'active' && $context['technical_notice'] !== null) {
+        return $request->events()->where('kind', 'evidence_recorded')->where('data->outcome', 'unresolvable')
+            ->latest('id')->first(['id', 'data', 'created_at']);
+    }
+
+    private function assertEvidenceAllowsRecovery(FelCancellationRequest $request, array $evidence, array $context): void
+    {
+        if ($evidence['outcome'] !== 'active') {
+            return;
+        }
+        if ($context['technical_notice'] !== null) {
             throw ValidationException::withMessages([
                 'evidence' => 'Digifact informó que el documento ya está anulado. Para resolver una evidencia de vigencia contradictoria se requiere una aclaración verificable de Digifact.',
+            ]);
+        }
+        $impossibility = $this->latestImpossibilityEvidence($request);
+        if ($impossibility && (
+            $evidence['source'] !== 'digifact_support'
+            || (int) ($evidence['clarifies_event_id'] ?? 0) !== $impossibility->id
+            || $evidence['document_sha256'] === $impossibility->data['document_sha256']
+            || CarbonImmutable::parse($evidence['observed_at'], 'America/Guatemala')->lte(
+                CarbonImmutable::parse($impossibility->data['observed_at'])
+            )
+        )) {
+            throw ValidationException::withMessages([
+                'evidence' => 'Adjunta una aclaración posterior y verificable de Digifact vinculada a la evidencia de imposibilidad fiscal.',
             ]);
         }
     }
@@ -345,7 +404,7 @@ class FelCancellationRequestService
         if (! in_array($locked->status, [FelCancellationRequest::REJECTED, FelCancellationRequest::UNKNOWN, FelCancellationRequest::PENDING], true)
             || $locked->confirmed_at || $locked->finalized_at
             || ! $document || ! $locked->sale || $document->status !== 'certified'
-            || $locked->sale->status !== 'completed'
+            || ! $this->hasRecoverableSaleStatus($locked->sale, $locked)
             || (int) $document->sale_id !== (int) $locked->sale_id
             || (int) $locked->sale->business_id !== (int) $locked->business_id
             || (int) $document->business_id !== (int) $locked->business_id
@@ -457,7 +516,7 @@ class FelCancellationRequestService
         return [$bytes, $event->data['document_mime']];
     }
 
-    private function withDispatchLock(FelCancellationRequest $request, callable $operation): FelCancellationRequest
+    public function withDispatchLock(FelCancellationRequest $request, callable $operation): mixed
     {
         // A session lock fences live workers across the HTTP call without an open transaction.
         $connection = DB::connection();
@@ -484,29 +543,41 @@ class FelCancellationRequestService
         }
     }
 
-    private function assertCanSend(ElectronicDocument $document, User $actor, bool $retry = false): void
+    private function hasRecoverableSaleStatus(\App\Models\Sale $sale, ?FelCancellationRequest $retry): bool
+    {
+        return (($sale->status ?? ($retry ? null : 'completed')) === 'completed' && ! $retry?->commercial_reversed_at)
+            || ($sale->status === 'cancelled' && $retry?->hasContingencyReversal());
+    }
+
+    private function assertCanSend(ElectronicDocument $document, User $actor, ?FelCancellationRequest $retry = null): void
     {
         $sale = $document->sale;
         if (! config('digifact.cancel_invoice_enabled')) {
             throw new FelException('El envío de anulaciones FEL está desactivado.');
         }
         abort_unless(Permissions::userHas($actor, Permissions::SALES_CANCEL), 403);
-        if (! $sale || ($sale->status ?? 'completed') !== 'completed' || $document->status !== 'certified'
+        if (! $sale || ! $this->hasRecoverableSaleStatus($sale, $retry) || $document->status !== 'certified'
             || (int) $sale->business_id !== (int) $document->business_id
             || ($sale->electronic_document_id && (int) $sale->electronic_document_id !== (int) $document->id)
             || ($sale->fel_uuid && strcasecmp((string) $sale->fel_uuid, (string) $document->uuid) !== 0)
             || strtoupper((string) $document->business?->country) !== 'GT' || $document->provider !== 'digifact'
             || ! in_array($document->environment, ['test', 'production'], true)
-            || ! $document->uuid || $sale->is_credit_sale && bccomp((string) $sale->amount_paid, '0', 2) > 0) {
+            || ! $document->uuid || ! $retry?->hasContingencyReversal()
+                && $sale->is_credit_sale && bccomp((string) $sale->amount_paid, '0', 2) > 0) {
             throw new FelException('El DTE o la venta no cumplen las condiciones para un envío de anulación.');
         }
         $settings = $document->business?->tenantFelSetting;
         if (! $settings?->enabled || $settings->provider !== $document->provider || $settings->environment !== $document->environment) {
             throw new FelException('La configuración fiscal no coincide con el proveedor y ambiente originales.');
         }
-        $branch = $this->branches->resolve($sale);
+        $branch = $retry?->hasContingencyReversal()
+            ? $retry->commercialBranch()->where('business_id', $sale->business_id)->first()
+            : $this->branches->resolve($sale);
+        if (! $branch) {
+            throw new FelException('La sucursal de la reversión comercial requiere revisión.');
+        }
         $this->branches->authorize($actor, $sale, $branch);
-        if ($retry && CashRegister::cashAmountFromPayments($sale->capturedPayments()->get()) > 0
+        if ($retry && ! $retry->hasContingencyReversal() && CashRegister::cashAmountFromPayments($sale->capturedPayments()->get()) > 0
             && ! CashRegister::currentOpenSession((int) $sale->business_id, false, (int) $branch->id)) {
             throw new FelException('Debes abrir caja en la sucursal de origen antes del envío fiscal.');
         }
@@ -550,7 +621,7 @@ class FelCancellationRequestService
                 }
                 $document->setRelation('sale', $locked->sale()->lockForUpdate()->firstOrFail());
                 $actor = User::query()->findOrFail($attempt->actor_id);
-                $this->assertCanSend($document, $actor, retry: $recovery);
+                $this->assertCanSend($document, $actor, retry: $recovery ? $locked : null);
                 $payload = $this->buildPayload($locked->setRelation('electronicDocument', $document), $document, $recovery);
                 $safePayload = FelCancellationDiagnostics::sanitize($payload);
                 if (! $recovery && $locked->request_payload !== null && $locked->request_payload != $safePayload) {
@@ -589,7 +660,7 @@ class FelCancellationRequestService
             ]);
         }
 
-        return DB::transaction(function () use ($request, $attempt, $payload, $result, $status, $recovery, $dispatched) {
+        $persisted = DB::transaction(function () use ($request, $attempt, $payload, $result, $status, $recovery, $dispatched) {
             $locked = FelCancellationRequest::query()->lockForUpdate()->findOrFail($request->id);
             $previous = $locked->events()->whereIn('kind', ['attempt_result', 'attempt_late_result'])
                 ->where('data->attempt_id', (string) $attempt->id)->latest('id')->first();
@@ -624,9 +695,16 @@ class FelCancellationRequestService
                 }
             }
             $locked->update($fields);
-
             return $locked;
         });
+
+        if (in_array($persisted->status, [FelCancellationRequest::REJECTED, FelCancellationRequest::UNKNOWN], true)) {
+            app(FelCancellationIncidents::class)->synchronizePending($persisted->id, $attempt->actor_id);
+
+            return $persisted->refresh();
+        }
+
+        return $persisted;
     }
 
     private function event(FelCancellationRequest $request, string $kind, ?int $actorId, array $data, ?string $document = null): FelCancellationEvent

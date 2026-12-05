@@ -10,6 +10,7 @@ use App\Models\FelReconciliationRequest;
 use App\Models\Business;
 use App\Services\Fel\FelCancellationDiagnostics;
 use App\Services\Fel\FelCancellationFinalizer;
+use App\Services\Fel\FelCancellationIncidents;
 use App\Services\Fel\FelCancellationRequestService;
 use App\Services\Fel\FelException;
 use App\Services\Fiscal\FiscalDocumentIntentService;
@@ -38,6 +39,7 @@ class FelIncidentController extends Controller
                     'name' => $incident->business->name,
                 ] : null,
                 'sale_id' => $incident->sale_id,
+                'cancellation_request_id' => $incident->fel_cancellation_request_id,
                 'internal_reference' => $incident->internal_reference,
                 'type' => $incident->type,
                 'severity' => $incident->severity,
@@ -101,17 +103,20 @@ class FelIncidentController extends Controller
                 'id' => $item->id, 'business' => $item->business?->name, 'sale_id' => $item->sale_id,
                 'uuid' => $item->uuid, 'environment' => $item->environment,
                 'status' => $item->status,
+                'commercial_reversed' => $item->hasContingencyReversal(),
                 'error' => FelCancellationDiagnostics::sanitize($item->finalization_error ?? $item->last_error),
                 'provider_code' => FelCancellationDiagnostics::sanitize(data_get($item->response_payload, 'Codigo', data_get($item->response_payload, 'codigo'))),
             ]);
         $cancellation = $request->filled('cancellation')
-            ? FelCancellationRequest::query()->with(['business:id,name', 'sale:id,total,branch_id'])->findOrFail($request->integer('cancellation'))
+            ? FelCancellationRequest::query()->with(['business:id,name,currency', 'sale:id,total,branch_id,status',
+                'commercialBranch:id,name', 'commercialOperator:id,name', 'incident:id,fel_cancellation_request_id'])->findOrFail($request->integer('cancellation'))
             : null;
         $eventColumns = ['id', 'actor_id', 'kind', 'data', 'created_at'];
         $events = $cancellation?->events()->latest('id')->paginate(20, $eventColumns, 'event_page')->withQueryString();
         $latest = $cancellation?->events()->latest('id')->first($eventColumns);
         $attempt = $cancellation ? $service->attemptContext($cancellation) : null;
         $notice = $attempt['technical_notice'] ?? null;
+        $lastResult = $cancellation?->events()->whereIn('kind', ['attempt_result', 'attempt_late_result'])->latest('id')->value('data');
         $requireSecondAdmin = (bool) config('digifact.cancel_invoice_require_second_admin');
 
         return Inertia::render('SuperAdmin/FelIncidents/Index', [
@@ -123,9 +128,25 @@ class FelIncidentController extends Controller
                 'id' => $cancellation->id, 'business' => $cancellation->business?->name, 'sale_id' => $cancellation->sale_id,
                 'uuid' => $cancellation->uuid, 'environment' => $cancellation->environment, 'provider' => $cancellation->provider,
                 'status' => $cancellation->status, 'finalized' => $cancellation->finalized_at !== null,
+                'commercial_reversed' => $cancellation->hasContingencyReversal(),
+                'sale_status' => $cancellation->sale?->status,
+                'commercial_reversed_at' => $this->serializeTimestamp($cancellation->commercial_reversed_at),
+                'commercial_reason' => $cancellation->commercial_reversal_reason,
+                'commercial_operator' => $cancellation->commercialOperator?->name
+                    ?? ($cancellation->commercial_reversed_by ? '#'.$cancellation->commercial_reversed_by : null),
+                'branch_name' => $cancellation->commercialBranch?->name,
+                'currency' => $cancellation->business?->currency,
+                'provider_code' => FelCancellationDiagnostics::sanitize($lastResult['provider_code'] ?? data_get($cancellation->response_payload, 'Codigo')),
+                'provider_message' => FelCancellationDiagnostics::sanitize($lastResult['provider_message'] ?? data_get($cancellation->response_payload, 'Mensaje')),
                 'can_finalize' => $cancellation->canFinalizeLocally(),
                 'attempt_phase' => $attempt['phase'],
                 'retry_token' => $service->retryToken($cancellation, $attempt),
+                'impossibility_evidence_id' => $service->latestImpossibilityEvidence($cancellation)?->id,
+                'incident_sync_error' => $cancellation->incident_sync_error,
+                'incident_registration_pending' => ! $cancellation->finalized_at
+                    && ($cancellation->hasContingencyReversal() || $cancellation->confirmed_at
+                        || in_array($cancellation->status, [FelCancellationRequest::REJECTED, FelCancellationRequest::UNKNOWN], true))
+                    && (! $cancellation->incident || $cancellation->incident_sync_error),
                 'provider_cancellation_notice' => $notice ? [
                     'reported_cancelled_at' => $notice['reported_cancelled_at'],
                     'recorded_at' => $this->serializeTimestamp($notice['recorded_at']),
@@ -133,7 +154,7 @@ class FelIncidentController extends Controller
                 'require_second_admin' => $requireSecondAdmin,
                 'error' => FelCancellationDiagnostics::sanitize($cancellation->finalization_error ?? $cancellation->last_error),
                 'issuer' => data_get($cancellation->request_payload, 'Taxid'), 'receiver' => data_get($cancellation->request_payload, 'IdReceptor'),
-                'total' => $cancellation->sale?->total, 'branch_id' => $cancellation->sale?->branch_id,
+                'total' => $cancellation->sale?->total, 'branch_id' => $cancellation->commercial_branch_id ?? $cancellation->sale?->branch_id,
                 'original_response' => FelCancellationDiagnostics::sanitize($cancellation->response_payload),
                 'events' => $events,
                 'reviewable_evidence' => $latest?->kind === 'evidence_recorded' && filled(data_get($latest->data, 'document_sha256'))
@@ -149,7 +170,7 @@ class FelIncidentController extends Controller
         $data = $request->validate([
             'source' => ['required', 'in:sat_verifier,digifact_support'],
             'reference' => ['required', 'string', 'min:5', 'max:255'],
-            'outcome' => ['required', 'in:active,cancelled,inconclusive'],
+            'outcome' => ['required', 'in:active,cancelled,inconclusive,unresolvable'],
             'uuid' => ['required', 'uuid'],
             'issuer' => ['required', 'string', 'max:30'],
             'receiver' => ['required', 'string', 'max:30'],
@@ -157,6 +178,7 @@ class FelIncidentController extends Controller
             'total' => ['required', 'numeric', 'min:0', 'decimal:0,2'],
             'cancelled_at' => ['exclude_unless:outcome,cancelled', 'required', 'date_format:Y-m-d\\TH:i'],
             'prior_attempt_closed' => ['sometimes', 'boolean'],
+            'clarifies_event_id' => ['exclude_unless:outcome,active', 'sometimes', 'integer', 'min:1'],
             'notes' => ['required', 'string', 'min:15', 'max:4000'],
             'observed_at' => ['required', 'date_format:Y-m-d\\TH:i:s,Y-m-d\\TH:i'],
             'document' => ['required', 'file', 'mimetypes:application/pdf,image/png,image/jpeg', 'max:2048'],
@@ -195,9 +217,13 @@ class FelIncidentController extends Controller
             return back()->withErrors(['evidence' => $exception->getMessage()]);
         }
 
+        if ($result->hasContingencyReversal() && $result->canFinalizeLocally() && ! $result->finalized_at) {
+            return back()->with('warning', FelCancellationRequest::CONTINGENCY_CLOSURE_PENDING);
+        }
+
         return back()->with($result->status === FelCancellationRequest::CONFIRMED ? 'success' : 'warning',
             $result->status === FelCancellationRequest::CONFIRMED
-                ? 'Anulación fiscal confirmada. La finalización local está disponible.'
+                ? ($result->finalized_at ? 'Anulación fiscal confirmada e incidencia resuelta.' : 'Anulación fiscal confirmada. La finalización local está disponible.')
                 : 'La anulación sigue en revisión. Revisa el historial de la solicitud.');
     }
 
@@ -214,18 +240,42 @@ class FelIncidentController extends Controller
             return back()->withErrors(['retry' => $exception->getMessage()]);
         }
 
+        if ($result->hasContingencyReversal() && $result->canFinalizeLocally() && ! $result->finalized_at) {
+            return back()->with('warning', FelCancellationRequest::CONTINGENCY_CLOSURE_PENDING);
+        }
+
         return back()->with($result->status === FelCancellationRequest::CONFIRMED ? 'success' : 'warning',
             $result->status === FelCancellationRequest::CONFIRMED
-                ? 'Anulación fiscal confirmada. La finalización local está disponible.'
+                ? ($result->finalized_at ? 'Anulación fiscal confirmada e incidencia resuelta.' : 'Anulación fiscal confirmada. La finalización local está disponible.')
                 : 'El envío no confirmó la anulación. Revisa el resultado en el historial.');
+    }
+
+    public function restoreCancellationIncident(Request $request, FelCancellationRequest $cancellation, FelCancellationIncidents $incidents): RedirectResponse
+    {
+        $incidents->synchronizePending($cancellation->id, $request->user()->id);
+        $current = $cancellation->refresh();
+        if ($current->finalized_at || $current->incident()->exists()) {
+            return back()->with('success', $current->finalized_at ? 'La anulación ya está finalizada.' : 'Incidencia registrada.');
+        }
+
+        return back()->with('warning', 'El registro de la incidencia sigue pendiente.');
     }
 
     public function finalizeCancellation(Request $request, FelCancellationRequest $cancellation, FelCancellationFinalizer $finalizer): RedirectResponse
     {
         try {
             $finalizer->finalize($cancellation, $request->user(), (int) $cancellation->business_id);
-        } catch (FelException $exception) {
-            return back()->withErrors(['finalization' => $exception->getMessage()]);
+        } catch (\Throwable $exception) {
+            if ($exception instanceof \Symfony\Component\HttpKernel\Exception\HttpExceptionInterface) {
+                throw $exception;
+            }
+            if ($cancellation->hasContingencyReversal() && $cancellation->canFinalizeLocally() && ! $cancellation->finalized_at) {
+                return back()->with('warning', FelCancellationRequest::CONTINGENCY_CLOSURE_PENDING);
+            }
+            if ($exception instanceof FelException) {
+                return back()->withErrors(['finalization' => $exception->getMessage()]);
+            }
+            throw $exception;
         }
 
         return back()->with('success', 'Anulación finalizada localmente.');
@@ -238,6 +288,16 @@ class FelIncidentController extends Controller
 
     public function review(Request $request, FelIncident $incident): RedirectResponse
     {
+        if ($incident->fel_cancellation_request_id) {
+            FelIncident::query()->whereKey($incident->id)->where('status', 'open')->whereNull('resolved_at')->update([
+                'status' => 'review',
+                'reviewed_by' => $request->user()->id,
+                'reviewed_at' => now(),
+            ]);
+
+            return back()->with('success', 'Revisión registrada. La incidencia fiscal sigue abierta.');
+        }
+
         $incident->update([
             'status' => 'reviewed',
             'reviewed_by' => $request->user()->id,
@@ -249,6 +309,10 @@ class FelIncidentController extends Controller
 
     public function resolve(Request $request, FelIncident $incident): RedirectResponse
     {
+        if ($incident->fel_cancellation_request_id) {
+            return back()->withErrors(['incident' => 'La incidencia se cierra al completar la anulación comercial y fiscal.']);
+        }
+
         $incident->update([
             'status' => 'resolved',
             'resolved_by' => $request->user()->id,

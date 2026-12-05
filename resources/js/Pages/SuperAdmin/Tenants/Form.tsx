@@ -27,6 +27,7 @@ type FelPhrase = {
 
 type FelSettings = {
     enabled: boolean;
+    cancel_contingency_enabled?: boolean;
     environment: 'test' | 'production';
     issuer_tax_id: string | null;
     username: string | null;
@@ -163,6 +164,7 @@ export default function Form({
         owner_email: '',
         owner_password: '',
         fel_enabled: felSettings.enabled ?? false,
+        fel_cancel_contingency_enabled: felSettings.cancel_contingency_enabled ?? false,
         fel_environment: felSettings.environment ?? 'test',
         fel_issuer_tax_id: felSettings.issuer_tax_id ?? '',
         fel_username: felSettings.username ?? '',
@@ -799,6 +801,12 @@ export default function Form({
                                 onChange={(checked) => setData('fel_enabled', checked)}
                             />
                         </div>
+
+                        <label className="mb-4 flex items-center gap-2 text-sm font-medium text-gray-700">
+                            <input type="checkbox" checked={data.fel_cancel_contingency_enabled}
+                                onChange={(event) => setData('fel_cancel_contingency_enabled', event.target.checked)} />
+                            Permitir anulación interna de contingencia FEL
+                        </label>
 
                         {(felSettings.last_successful_connection_at || felSettings.last_error || formErrors.fel_connection) && (
                             <div className="mb-4 rounded-xl border border-gray-200 bg-gray-50 px-4 py-3 text-sm text-gray-600">

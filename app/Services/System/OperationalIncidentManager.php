@@ -73,10 +73,17 @@ class OperationalIncidentManager
                 }
             })
             ->whereNotIn('fingerprint', $activeFingerprints ?: ['__none__'])
-            ->orderBy('id')->each(function (OperationalIncident $incident): void {
-                $incident->update(['status' => OperationalIncident::RESOLVED, 'resolved_at' => now()]);
-                $this->notifier->notify($incident->fresh(), true);
-            });
+            ->orderBy('id')->each($this->resolve(...));
+    }
+
+    public function resolve(OperationalIncident $incident): void
+    {
+        $changed = OperationalIncident::query()->whereKey($incident->id)
+            ->whereIn('status', [OperationalIncident::OPEN, OperationalIncident::ACKNOWLEDGED])
+            ->update(['status' => OperationalIncident::RESOLVED, 'resolved_at' => now()]);
+        if ($changed) {
+            $this->notifier->notify($incident->refresh(), true);
+        }
     }
 
     public function acknowledge(OperationalIncident $incident, User $user): void

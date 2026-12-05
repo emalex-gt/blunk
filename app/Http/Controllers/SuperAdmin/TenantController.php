@@ -347,6 +347,7 @@ class TenantController extends Controller
             'owner_email' => ['nullable', 'email', 'max:255', 'unique:users,email'],
             'owner_password' => ['nullable', 'string', 'min:8'],
             'fel_enabled' => ['nullable', 'boolean'],
+            'fel_cancel_contingency_enabled' => ['sometimes', 'boolean'],
             'fel_environment' => ['nullable', 'in:test,production'],
             'fel_issuer_tax_id' => ['nullable', 'string', 'max:50'],
             'fel_username' => ['nullable', 'string', 'max:255'],
@@ -444,6 +445,8 @@ class TenantController extends Controller
             ],
             'fel' => [
                 'enabled' => (bool) ($validated['fel_enabled'] ?? false),
+                'cancel_contingency_enabled' => (bool) ($validated['fel_cancel_contingency_enabled']
+                    ?? $business?->tenantFelSetting?->cancel_contingency_enabled ?? false),
                 'provider' => 'digifact',
                 'environment' => $validated['fel_environment'] ?? 'test',
                 'issuer_tax_id' => $validated['fel_issuer_tax_id'] ?? null,
@@ -676,6 +679,7 @@ class TenantController extends Controller
 
         return [
             'enabled' => $settings->enabled,
+            'cancel_contingency_enabled' => $settings->cancel_contingency_enabled,
             'provider' => $settings->provider,
             'environment' => $settings->environment,
             'issuer_tax_id' => $settings->issuer_tax_id,

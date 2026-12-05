@@ -3,8 +3,13 @@
 namespace App\Services\System;
 
 use App\Models\FelIncident;
+use App\Models\FelCancellationRequest;
 use App\Models\FiscalDocumentIntent;
+use App\Models\OperationalIncident;
 use App\Models\OperationalMonitorRun;
+use App\Services\Fel\FelCancellationIncidents;
+use Carbon\CarbonInterface;
+use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
@@ -13,6 +18,7 @@ use Illuminate\Support\Facades\Schema;
 class OperationalMonitor
 {
     private const FISCAL_SAMPLE_LIMIT = 100;
+    private const LOCK_KEY = 'operational-monitor:run';
 
     private array $checkDetails = [];
     private array $activeFingerprintAliases = [];
@@ -25,11 +31,32 @@ class OperationalMonitor
             return ['enabled' => false, 'active' => [], 'skipped' => false];
         }
 
-        $lock = Cache::lock('operational-monitor:run', (int) config('operational_monitor.lock_seconds'));
+        $lock = Cache::lock(self::LOCK_KEY, (int) config('operational_monitor.lock_seconds'));
         if (! $lock->get()) {
             return ['enabled' => true, 'active' => [], 'skipped' => true];
         }
 
+        try {
+            // The cache lease can expire while this session still owns the run.
+            $pdo = DB::connection()->getPdo();
+            $claim = $pdo->prepare('SELECT pg_try_advisory_lock(hashtextextended(?, 0))::int');
+            $claim->execute([self::LOCK_KEY]);
+            if ((int) $claim->fetchColumn() !== 1) {
+                return ['enabled' => true, 'active' => [], 'skipped' => true];
+            }
+
+            try {
+                return $this->runLocked();
+            } finally {
+                $pdo->prepare('SELECT pg_advisory_unlock(hashtextextended(?, 0))')->execute([self::LOCK_KEY]);
+            }
+        } finally {
+            $lock->release();
+        }
+    }
+
+    private function runLocked(): array
+    {
         $startedAt = now();
         $startedNs = hrtime(true);
         $active = [];
@@ -37,54 +64,50 @@ class OperationalMonitor
         $this->checkDetails = [];
         $this->activeFingerprintAliases = [];
 
-        try {
-            foreach (['database', 'queue', 'fiscal', 'host'] as $check) {
-                $checkStartedAt = now();
-                $checkStartedNs = hrtime(true);
-                try {
-                    $detected = $this->{$check}();
-                    $active = array_merge($active, $detected);
-                    $checks[$check] = $this->checkResult($check, $checkStartedAt, $checkStartedNs, 'ok', count($detected));
-                } catch (\Throwable $exception) {
-                    $active[] = $this->report('monitor:'.$check.'_check_failed', 'monitor_check_failed', 'P1', 'La comprobación '.$check.' no pudo completarse.', ['check' => $check]);
-                    $checks[$check] = $this->checkResult($check, $checkStartedAt, $checkStartedNs, 'failed', 1);
-                }
-            }
-
-            $fingerprints = array_merge(array_column($active, 'fingerprint'), $this->activeFingerprintAliases);
-            $completedChecks = collect($checks)
-                ->flatMap(fn (array $result) => $result['recovery_scopes'] ?? [])
-                ->unique()
-                ->values()
-                ->all();
+        foreach (['database', 'queue', 'fiscal', 'host'] as $check) {
+            $checkStartedAt = now();
+            $checkStartedNs = hrtime(true);
             try {
-                $this->incidents->recoverAbsent($fingerprints, $completedChecks);
+                $detected = $this->{$check}();
+                $active = array_merge($active, $detected);
+                $checks[$check] = $this->checkResult($check, $checkStartedAt, $checkStartedNs, 'ok', count($detected));
             } catch (\Throwable $exception) {
-                Log::warning('operational_monitor.recovery_failed', ['reason' => 'incident_store_unavailable']);
+                $active[] = $this->report('monitor:'.$check.'_check_failed', 'monitor_check_failed', 'P1', 'La comprobación '.$check.' no pudo completarse.', ['check' => $check]);
+                $checks[$check] = $this->checkResult($check, $checkStartedAt, $checkStartedNs, 'failed', 1);
             }
-
-            $failedChecks = collect($checks)->where('status', 'failed')->count();
-            $partialChecks = collect($checks)->where('status', 'partial')->count();
-            $status = $failedChecks > 0 ? 'failed' : (count($active) > 0 || $partialChecks > 0 ? 'degraded' : 'healthy');
-            $durationMs = (int) floor((hrtime(true) - $startedNs) / 1_000_000);
-
-            try {
-                OperationalMonitorRun::query()->create([
-                    'status' => $status,
-                    'checks' => $checks,
-                    'active_incident_count' => count($active),
-                    'started_at' => $startedAt,
-                    'finished_at' => now(),
-                    'duration_ms' => $durationMs,
-                ]);
-            } catch (\Throwable $exception) {
-                Log::warning('operational_monitor.run_unavailable', ['reason' => 'monitor_run_store_unavailable']);
-            }
-
-            return ['enabled' => true, 'active' => $active, 'checks' => $checks, 'status' => $status, 'skipped' => false];
-        } finally {
-            $lock->release();
         }
+
+        $fingerprints = array_merge(array_column($active, 'fingerprint'), $this->activeFingerprintAliases);
+        $completedChecks = collect($checks)
+            ->flatMap(fn (array $result) => $result['recovery_scopes'] ?? [])
+            ->unique()
+            ->values()
+            ->all();
+        try {
+            $this->incidents->recoverAbsent($fingerprints, $completedChecks);
+        } catch (\Throwable $exception) {
+            Log::warning('operational_monitor.recovery_failed', ['reason' => 'incident_store_unavailable']);
+        }
+
+        $failedChecks = collect($checks)->where('status', 'failed')->count();
+        $partialChecks = collect($checks)->where('status', 'partial')->count();
+        $status = $failedChecks > 0 ? 'failed' : (count($active) > 0 || $partialChecks > 0 ? 'degraded' : 'healthy');
+        $durationMs = (int) floor((hrtime(true) - $startedNs) / 1_000_000);
+
+        try {
+            OperationalMonitorRun::query()->create([
+                'status' => $status,
+                'checks' => $checks,
+                'active_incident_count' => count($active),
+                'started_at' => $startedAt,
+                'finished_at' => now(),
+                'duration_ms' => $durationMs,
+            ]);
+        } catch (\Throwable $exception) {
+            Log::warning('operational_monitor.run_unavailable', ['reason' => 'monitor_run_store_unavailable']);
+        }
+
+        return ['enabled' => true, 'active' => $active, 'checks' => $checks, 'status' => $status, 'skipped' => false];
     }
 
     private function database(): array
@@ -159,6 +182,7 @@ class OperationalMonitor
             ->with(['sale.fiscalDocumentIntent:id,business_id,finalized_sale_id,environment'])
             ->whereIn('status', ['open', 'review'])
             ->whereIn('severity', ['critical', 'P0'])
+            ->whereNull('fel_cancellation_request_id')
             ->orderBy('id')
             ->limit(self::FISCAL_SAMPLE_LIMIT + 1)
             ->get(['id', 'business_id', 'sale_id', 'internal_reference', 'metadata', 'created_at']);
@@ -176,18 +200,133 @@ class OperationalMonitor
             $this->activeFingerprintAliases[] = 'monitor:fel_critical:'.$first->business_id;
         }
 
+        [$cancellations, $cancellationsComplete] = $this->fiscalCancellations($ignoredTestBusinessIds);
+        $active = array_merge($active, $cancellations);
         $recoveryScopes = ['fiscal_check'];
         if ($staleComplete) $recoveryScopes[] = 'fiscal_stale';
         if ($criticalComplete) $recoveryScopes[] = 'fiscal_critical';
         $this->checkDetails['fiscal'] = [
-            'complete' => $staleComplete && $criticalComplete,
+            'complete' => $staleComplete && $criticalComplete && $cancellationsComplete,
             'recovery_scopes' => $recoveryScopes,
             'sources' => [
                 'stale_intents' => ['complete' => $staleComplete, 'sample_limit' => self::FISCAL_SAMPLE_LIMIT],
                 'critical_incidents' => ['complete' => $criticalComplete, 'sample_limit' => self::FISCAL_SAMPLE_LIMIT],
+                'cancellations' => ['complete' => $cancellationsComplete, 'sample_limit' => self::FISCAL_SAMPLE_LIMIT],
             ],
         ];
         return $active;
+    }
+
+    private function fiscalCancellations(array $ignoredTestBusinessIds): array
+    {
+        $timeout = (int) config('digifact.certification_timeout', 20) + (int) config('digifact.token_timeout', 10);
+        $cutoff = now()->subSeconds(max(120, 2 * $timeout));
+        $candidates = $this->cancellationCandidates($cutoff);
+        $eligible = (clone $candidates)->when($ignoredTestBusinessIds !== [], fn ($query) => $query->where(fn ($scope) => $scope
+            ->whereNotIn('business_id', $ignoredTestBusinessIds)->orWhere('environment', '!=', 'test')));
+        $active = [];
+        $complete = true;
+        $incidents = app(FelCancellationIncidents::class);
+        foreach (['P0', 'P1'] as $severity) {
+            $page = (clone $eligible)->whereRaw($severity === 'P0'
+                ? "commercial_reversal_source = 'contingency'"
+                : "commercial_reversal_source IS DISTINCT FROM 'contingency'");
+            [$rows, $partial, $cursor] = $this->cancellationPage((clone $page)->with('incident:id,fel_cancellation_request_id,resolved_at,metadata'), $severity);
+            $complete = $complete && ! $partial;
+            $abandoned = [];
+            foreach ($rows as $request) {
+                if ($request->status === FelCancellationRequest::PENDING && ! $request->confirmed_at
+                    && $request->abandoned_dispatch_id !== null) {
+                    $dispatchId = (int) $request->abandoned_dispatch_id;
+                    if (($request->incident?->metadata['abandoned_dispatch_id'] ?? null) === $dispatchId
+                        || $incidents->synchronizeAbandonedDispatch($request, $cutoff)) {
+                        $abandoned[$request->id] = $dispatchId;
+                    }
+                } elseif (! $request->incident || $request->incident_sync_error !== null) {
+                    $incidents->synchronizePending($request->id);
+                }
+            }
+
+            $current = (clone $page)->whereKey($rows->modelKeys())->withExists('incident')->get()
+                ->filter(fn (FelCancellationRequest $request) => $request->status !== FelCancellationRequest::PENDING
+                    || $request->confirmed_at || $request->hasContingencyReversal() || $request->incident_sync_error !== null
+                    || $request->incident_exists || isset($abandoned[$request->id]));
+            foreach ($current->groupBy(fn (FelCancellationRequest $request) => $request->business_id.':'.$this->fiscalEnvironment($request->environment)) as $key => $requests) {
+                $first = $requests->first();
+                $abandonedCount = $requests->filter(fn ($row) => $row->status === FelCancellationRequest::PENDING
+                    && $row->abandoned_dispatch_id !== null && ($abandoned[$row->id] ?? null) === (int) $row->abandoned_dispatch_id)->count();
+                $active[] = $this->report('monitor:fel_cancellations:'.$key.':'.$severity, 'fel_cancellations_pending', $severity,
+                    $abandonedCount
+                        ? 'Hay envíos FEL sin resultado registrado que requieren conciliación administrativa.'
+                        : 'Existen anulaciones FEL pendientes de resolución.', [
+                            'environment' => $this->fiscalEnvironment($first->environment),
+                            'count_sample' => $requests->count(),
+                            'sample_is_partial' => $partial,
+                            'oldest_age_seconds' => (int) now()->diffInSeconds($requests->min('created_at'), true),
+                            'rejected' => $requests->where('status', FelCancellationRequest::REJECTED)->count(),
+                            'unknown' => $requests->where('status', FelCancellationRequest::UNKNOWN)->count(),
+                            'local_closure_pending' => $requests->whereNotNull('confirmed_at')->count(),
+                            'abandoned_dispatches' => $abandonedCount,
+                            'incidents_missing' => $requests->filter(fn ($row) => ! $row->incident_exists || $row->incident_sync_error !== null)->count(),
+                            'operations' => $requests->take(10)->map(fn ($row) => ['cancellation_id' => $row->id, 'sale_id' => $row->sale_id])->values()->all(),
+                        ], (int) $first->business_id);
+            }
+            Cache::forever('operational-monitor:fel-cancellations:'.$severity, $cursor);
+        }
+
+        $this->recoverResolvedCancellations($candidates);
+
+        return [$active, $complete];
+    }
+
+    private function cancellationCandidates(CarbonInterface $cutoff): Builder
+    {
+        $dispatch = FelCancellationIncidents::abandonedDispatch($cutoff)
+            ->where('fel_cancellation_requests.status', FelCancellationRequest::PENDING);
+
+        return FelCancellationRequest::query()->select(['id', 'business_id', 'sale_id', 'environment', 'status', 'created_at',
+            'confirmed_at', 'commercial_reversed_at', 'commercial_reversal_source', 'incident_sync_error'])->whereNull('finalized_at')
+            ->where(fn ($query) => $query->whereIn('status', [FelCancellationRequest::REJECTED, FelCancellationRequest::UNKNOWN])
+                ->orWhereNotNull('confirmed_at')->orWhereNotNull('commercial_reversed_at')
+                ->orWhereNotNull('incident_sync_error')->orWhereHas('incident', fn ($incident) => $incident->whereNull('resolved_at'))
+                ->orWhereExists(clone $dispatch))
+            ->selectSub($dispatch, 'abandoned_dispatch_id');
+    }
+
+    private function cancellationPage(Builder $query, string $stream): array
+    {
+        $cursor = Cache::get('operational-monitor:fel-cancellations:'.$stream) ?? [
+            'after' => 0,
+            'through' => (int) $query->getModel()->newQuery()->max('id'),
+        ];
+        // A fixed high-water mark lets each pass finish even during sustained growth.
+        $rows = (clone $query)->where('id', '>', $cursor['after'])->where('id', '<=', $cursor['through'])
+            ->orderBy('id')->limit(self::FISCAL_SAMPLE_LIMIT + 1)->get();
+        $hasMore = $rows->count() > self::FISCAL_SAMPLE_LIMIT;
+        $page = $rows->take(self::FISCAL_SAMPLE_LIMIT);
+
+        return [$page, $hasMore || $cursor['after'] > 0, $hasMore
+            ? ['after' => $page->last()->id, 'through' => $cursor['through']]
+            : null];
+    }
+
+    private function recoverResolvedCancellations(Builder $candidates): void
+    {
+        [$alerts, , $cursor] = $this->cancellationPage(OperationalIncident::query()
+            ->where('type', 'fel_cancellations_pending')->whereNotNull('business_id')
+            ->whereIn('status', [OperationalIncident::OPEN, OperationalIncident::ACKNOWLEDGED]), 'alerts');
+        if ($alerts->isNotEmpty()) {
+            // Check the whole tenant/environment/priority bucket for each alert on this page.
+            $remaining = (clone $candidates)->select(DB::raw('1'))
+                ->whereColumn('fel_cancellation_requests.business_id', 'operational_incidents.business_id')
+                ->whereRaw("(CASE WHEN environment IN ('test', 'production') THEN environment ELSE 'unknown' END) = split_part(operational_incidents.fingerprint, ':', 4)")
+                ->whereRaw("(CASE WHEN commercial_reversal_source = 'contingency' THEN 'P0' ELSE 'P1' END) = operational_incidents.severity");
+            $resolvedIds = OperationalIncident::query()->whereKey($alerts->modelKeys())->whereNotExists($remaining)->pluck('id');
+            foreach ($alerts->whereIn('id', $resolvedIds) as $alert) {
+                $this->incidents->resolve($alert);
+            }
+        }
+        Cache::forever('operational-monitor:fel-cancellations:alerts', $cursor);
     }
 
     private function checkResult(string $check, \Carbon\CarbonInterface $startedAt, int $startedNs, string $status, int $activeIncidents): array

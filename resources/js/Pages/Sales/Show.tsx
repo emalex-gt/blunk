@@ -1,5 +1,6 @@
 import { ConfirmationLinks, type ConfirmationRows } from '@/Pages/PaymentConfirmations/Shared';
 import AuthenticatedLayout from '@/Layouts/AuthenticatedLayout';
+import Modal from '@/Components/Modal';
 import Toast from '@/Components/Toast';
 import { useToast } from '@/hooks/useToast';
 import { makeOperationKey } from '@/lib/idempotency';
@@ -17,6 +18,8 @@ type SaleDetail = {
     created_at_local: string | null;
     cancelled_at_local: string | null;
     cancellation_reason: string | null;
+    fel_cancellation_label: string | null;
+    fel_cancellation_closure_pending: boolean;
     total: number;
     subtotal_before_discount: number;
     discount_type: 'fixed' | 'percent' | null;
@@ -118,7 +121,11 @@ function priceSourceLabel(source: SaleDetail['items'][number]['price_source']) {
     return source ? (priceSourceLabels[source] ?? source) : '-';
 }
 
-export default function Show({ sale, paymentConfirmations, return_to }: { sale: SaleDetail; canCancel?: boolean; paymentConfirmations?: ConfirmationRows; return_to?: string | null }) {
+type ContingencyOffer = { request_id: number; status: 'rejected' | 'unknown'; code: string | number | null; message: string | null };
+
+export default function Show({ sale, canCancel, contingencyOffer, paymentConfirmations, return_to }: {
+    sale: SaleDetail; canCancel?: boolean; contingencyOffer?: ContingencyOffer | null; paymentConfirmations?: ConfirmationRows; return_to?: string | null;
+}) {
     const page = usePage();
     const business = page.props.business as { country?: string | null } | null;
     const auth = page.props.auth as {
@@ -130,22 +137,17 @@ export default function Show({ sale, paymentConfirmations, return_to }: { sale: 
     };
     const country = business?.country ?? 'GT';
     const [showCancelModal, setShowCancelModal] = useState(false);
+    const [showContingencyModal, setShowContingencyModal] = useState(false);
     const [showTechnicalModal, setShowTechnicalModal] = useState(false);
     const [cancelKey, setCancelKey] = useState(() => makeOperationKey('sale-cancel'));
     const cancelLockedRef = useRef(false);
     const cancelForm = useForm({ idempotency_key: cancelKey, reason: '' });
+    const contingencyForm = useForm({ reason: '', confirmed: false });
     const retryForm = useForm({});
     const toast = useToast();
     const isCancelled = sale.status === 'cancelled';
     const felStatus = sale.certification_status ?? sale.electronic_document?.status ?? null;
     const canRetryFel = sale.document_type === 'invoice' && ['unknown', 'failed'].includes(felStatus ?? '');
-    const canCancelSale =
-        sale.status !== 'cancelled' &&
-        (
-            Boolean(auth.user?.is_super_admin) ||
-            auth.user?.role === 'owner' ||
-            auth.user?.role === 'admin'
-        );
     const canViewFelDocuments = Boolean(auth.user?.is_super_admin)
         || (auth.permissions ?? []).includes('fel.documents.view');
 
@@ -206,10 +208,26 @@ export default function Show({ sale, paymentConfirmations, return_to }: { sale: 
                 toast.success('Venta anulada correctamente.');
             },
             onError: (errors) => {
+                if (errors.sale) setShowContingencyModal(true);
                 toast.error(errors.sale ?? errors.reason ?? Object.values(errors)[0] ?? 'No se pudo anular la venta.');
             },
             onFinish: () => {
                 cancelLockedRef.current = false;
+            },
+        });
+    }
+
+    function submitContingency(event: FormEvent) {
+        event.preventDefault();
+        if (!contingencyOffer || !contingencyForm.data.confirmed || contingencyForm.processing) return;
+
+        contingencyForm.transform((data) => ({ ...data, request_id: contingencyOffer.request_id }));
+        contingencyForm.post(route('sales.fel-contingency', sale.id), {
+            preserveScroll: true,
+            onSuccess: () => {
+                contingencyForm.reset();
+                setShowContingencyModal(false);
+                setShowCancelModal(false);
             },
         });
     }
@@ -280,13 +298,13 @@ export default function Show({ sale, paymentConfirmations, return_to }: { sale: 
                                     >
                                         Imprimir
                                     </button>
-                                    {canCancelSale && (
+                                    {canCancel && (
                                         <button
                                             type="button"
-                                            onClick={() => setShowCancelModal(true)}
+                                            onClick={() => contingencyOffer ? setShowContingencyModal(true) : setShowCancelModal(true)}
                                             className="rounded-xl bg-red-600 px-4 py-2 text-sm font-semibold text-white shadow-sm transition hover:bg-red-700"
                                         >
-                                            Anular venta
+                                            {contingencyOffer ? 'Anular internamente' : 'Anular venta'}
                                         </button>
                                     )}
                                 </div>
@@ -295,12 +313,15 @@ export default function Show({ sale, paymentConfirmations, return_to }: { sale: 
 
                         {isCancelled && (
                             <div className="mt-5 rounded-2xl border border-red-100 bg-red-50 p-4 text-sm text-red-800">
-                                <div className="font-semibold">Venta anulada</div>
+                                <div className="font-semibold">{sale.fel_cancellation_label ?? 'Venta anulada'}</div>
                                 <div className="mt-1">Motivo: {sale.cancellation_reason}</div>
                                 <div className="mt-1">
                                     Anulada el {sale.cancelled_at_local ?? '-'} por {sale.cancelled_by ?? '-'}
                                 </div>
                             </div>
+                        )}
+                        {!isCancelled && sale.fel_cancellation_label && (
+                            <p className="mt-5 rounded-xl border border-amber-200 bg-amber-50 p-4 text-sm text-amber-900">{sale.fel_cancellation_label}</p>
                         )}
 
                         {sale.discount_amount > 0 && (
@@ -386,7 +407,7 @@ export default function Show({ sale, paymentConfirmations, return_to }: { sale: 
                                         </div>
                                     )}
                                 </div>
-                                <div className="mt-1 font-semibold">Estado FEL: {felStatusLabel(sale.electronic_document.status)}</div>
+                                <div className="mt-1 font-semibold">Estado FEL: {sale.fel_cancellation_closure_pending ? 'Anulación confirmada, cierre administrativo pendiente' : felStatusLabel(sale.electronic_document.status)}</div>
                                 {sale.electronic_document.status === 'cancelled' && (
                                     <div className="mt-3 rounded-xl border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-800">
                                         <div className="font-semibold">FACTURA FEL ANULADA</div>
@@ -546,7 +567,7 @@ export default function Show({ sale, paymentConfirmations, return_to }: { sale: 
                 </div>
             </div>
 
-            {showCancelModal && (
+            {showCancelModal && !(showContingencyModal && contingencyOffer) && (
                 <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/40 p-4 backdrop-blur-sm">
                     <form onSubmit={submitCancel} className="w-full max-w-lg rounded-2xl border border-slate-200 bg-white p-5 shadow-[0_20px_60px_rgba(15,23,42,0.25)]">
                         <h3 className="text-lg font-semibold text-slate-950">Anular venta</h3>
@@ -586,6 +607,46 @@ export default function Show({ sale, paymentConfirmations, return_to }: { sale: 
                         </div>
                     </form>
                 </div>
+            )}
+
+            {contingencyOffer && (
+                <Modal show={showContingencyModal} onClose={() => {
+                    if (!contingencyForm.processing) {
+                        setShowContingencyModal(false);
+                        setShowCancelModal(false);
+                    }
+                }}>
+                    <form onSubmit={submitContingency} className="space-y-4 p-5 sm:p-6">
+                        <h3 className="text-lg font-semibold text-slate-950">Anulación interna de contingencia</h3>
+                        <p className="text-sm font-medium">{sale.display_number} · {formatCurrency(sale.total, country)}</p>
+                        <p className="break-words text-sm text-slate-700">
+                            {contingencyOffer.status === 'rejected' ? 'Rechazo informado' : 'Resultado fiscal incierto'}
+                            {contingencyOffer.code != null && ` · Código ${contingencyOffer.code}`}
+                            {contingencyOffer.message && ` · ${contingencyOffer.message}`}
+                        </p>
+                        <p className="rounded-lg bg-amber-50 p-3 text-sm text-amber-900">
+                            Esta operación revertirá los efectos comerciales de la venta en Blunk. La anulación fiscal de la factura continuará pendiente de resolución. Se registrará una incidencia urgente para su seguimiento.
+                        </p>
+                        <label className="block text-sm font-medium">Motivo
+                            <textarea required minLength={3} maxLength={500} rows={3} value={contingencyForm.data.reason}
+                                onChange={(event) => contingencyForm.setData('reason', event.target.value)}
+                                className="mt-1 w-full rounded-xl border-slate-200" />
+                        </label>
+                        <label className="flex items-start gap-2 text-sm"><input type="checkbox" required checked={contingencyForm.data.confirmed}
+                            onChange={(event) => contingencyForm.setData('confirmed', event.target.checked)} />
+                            Confirmo la reversión comercial con anulación fiscal pendiente.
+                        </label>
+                        {Object.values(contingencyForm.errors).map((error) => <p key={error} role="alert" className="text-sm text-red-700">{error}</p>)}
+                        <div className="flex flex-wrap justify-end gap-2">
+                            <button type="button" disabled={contingencyForm.processing} onClick={() => {
+                                setShowContingencyModal(false);
+                                setShowCancelModal(false);
+                            }} className="rounded-xl border border-slate-300 px-4 py-2 text-sm font-semibold">Volver</button>
+                            <button type="submit" disabled={contingencyForm.processing || !contingencyForm.data.confirmed}
+                                className="rounded-xl bg-red-600 px-4 py-2 text-sm font-semibold text-white disabled:opacity-60">Anular internamente</button>
+                        </div>
+                    </form>
+                </Modal>
             )}
 
             {showTechnicalModal && sale.electronic_document?.technical_response && (

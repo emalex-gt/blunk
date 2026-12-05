@@ -10,6 +10,7 @@ class FelIncident extends Model
     protected $fillable = [
         'business_id',
         'sale_id',
+        'fel_cancellation_request_id',
         'internal_reference',
         'type',
         'severity',
@@ -37,6 +38,11 @@ class FelIncident extends Model
     public function sale(): BelongsTo
     {
         return $this->belongsTo(Sale::class);
+    }
+
+    public function cancellationRequest(): BelongsTo
+    {
+        return $this->belongsTo(FelCancellationRequest::class, 'fel_cancellation_request_id');
     }
 
     public function createdBy(): BelongsTo

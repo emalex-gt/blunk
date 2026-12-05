@@ -85,7 +85,7 @@
 
     @if ($sale->status === 'cancelled')
         <section class="cancelled-badge">
-            VENTA ANULADA
+            {{ $felCancellationLabel ?? 'VENTA ANULADA' }}
         </section>
         <section class="document-box cancelled-info">
             @if ($sale->cancellation_reason)

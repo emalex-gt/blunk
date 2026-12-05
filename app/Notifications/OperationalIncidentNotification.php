@@ -41,6 +41,6 @@ class OperationalIncidentNotification extends Notification
 
     private function isFiscalIncident(): bool
     {
-        return in_array($this->incident->type, ['fel_stale_intents', 'fel_critical_incidents'], true);
+        return in_array($this->incident->type, ['fel_stale_intents', 'fel_critical_incidents', 'fel_cancellations_pending'], true);
     }
 }
