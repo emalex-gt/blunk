@@ -12,6 +12,12 @@ class RouteDeliveryBatchPreSale extends Model
     public function batch(): BelongsTo { return $this->belongsTo(RouteDeliveryBatch::class, 'route_delivery_batch_id'); }
     public function preSale(): BelongsTo { return $this->belongsTo(PreSale::class); }
     public function sale(): BelongsTo { return $this->belongsTo(Sale::class); }
+
+    public function matchesCurrentSale(PreSale $preSale): bool
+    {
+        return (int) $preSale->id === (int) $this->pre_sale_id && $this->sale_id !== null
+            && $preSale->currentCommercialSaleId() === (int) $this->sale_id;
+    }
     public function externalDeliveryReconciliationItem(): \Illuminate\Database\Eloquent\Relations\HasOne { return $this->hasOne(RouteExternalDeliveryReconciliationItem::class); }
     public function deliveryStop(): \Illuminate\Database\Eloquent\Relations\HasOne { return $this->hasOne(RouteDeliveryStop::class); }
     public function operationReturn(): \Illuminate\Database\Eloquent\Relations\HasOne { return $this->hasOne(RouteOperationReturn::class)->where('status', 'completed'); }

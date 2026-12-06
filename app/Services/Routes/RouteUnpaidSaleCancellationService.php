@@ -36,6 +36,10 @@ class RouteUnpaidSaleCancellationService
         $preSale = PreSale::query()->where('business_id', $batch->business_id)->where('branch_id', $batch->branch_id)
             ->whereKey($entry->pre_sale_id)->lockForUpdate()->firstOrFail();
 
+        if ((int) $preSale->converted_sale_id !== (int) $sale->id && $entry->matchesCurrentSale($preSale)) {
+            throw ValidationException::withMessages(['sale' => 'La venta corregida requiere una devolución física confirmada antes de reponer mercancía.']);
+        }
+
         if ($preSale->status !== PreSale::STATUS_CONVERTED || (int) $preSale->converted_sale_id !== (int) $sale->id
             || $sale->status !== 'completed' || $sale->payment_status !== 'unpaid'
             || bccomp((string) $sale->amount_paid, '0', 2) !== 0

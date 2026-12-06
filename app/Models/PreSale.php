@@ -68,6 +68,17 @@ class PreSale extends Model
         return $this->hasMany(PreSaleItem::class);
     }
 
+    public function currentCommercialSaleId(): ?int
+    {
+        $replacement = RouteCommercialCorrection::query()
+            ->where('pre_sale_id', $this->id)
+            ->where('business_id', $this->business_id)
+            ->where('branch_id', $this->branch_id)
+            ->latest('id')->value('replacement_sale_id');
+
+        return $replacement ? (int) $replacement : ($this->converted_sale_id ? (int) $this->converted_sale_id : null);
+    }
+
     public function canEditBeforePreparation(?string $workDayStatus): bool
     {
         return $workDayStatus === 'closed'

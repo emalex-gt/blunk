@@ -102,9 +102,13 @@ class RouteOperationReturnService
 
     private function completeLocked(string $origin, int $sourceId, int $businessId, int $branchId, string $reason, ?string $note, string $key, bool $refundCashConfirmed, User $actor): array
     {
-        $source = $origin === 'external'
-            ? RouteExternalDeliveryReconciliationItem::query()->where('business_id', $businessId)->where('branch_id', $branchId)->whereKey($sourceId)->lockForUpdate()->firstOrFail()
-            : RouteDeliveryStop::query()->where('business_id', $businessId)->where('branch_id', $branchId)->whereKey($sourceId)->lockForUpdate()->firstOrFail();
+        $query = ($origin === 'external' ? RouteExternalDeliveryReconciliationItem::query() : RouteDeliveryStop::query())
+            ->where('business_id', $businessId)->where('branch_id', $branchId)->whereKey($sourceId);
+        $entryId = (clone $query)->firstOrFail(['route_delivery_batch_pre_sale_id'])->route_delivery_batch_pre_sale_id;
+        $entry = RouteDeliveryBatchPreSale::query()->findOrFail($entryId);
+        $batch = $entry->batch()->where('business_id', $businessId)->where('branch_id', $branchId)->lockForUpdate()->firstOrFail();
+        $entry = RouteDeliveryBatchPreSale::query()->where('route_delivery_batch_id', $batch->id)->lockForUpdate()->findOrFail($entryId);
+        $source = $query->where('route_delivery_batch_pre_sale_id', $entry->id)->lockForUpdate()->firstOrFail();
 
         $delivered = $origin === 'external'
             ? $source->delivery_status === 'delivered' && $source->reconciled_at !== null && $source->delivery_tracking_snapshot === 'external'
@@ -113,17 +117,14 @@ class RouteOperationReturnService
             throw ValidationException::withMessages(['delivery' => 'Sólo puede devolverse una operación realmente registrada como entregada.']);
         }
 
-        $entry = RouteDeliveryBatchPreSale::query()->whereKey($source->route_delivery_batch_pre_sale_id)->lockForUpdate()->firstOrFail();
-        $batch = $entry->batch;
-        if (! $batch || (int) $batch->business_id !== $businessId || (int) $batch->branch_id !== $branchId
-            || (int) $entry->sale_id !== (int) $source->sale_id || (int) $entry->pre_sale_id !== (int) $source->pre_sale_id
+        if ((int) $entry->sale_id !== (int) $source->sale_id || (int) $entry->pre_sale_id !== (int) $source->pre_sale_id
             || ! in_array($batch->stock_deduction_timing, ['invoice', 'picking'], true)) {
             throw ValidationException::withMessages(['delivery' => 'La entrega y su venta no tienen un origen consistente.']);
         }
 
         $sale = Sale::query()->where('business_id', $businessId)->where('branch_id', $branchId)->whereKey($entry->sale_id)->lockForUpdate()->firstOrFail();
         $preSale = PreSale::query()->where('business_id', $businessId)->where('branch_id', $branchId)->whereKey($entry->pre_sale_id)->lockForUpdate()->firstOrFail();
-        if ($preSale->status !== PreSale::STATUS_CONVERTED || (int) $preSale->converted_sale_id !== (int) $sale->id
+        if ($preSale->status !== PreSale::STATUS_CONVERTED || ! $entry->matchesCurrentSale($preSale)
             || $sale->status !== 'completed' || bccomp((string) $sale->credit_balance, '0', 2) !== 0
             || $sale->is_credit_sale || $sale->due_date !== null) {
             throw ValidationException::withMessages(['sale' => 'La venta no es elegible para devolución.']);
@@ -181,7 +182,7 @@ class RouteOperationReturnService
             throw ValidationException::withMessages(['fel' => 'La venta tiene un estado fiscal que requiere revisión.']);
         }
 
-        if ($batch->stock_deduction_timing === 'picking') {
+        if ($batch->stock_deduction_timing === 'picking' && (int) $preSale->converted_sale_id === (int) $sale->id) {
             $picked = $this->quantitiesByProduct($preSale->items()->get(), 'stock_deducted_quantity');
             $sold = $this->quantitiesByProduct($sale->items()->get(), 'quantity');
             if ($picked->keys()->sort()->values()->all() !== $sold->keys()->sort()->values()->all()) {

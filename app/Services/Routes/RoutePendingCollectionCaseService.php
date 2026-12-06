@@ -76,39 +76,21 @@ class RoutePendingCollectionCaseService
     {
         return DB::transaction(function () use ($saleId, $actor) {
             abort_unless($actor->is_active && $actor->current_branch_id, 403);
-            $sale = Sale::query()
+            Sale::query()->where('business_id', $actor->business_id)->where('branch_id', $actor->current_branch_id)
+                ->whereKey($saleId)->firstOrFail(['id']);
+            $external = RouteExternalDeliveryReconciliationItem::query()
                 ->where('business_id', $actor->business_id)
                 ->where('branch_id', $actor->current_branch_id)
-                ->whereKey($saleId)
-                ->lockForUpdate()
-                ->firstOrFail();
-            $existing = RoutePendingCollectionCase::query()->where('sale_id', $sale->id)->lockForUpdate()->first();
-            if ($existing) {
-                if ($existing->status !== 'open') {
-                    throw ValidationException::withMessages(['case' => 'La venta ya no tiene un pendiente de cobro operativo abierto.']);
-                }
-
-                return $existing;
-            }
-
-            $external = RouteExternalDeliveryReconciliationItem::query()
-                ->where('business_id', $sale->business_id)
-                ->where('branch_id', $sale->branch_id)
-                ->where('sale_id', $sale->id)
+                ->where('sale_id', $saleId)
                 ->where('delivery_tracking_snapshot', 'external')
                 ->where('collection_responsibility_snapshot', 'delivery_agent')
                 ->where('delivery_status', 'delivered')
                 ->lockForUpdate()
                 ->first();
-            if ($external) {
-                return $this->syncDeliveredOutcome($external, $actor)
-                    ?? throw ValidationException::withMessages(['case' => 'La venta ya no es elegible para seguimiento.']);
-            }
-
-            $stop = RouteDeliveryStop::query()
-                ->where('business_id', $sale->business_id)
-                ->where('branch_id', $sale->branch_id)
-                ->where('sale_id', $sale->id)
+            $source = $external ?? RouteDeliveryStop::query()
+                ->where('business_id', $actor->business_id)
+                ->where('branch_id', $actor->current_branch_id)
+                ->where('sale_id', $saleId)
                 ->where('delivery_tracking_snapshot', 'in_app')
                 ->where('collection_responsibility_snapshot', 'delivery_agent')
                 ->where('status', 'delivered')
@@ -116,12 +98,15 @@ class RoutePendingCollectionCaseService
                 ->lockForUpdate()
                 ->first();
 
-            if (! $stop) {
+            if (! $source) {
                 throw ValidationException::withMessages(['case' => 'La venta no tiene una entrega elegible para seguimiento.']);
             }
+            $case = $this->syncDeliveredOutcome($source, $actor);
+            if (! $case || $case->status !== 'open') {
+                throw ValidationException::withMessages(['case' => 'La venta ya no tiene un pendiente de cobro operativo abierto.']);
+            }
 
-            return $this->syncDeliveredOutcome($stop, $actor)
-                ?? throw ValidationException::withMessages(['case' => 'La venta ya no es elegible para seguimiento.']);
+            return $case;
         });
     }
 

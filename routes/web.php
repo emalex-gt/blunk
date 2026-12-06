@@ -29,6 +29,7 @@ use App\Http\Controllers\RouteExternalDeliveryReconciliationController;
 use App\Http\Controllers\RouteDeliveryRunController;
 use App\Http\Controllers\RouteDeliveryStopController;
 use App\Http\Controllers\RouteOperationReturnController;
+use App\Http\Controllers\RouteCommercialCorrectionController;
 use App\Http\Controllers\RouteDeliveryCollectionReversalController;
 use App\Http\Controllers\RouteCashSettlementController;
 use App\Http\Controllers\RouteCashSettlementVarianceController;
@@ -443,6 +444,11 @@ Route::middleware('auth')->group(function () {
             Route::post('/external-delivery-reconciliation-items/{item}/correct', [RouteExternalDeliveryReconciliationController::class, 'correct'])
                 ->middleware('permission:routes.external_delivery.reconcile.correct')
                 ->name('external-delivery-reconciliation-items.correct');
+            Route::post('/delivery-entries/{entry}/commercial-corrections', [RouteCommercialCorrectionController::class, 'store'])
+                ->name('delivery-entries.commercial-corrections.store');
+            Route::post('/pre-sales/{preSale}/commercial-corrections', [RouteCommercialCorrectionController::class, 'storeForPreSale'])
+                ->middleware(['permission:routes.pre_sales.admin_view', 'permission:routes.pre_sales.edit'])
+                ->name('pre-sales.commercial-corrections.store');
             Route::post('/external-delivery-reconciliation-items/{item}/return', [RouteOperationReturnController::class, 'external'])
                 ->middleware('permission:routes.external_delivery.reconcile.correct')
                 ->name('external-delivery-reconciliation-items.return');

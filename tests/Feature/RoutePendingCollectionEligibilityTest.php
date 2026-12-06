@@ -30,6 +30,7 @@ use App\Services\Routes\RouteCashSettlementEligibility;
 use App\Support\BranchInventory;
 use App\Support\Permissions;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use PHPUnit\Framework\Attributes\TestWith;
 use Tests\TestCase;
 
 class RoutePendingCollectionEligibilityTest extends TestCase
@@ -201,6 +202,31 @@ class RoutePendingCollectionEligibilityTest extends TestCase
         $this->assertDatabaseCount('sale_payments', 1);
         $this->assertDatabaseCount('cash_movements', 0);
         $this->assertDatabaseCount('customer_account_movements', 0);
+    }
+
+    #[TestWith(['external'])]
+    #[TestWith(['in_app'])]
+    public function test_commercial_correction_moves_an_open_delivery_case_to_the_current_sale(string $tracking): void
+    {
+        [, , $item] = $tracking === 'external' ? $this->externalDeliveredUnpaid() : $this->closedInAppDeliveredUnpaid();
+        $actor = User::query()->findOrFail($item->entry->preSale->seller_id);
+        $originalId = $item->sale_id;
+        $case = RoutePendingCollectionCase::query()->where('sale_id', $originalId)->sole();
+        $line = $item->sale->items()->sole();
+        $result = $this->actingAs($actor)->postJson(route('routes.delivery-entries.commercial-corrections.store', $item->entry), [
+            'sale_id' => $originalId, 'reason' => 'Devuelta una unidad', 'idempotency_key' => 'delivery-case-commercial-edit',
+            'items' => [['product_id' => $line->product_id, 'quantity' => 2, 'returned_quantity' => 1]],
+        ])->assertOk()->assertJsonPath('total', '40.00');
+        $replacementId = $result->json('sale_id');
+        $this->assertSame($replacementId, $item->refresh()->sale_id);
+        $this->assertSame($replacementId, $case->refresh()->sale_id);
+        $this->assertSame($originalId, $item->entry->preSale->converted_sale_id);
+        app(RoutePendingCollectionService::class)->collect($case, [
+            'amount' => 40, 'payment_method' => 'transfer', 'reference' => 'TRX-EDIT',
+        ], $actor, 'collect-corrected-delivery-case');
+        $this->assertSame('resolved', $case->refresh()->status);
+        $this->assertDatabaseHas('route_delivery_collections', ['sale_id' => $replacementId, 'amount' => 40]);
+        $this->assertDatabaseMissing('sale_payments', ['sale_id' => $originalId]);
     }
 
     public function test_late_cash_outside_branch_is_held_and_becomes_eligible_for_settlement_without_an_open_cash_session(): void

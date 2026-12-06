@@ -32,6 +32,9 @@ class RoutePostConversionCollectionService
         $batch = RouteDeliveryBatch::query()->findOrFail($entry->route_delivery_batch_id);
         $businessId = (int) $batch->business_id;
         $branchId = (int) $batch->branch_id;
+        abort_unless((int) $actor->business_id === $businessId && (int) $actor->current_branch_id === $branchId && $actor->is_active, 403);
+        abort_unless((int) BranchInventory::activeBranch($businessId)->id === $branchId, 403);
+        $policy = null;
 
         return app(IdempotencyService::class)->run(
             $businessId, $branchId, $actor->id, 'route_post_conversion_collection_capture', $idempotencyKey,
@@ -42,25 +45,21 @@ class RoutePostConversionCollectionService
                 'collected_by' => $data['collected_by'] ?? $actor->id,
                 'override_reason' => $data['override_reason'] ?? null,
             ],
-            function () use ($entry, $data, $actor, $businessId, $branchId, $idempotencyKey): array {
-                return DB::transaction(function () use ($entry, $data, $actor, $businessId, $branchId, $idempotencyKey): array {
-                    abort_unless((int) $actor->business_id === $businessId && (int) $actor->current_branch_id === $branchId && $actor->is_active, 403);
-                    abort_unless((int) BranchInventory::activeBranch($businessId)->id === $branchId, 403);
-
-                    $policy = $this->branchCollectionSettings->lockValidatedPolicyForExecution($businessId, $branchId);
+            function () use ($entry, $data, $actor, $businessId, $branchId, $idempotencyKey, &$policy): array {
+                return DB::transaction(function () use ($entry, $data, $actor, $businessId, $branchId, $idempotencyKey, $policy): array {
                     if (! $policy) {
                         throw ValidationException::withMessages(['route_collection_policy_unavailable' => 'La política de cobro vigente de la sucursal no está disponible.']);
                     }
 
-                    $lockedEntry = RouteDeliveryBatchPreSale::query()->whereKey($entry->id)->lockForUpdate()->firstOrFail();
-                    $batch = RouteDeliveryBatch::query()->whereKey($lockedEntry->route_delivery_batch_id)->where('business_id', $businessId)->where('branch_id', $branchId)->lockForUpdate()->firstOrFail();
+                    $batch = RouteDeliveryBatch::query()->whereKey($entry->route_delivery_batch_id)->where('business_id', $businessId)->where('branch_id', $branchId)->lockForUpdate()->firstOrFail();
+                    $lockedEntry = RouteDeliveryBatchPreSale::query()->where('route_delivery_batch_id', $batch->id)->whereKey($entry->id)->lockForUpdate()->firstOrFail();
                     if ($batch->collection_workflow_mode_snapshot !== RouteBranchCollectionSettingsService::WORKFLOW_PER_ORDER_COLLECTION || $batch->collection_responsibility_snapshot !== 'pre_seller') {
                         throw ValidationException::withMessages(['collection' => 'La venta no pertenece a un cobro posterior del preventista.']);
                     }
 
                     $preSale = PreSale::query()->whereKey($lockedEntry->pre_sale_id)->where('business_id', $businessId)->where('branch_id', $branchId)->lockForUpdate()->firstOrFail();
                     $sale = Sale::query()->whereKey($lockedEntry->sale_id)->where('business_id', $businessId)->where('branch_id', $branchId)->lockForUpdate()->firstOrFail();
-                    if ((int) $preSale->converted_sale_id !== (int) $sale->id) {
+                    if (! $lockedEntry->matchesCurrentSale($preSale)) {
                         throw ValidationException::withMessages(['collection' => 'La trazabilidad entre preventa y venta es inconsistente.']);
                     }
                     if ($sale->payment_status !== 'unpaid' || (string) $sale->amount_paid !== '0.00' || (string) $sale->credit_balance !== '0.00' || (bool) $sale->is_credit_sale || $sale->status === 'cancelled') {
@@ -117,6 +116,10 @@ class RoutePostConversionCollectionService
                 });
             },
             'route_post_conversion_collection',
+            beforeClaim: function () use ($businessId, $branchId, &$policy): void {
+                // Acquire the policy's branch lock before the idempotency claim takes its FK locks.
+                $policy = $this->branchCollectionSettings->lockValidatedPolicyForExecution($businessId, $branchId);
+            },
         );
     }
 }

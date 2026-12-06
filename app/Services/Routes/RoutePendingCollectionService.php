@@ -52,12 +52,12 @@ class RoutePendingCollectionService
                 ];
 
                 return DB::transaction(function () use ($case, $payload, $actor) {
+                    $source = $this->lockedDeliveredSource($case);
                     $lockedCase = RoutePendingCollectionCase::query()->whereKey($case->id)->lockForUpdate()->firstOrFail();
                     $this->assertActorScope($lockedCase, $actor);
-                    if ($lockedCase->status !== 'open') {
+                    if ($lockedCase->status !== 'open' || (int) $lockedCase->sale_id !== (int) $source->sale_id) {
                         throw ValidationException::withMessages(['case' => 'El pendiente ya no está abierto para cobro.']);
                     }
-                    $source = $this->lockedDeliveredSource($lockedCase);
                     $collection = $this->collections->capturePostDeliveryFull($source, $payload, $actor);
                     $resolved = $this->cases->resolveFromCollection($lockedCase, $collection, $actor);
 
@@ -80,7 +80,6 @@ class RoutePendingCollectionService
                 ->where('business_id', $actor->business_id)
                 ->where('branch_id', $actor->current_branch_id)
                 ->where('sale_id', $saleId)
-                ->lockForUpdate()
                 ->first();
             $case ??= $this->cases->ensureForEligibleCandidate($saleId, $actor);
 

@@ -169,6 +169,12 @@ class ReportController extends Controller
         $summary = [];
         if (Permissions::userHas($request->user(), Permissions::REPORTS_SALES_SUMMARY_VIEW)) {
             $summaryBase = clone $query;
+            if ($status === 'all') {
+                // The history keeps both receipts. Only the replacement contributes to combined totals.
+                $summaryBase->whereNotExists(fn ($corrections) => $corrections->selectRaw('1')
+                    ->from('route_commercial_corrections')
+                    ->whereColumn('route_commercial_corrections.superseded_sale_id', 'sales.id'));
+            }
             $totalSales = (int) (clone $summaryBase)->count();
             $totalSold = (float) (clone $summaryBase)->sum('sales.total');
             $invoiceCount = (int) (clone $summaryBase)->where('sales.document_type', 'invoice')->count();

@@ -31,6 +31,7 @@ use App\Services\Fel\Providers\Digifact\DigifactInvoiceService;
 use App\Services\Routes\RoutePreSaleFelEligibilityService;
 use App\Services\Routes\RoutePreSaleInvoiceService;
 use App\Support\BranchInventory;
+use App\Support\AccountsReceivable;
 use App\Support\Permissions;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Inertia\Testing\AssertableInertia as Assert;
@@ -550,6 +551,80 @@ class RoutePreSaleInvoiceTest extends TestCase
         $this->assertSame(0, CustomerAccountMovement::query()->where('business_id', $business->id)->where('type', 'payment')->count());
         $this->assertSame(0, Sale::query()->find($sale->id)->payments()->count());
         $this->assertDatabaseCount('cash_movements', 0);
+    }
+
+    public function test_commercial_correction_moves_only_stock_differences_and_replaces_the_unpaid_receivable(): void
+    {
+        [$business, $admin, $branch] = $this->tenant(enableCreditSales: true);
+        $product = $this->product($business, $branch, stock: 10, price: 75);
+        $extra = $product->replicate()->fill(['code' => 'EXTRA-'.uniqid(), 'sale_price' => 20]);
+        $extra->save();
+        ProductBranchStock::query()->create(['business_id' => $business->id, 'branch_id' => $branch->id, 'product_id' => $extra->id, 'stock' => 10]);
+        $preSale = $this->pickedPreSale($business, $branch, $admin, $product, quantity: 2, pickedQuantity: 2);
+        $this->openCashRegister($business, $branch, $admin);
+        $this->actingAs($admin)->post(route('routes.pre-sales.invoice', $preSale), $this->invoicePayload('receipt', 'credit'))
+            ->assertSessionHasNoErrors();
+        $original = $preSale->refresh()->convertedSale;
+        $historicalUnitCost = $original->items()->sole()->unit_cost;
+        $product->update(['cost_price' => 30]);
+        $url = route('routes.pre-sales.commercial-corrections.store', $preSale);
+        $payload = ['sale_id' => $original->id, 'reason' => 'Ajuste físico de la entrega', 'items' => [
+            ['product_id' => $product->id, 'quantity' => 1, 'returned_quantity' => 1],
+            ['product_id' => $extra->id, 'quantity' => 2, 'additional_origin' => 'branch_stock'],
+        ]];
+        $stockCount = StockMovement::query()->count();
+        $this->postJson($url, [...$payload, 'idempotency_key' => 'credit-correction-unconfirmed', 'items' => [
+            ['product_id' => $product->id, 'quantity' => 1],
+        ]])->assertUnprocessable()->assertJsonValidationErrors('items');
+        $this->postJson($url, [...$payload, 'idempotency_key' => 'credit-correction-stock-failure', 'items' => [
+            $payload['items'][0], ['product_id' => $extra->id, 'quantity' => 50, 'additional_origin' => 'branch_stock'],
+        ]])->assertUnprocessable()->assertJsonValidationErrors('items');
+        $account = AccountsReceivable::accountFor($preSale->customer);
+        $account->update(['credit_limit' => 100]);
+        $this->postJson($url, [...$payload, 'idempotency_key' => 'credit-correction-limit-failure'])
+            ->assertUnprocessable()->assertJsonValidationErrors('payment_condition');
+        $this->assertSame('150.00', $account->refresh()->current_balance);
+        $this->assertSame('completed', $original->refresh()->status);
+        $this->assertSame($stockCount, StockMovement::query()->count());
+        $this->assertSame(1, CustomerAccountMovement::query()->where('customer_id', $preSale->customer_id)->count());
+
+        $account->update(['credit_limit' => null]);
+        $result = $this->postJson($url, [...$payload, 'idempotency_key' => 'credit-correction-first'])
+            ->assertOk()->assertJsonPath('total', '115.00');
+        $replacement = Sale::findOrFail($result->json('sale_id'));
+        $this->assertSame('115.00', $account->refresh()->current_balance);
+        $this->assertDatabaseHas('customer_account_movements', ['sale_id' => $original->id, 'type' => 'cancellation', 'amount' => 150]);
+        $this->assertDatabaseHas('customer_account_movements', ['sale_id' => $replacement->id, 'type' => 'charge', 'amount' => 115]);
+        $this->assertDatabaseHas('product_branch_stocks', ['product_id' => $product->id, 'branch_id' => $branch->id, 'stock' => 9]);
+        $this->assertDatabaseHas('product_branch_stocks', ['product_id' => $extra->id, 'branch_id' => $branch->id, 'stock' => 8]);
+
+        $next = $this->postJson($url, [
+            ...$payload, 'sale_id' => $replacement->id, 'idempotency_key' => 'credit-correction-second',
+            'items' => [
+                ['product_id' => $product->id, 'quantity' => 2, 'additional_origin' => 'branch_stock'],
+                ['product_id' => $extra->id, 'quantity' => 0, 'returned_quantity' => 2],
+            ],
+        ])->assertOk()->assertJsonPath('total', '150.00');
+        $current = Sale::findOrFail($next->json('sale_id'));
+        $this->assertSame($current->id, $preSale->currentCommercialSaleId());
+        $this->assertSame($original->id, $preSale->refresh()->converted_sale_id);
+        $this->assertSame('150.00', $account->refresh()->current_balance);
+        $this->assertSame([$historicalUnitCost, '30.00'], $current->items()->orderBy('id')->pluck('unit_cost')->all());
+        $this->assertSame(150.0, (float) Sale::query()->where('business_id', $business->id)->where('status', 'completed')->sum('total'));
+        TenantModule::query()->updateOrCreate(['business_id' => $business->id, 'module' => 'reports'], ['is_enabled' => true, 'enabled_at' => now()]);
+        $this->get(route('reports.sales', ['status' => 'all']))->assertInertia(fn (Assert $page) => $page
+            ->where('summary.0.value', 1)->where('summary.1.value', 150));
+        $this->get(route('reports.top-products'))->assertInertia(fn (Assert $page) => $page
+            ->where('rows.total', 1)->where('rows.data.0.quantity', '2')
+            ->where('rows.data.0.total', 150)->where('rows.data.0.cost', 70));
+        $this->assertDatabaseHas('product_branch_stocks', ['product_id' => $extra->id, 'branch_id' => $branch->id, 'stock' => 10]);
+        $this->assertSame($stockCount + 4, StockMovement::query()->count());
+        $this->assertDatabaseCount('cash_movements', 0);
+
+        AccountsReceivable::recordPayment($preSale->customer, $branch->id, 10, 'transfer', null, null, $admin);
+        $this->postJson($url, [...$payload, 'sale_id' => $current->id, 'idempotency_key' => 'credit-correction-after-payment'])
+            ->assertUnprocessable()->assertJsonValidationErrors('sale_id');
+        $this->assertSame('140.00', $account->refresh()->current_balance);
     }
 
     public function test_same_idempotency_key_replays_and_a_different_payload_conflicts_without_second_sale(): void
