@@ -280,11 +280,19 @@ class PriceLists
         }
     }
 
-    public static function priceForProduct(Product $product, ?int $priceTypeId, ?int $branchId = null): array
+    public static function priceForProduct(Product $product, ?int $priceTypeId, ?int $branchId = null, bool $readOnly = false): array
     {
         $businessId = (int) $product->business_id;
-        $default = self::default($businessId);
-        $priceTypeId = $priceTypeId ?: $default->id;
+        if ($readOnly && ! $priceTypeId) {
+            $priceTypeId = PriceType::query()->where('business_id', $businessId)->where('is_active', true)
+                ->orderByDesc('is_default')->orderBy('id')->value('id');
+            if (! $priceTypeId) {
+                return ['price_type_id' => null, 'price' => round((float) $product->sale_price, 2), 'used_fallback' => true];
+            }
+        } elseif (! $readOnly) {
+            $default = self::default($businessId);
+            $priceTypeId = $priceTypeId ?: $default->id;
+        }
         $usedFallback = false;
 
         $priceType = PriceType::query()

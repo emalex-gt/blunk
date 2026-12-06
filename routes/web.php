@@ -446,6 +446,12 @@ Route::middleware('auth')->group(function () {
                 ->name('external-delivery-reconciliation-items.correct');
             Route::post('/delivery-entries/{entry}/commercial-corrections', [RouteCommercialCorrectionController::class, 'store'])
                 ->name('delivery-entries.commercial-corrections.store');
+            Route::get('/delivery-entries/{entry}/commercial-corrections', [RouteCommercialCorrectionController::class, 'show'])
+                ->name('delivery-entries.commercial-corrections.show');
+            Route::post('/delivery-entries/{entry}/commercial-corrections/preview', [RouteCommercialCorrectionController::class, 'preview'])
+                ->name('delivery-entries.commercial-corrections.preview');
+            Route::get('/delivery-entries/{entry}/commercial-corrections/products', [RouteCommercialCorrectionController::class, 'products'])
+                ->name('delivery-entries.commercial-corrections.products');
             Route::post('/pre-sales/{preSale}/commercial-corrections', [RouteCommercialCorrectionController::class, 'storeForPreSale'])
                 ->middleware(['permission:routes.pre_sales.admin_view', 'permission:routes.pre_sales.edit'])
                 ->name('pre-sales.commercial-corrections.store');

@@ -229,6 +229,20 @@ class RoutePendingCollectionEligibilityTest extends TestCase
         $this->assertDatabaseMissing('sale_payments', ['sale_id' => $originalId]);
     }
 
+    public function test_delivery_stop_exposes_the_commercial_editor_only_to_an_authorized_operator(): void
+    {
+        [, , $stop] = $this->closedInAppDeliveredUnpaid();
+        $this->withoutVite();
+        $operator = $stop->entry->preSale->seller;
+        $deliverer = User::query()->findOrFail($stop->run->delivery_user_id);
+        $detail = route('routes.delivery-stops.show', $stop);
+        $editor = route('routes.delivery-entries.commercial-corrections.show', ['entry' => $stop->entry->id, 'from' => 'stop']);
+        $this->actingAs($deliverer)->get($detail)->assertInertia(fn ($page) => $page->where('commercial_entry_id', null));
+        $this->get($editor)->assertForbidden();
+        $this->actingAs($operator)->get($detail)->assertInertia(fn ($page) => $page->where('commercial_entry_id', $stop->entry->id));
+        $this->get($editor)->assertInertia(fn ($page) => $page->where('editor.back_url', $detail));
+    }
+
     public function test_late_cash_outside_branch_is_held_and_becomes_eligible_for_settlement_without_an_open_cash_session(): void
     {
         [$business, $branch, $item] = $this->externalDeliveredUnpaid();

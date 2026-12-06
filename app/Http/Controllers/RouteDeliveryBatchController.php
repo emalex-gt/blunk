@@ -62,6 +62,8 @@ class RouteDeliveryBatchController extends Controller
                 ? User::query()->where('business_id', $batch->business_id)->where('current_branch_id', $batch->branch_id)->where('is_active', true)->orderBy('name')->get(['id', 'name'])
                 : [],
             'current_user_id' => request()->user()->id,
+            'can_review_commercial' => app(\App\Services\Routes\RouteCommercialCorrectionService::class)->canAccess($batch, request()->user()),
+            'from_global' => request()->query('from') === 'global',
             'batch' => [...$this->payload($batch), 'pre_sales' => $batch->preSales->map(function ($entry) use ($eligibility, $returnEligibility, $batch) {
                 $context = $eligibility->forEntry($entry);
                 $collectionResponsibility = $context['responsibility'] ?? 'review_required';

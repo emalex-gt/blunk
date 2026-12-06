@@ -126,6 +126,45 @@ class RoutePostConversionCollectionEndToEndTest extends TestCase
         return [$business, $branch, $admin, $seller, $preSale, $entry];
     }
 
+    public function test_commercial_editor_quotes_on_the_server_and_refreshes_the_current_sale(): void
+    {
+        [, , $admin, $seller, , $entry] = $this->correctionEntry();
+        $this->withoutVite();
+        $edit = route('routes.delivery-entries.commercial-corrections.show', $entry);
+        $preview = route('routes.delivery-entries.commercial-corrections.preview', $entry);
+        $store = route('routes.delivery-entries.commercial-corrections.store', $entry);
+        $payload = $this->correctionPayload($entry, 'commercial-editor-confirm');
+        $this->actingAs($seller)->get($edit)->assertForbidden();
+        $this->actingAs($admin)->get($edit)
+            ->assertInertia(fn ($page) => $page->component('Routes/CommercialCorrection')
+                ->where('editor.sale.id', $entry->sale_id)->where('editor.block_reason', null));
+        $this->get(route('routes.global-operations.index'))
+            ->assertInertia(fn ($page) => $page->where('commercial_batches.0.id', $entry->route_delivery_batch_id));
+        $this->get(route('routes.delivery-batches.show', $entry->route_delivery_batch_id))
+            ->assertInertia(fn ($page) => $page->where('can_review_commercial', true)->where('batch.pre_sales.0.id', $entry->id));
+        $product = $entry->sale->items()->sole()->product;
+        $this->getJson(route('routes.delivery-entries.commercial-corrections.products', ['entry' => $entry->id, 'q' => $product->code]))
+            ->assertOk()->assertJsonPath('0.id', $product->id);
+        $quote = $this->postJson($preview, $payload)->assertOk()
+            ->assertJsonPath('total', '123.47')->assertJsonPath('changes.0.returned', '1.0000');
+        $this->assertDatabaseCount('route_commercial_corrections', 0);
+        $increment = [...$payload, 'items' => [['product_id' => $product->id, 'quantity' => 3, 'additional_origin' => 'branch_stock']]];
+        $incrementQuote = $this->postJson($preview, $increment)->assertOk()
+            ->assertJsonPath('total', '370.41')->assertJsonPath('changes.0.added', '1.0000');
+        $product->update(['sale_price' => 145]);
+        $this->postJson($store, [...$increment, 'quote' => $incrementQuote->json('quote')])
+            ->assertUnprocessable()->assertJsonValidationErrors('quote');
+        $payload['idempotency_key'] = 'commercial-editor-valid-confirm';
+        $payload['quote'] = $quote->json('quote');
+        $saved = $this->postJson($store, $payload)->assertOk();
+        $this->postJson($store, $payload)->assertOk()->assertJsonPath('sale_id', $saved->json('sale_id'));
+        $this->get($edit)->assertInertia(fn ($page) => $page
+            ->where('editor.sale.id', $saved->json('sale_id'))->where('editor.history.0.id', $entry->sale_id));
+        $collection = app(RoutePostConversionCollectionService::class)->collect($entry, ['payment_method' => 'cash'], $seller, 'commercial-editor-collection');
+        $this->assertDatabaseHas('route_post_conversion_collections', ['id' => $collection->resultId, 'sale_id' => $saved->json('sale_id')]);
+        $this->get($edit)->assertInertia(fn ($page) => $page->where('editor.block_reason', 'La operación conserva cobros, abonos o movimientos de caja vinculados.'));
+    }
+
     private function correctionPayload(RouteDeliveryBatchPreSale $entry, string $key): array
     {
         return [

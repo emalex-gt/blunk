@@ -42,12 +42,13 @@ type Result = {
 
 type ResultRow = { work_day_id?: number; seller_id?: number; seller_name?: string | null; reason_code?: string; message?: string };
 
-export default function Index({ preparation_preview, can_edit_closed_pre_sales, sales_preview, stock_deduction_timing, fel_enabled }: {
+export default function Index({ preparation_preview, can_edit_closed_pre_sales, sales_preview, stock_deduction_timing, fel_enabled, commercial_batches }: {
     preparation_preview: Preview;
     can_edit_closed_pre_sales: boolean;
     sales_preview: Preview;
     stock_deduction_timing: 'picking' | 'invoice';
     fel_enabled: boolean;
+    commercial_batches: { id: number; date: string | null }[];
 }) {
     const [confirming, setConfirming] = useState<'prepare' | 'sales' | null>(null);
     const [processing, setProcessing] = useState<'prepare' | 'sales' | null>(null);
@@ -136,7 +137,17 @@ export default function Index({ preparation_preview, can_edit_closed_pre_sales, 
 
             <section className="rounded-lg border border-slate-200 bg-white p-5 text-sm shadow-sm"><p><strong>Inventario:</strong> {stock_deduction_timing === 'picking' ? 'El inventario ya fue descontado durante preparación.' : 'Se descontará al generar las ventas.'}</p><p className="mt-1"><strong>Facturación electrónica:</strong> {fel_enabled ? 'según la configuración existente.' : 'desactivada.'}</p></section>
             {flash.global_preparation_result && <ResultPanel title="PREPARACIÓN COMPLETADA" processedLabel="Pedidos procesados" result={flash.global_preparation_result} links={batchIds.length ? <div className="mt-3 flex flex-wrap gap-2"><a className="rounded border px-3 py-2" href={documentUrl('consolidated')}>Consolidado</a><a className="rounded border px-3 py-2" href={documentUrl('products')}>Resumen de productos</a><a className="rounded border px-3 py-2" href={documentUrl('receipts')}>Recibos</a></div> : null} />}
-            {flash.global_sales_result && <ResultPanel title="GENERACIÓN DE VENTAS COMPLETADA" processedLabel="Ventas procesadas" result={flash.global_sales_result} />}
+            {flash.global_sales_result && <ResultPanel title="GENERACIÓN DE VENTAS COMPLETADA" processedLabel="Ventas procesadas" result={flash.global_sales_result}
+                links={<div className="mt-3 flex flex-wrap gap-2">{flash.global_sales_result.processed.map(row => <Link key={row.batch_id}
+                    className="rounded border px-3 py-2" href={route('routes.delivery-batches.show', { batch: row.batch_id, from: 'global' })}>Ver lote #{row.batch_id}</Link>)}</div>} />}
+            {commercial_batches.length > 0 && <section className="rounded-lg border border-slate-200 bg-white p-5 shadow-sm">
+                <h2 className="font-semibold text-slate-950">Liquidación comercial de entregas</h2>
+                <ul className="mt-2 flex flex-wrap gap-2 text-sm">
+                    {commercial_batches.map(batch => <li key={batch.id}><Link className="inline-block rounded border px-3 py-2 font-semibold text-orange-700"
+                        href={route('routes.delivery-batches.show', { batch: batch.id, from: 'global' })}>Lote #{batch.id}{batch.date && ` · ${new Date(batch.date).toLocaleDateString()}`}</Link></li>)}
+                </ul>
+                <Link className="mt-3 inline-block text-sm font-semibold text-orange-700" href={route('routes.delivery-batches.index')}>Todos los lotes</Link>
+            </section>}
 
             {confirming && <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/40 p-4"><section role="dialog" aria-modal="true" className="w-full max-w-lg rounded-xl bg-white p-6 shadow-xl"><h2 className="text-lg font-semibold">{confirming === 'prepare' ? 'Preparar todo' : 'Generar ventas'}</h2><p className="mt-2 text-sm text-slate-600">{activePreview.summary.sellers} vendedores · {activePreview.summary.work_days} jornadas · {activePreview.summary.pre_sales} pedidos.</p><p className="mt-1 text-sm text-slate-600">{readyCount} listos para {operationName} · {notReadyCount} no listos para {operationName}.</p>{activePreview.blocked.length > 0 && <ul className="mt-3 list-disc space-y-1 pl-5 text-sm text-slate-600">{activePreview.blocked.map(row => <li key={`${row.work_day_id}-${row.pre_sale_id}`}>{blockReason(row.reason_code)}</li>)}</ul>}<p className="mt-3 text-sm text-slate-600">{confirming === 'sales' && (stock_deduction_timing === 'picking' ? 'El inventario ya fue descontado durante preparación. ' : 'El inventario se descontará al generar las ventas. ')}Facturación electrónica: {fel_enabled ? 'según configuración existente.' : 'desactivada.'}</p><div className="mt-5 flex justify-end gap-2"><button disabled={processing !== null} onClick={() => setConfirming(null)} className="rounded-lg border px-3 py-2 text-sm font-semibold disabled:cursor-not-allowed disabled:opacity-50">Cancelar</button><button disabled={processing !== null} onClick={() => submit(confirming)} className="rounded-lg bg-orange-600 px-3 py-2 text-sm font-semibold text-white disabled:cursor-not-allowed disabled:bg-orange-300">{processing ? 'Procesando...' : 'Confirmar'}</button></div></section></div>}
         </main></AuthenticatedLayout>;

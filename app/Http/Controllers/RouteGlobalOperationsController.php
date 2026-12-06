@@ -3,6 +3,8 @@
 namespace App\Http\Controllers;
 
 use App\Models\TenantSetting;
+use App\Models\RouteDeliveryBatch;
+use App\Services\Routes\RouteCommercialCorrectionService;
 use App\Services\Routes\RouteGlobalOperationsService;
 use App\Services\Routes\RouteGlobalPreparationDocuments;
 use App\Support\BranchInventory;
@@ -18,8 +20,14 @@ class RouteGlobalOperationsController extends Controller
     public function index(Request $request, RouteGlobalOperationsService $operations): Response
     {
         [$businessId, $branchId] = $this->scope($request);
+        $corrections = app(RouteCommercialCorrectionService::class);
 
         return Inertia::render('Routes/GlobalOperations/Index', [
+            'commercial_batches' => fn () => RouteDeliveryBatch::query()->where('business_id', $businessId)->where('branch_id', $branchId)
+                ->whereHas('preSales', fn ($query) => $query->whereNotNull('sale_id'))
+                ->latest('id')->limit(12)->get(['id', 'business_id', 'branch_id', 'delivery_tracking_snapshot', 'delivered_at'])
+                ->filter(fn (RouteDeliveryBatch $batch) => $corrections->canAccess($batch, $request->user()))
+                ->map(fn (RouteDeliveryBatch $batch) => ['id' => $batch->id, 'date' => $batch->delivered_at?->toIso8601String()])->values(),
             'preparation_preview' => $operations->preparationPreview($businessId, $branchId),
             'can_edit_closed_pre_sales' => Permissions::userHas($request->user(), Permissions::ROUTES_PRE_SALES_EDIT),
             'sales_preview' => $operations->salesPreview($businessId, $branchId),
