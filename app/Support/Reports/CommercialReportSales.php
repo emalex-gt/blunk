@@ -30,10 +30,31 @@ final class CommercialReportSales
             ->whereNotExists(fn ($prior) => $prior->selectRaw('1')->from('route_commercial_corrections as prior')
                 ->whereColumn('prior.superseded_sale_id', 'sales.id'))
             ->whereRaw("$recognized >= ? and $recognized < ?", [$range->start, $range->endExclusive()])
-            ->select('sales.id', 'sales.business_number', 'sales.customer_name', 'sales.total', 'sales.is_credit_sale')
+            ->select('sales.id', 'sales.business_number', 'sales.customer_id', 'sales.customer_name',
+                'sales.customer_doc_number', 'sales.electronic_document_id', 'sales.total', 'sales.is_credit_sale')
             ->selectRaw("$recognized as recognized_at");
 
         return DB::query()->fromSub($sales, 'commercial_sales');
+    }
+
+    public static function customerTotals(Builder $sales, array $dimensions): Builder
+    {
+        return $sales->addSelect($dimensions)->groupBy(array_values($dimensions))
+            ->selectRaw('count(*) as sales_count, sum(total) as total');
+    }
+
+    public static function withDocument(Builder $sales, int $businessId): Builder
+    {
+        return $sales->leftJoin('electronic_documents as fiscal', fn ($join) => $join
+            ->on('fiscal.id', '=', 'commercial_sales.electronic_document_id')
+            ->on('fiscal.sale_id', '=', 'commercial_sales.id')
+            ->where('fiscal.business_id', $businessId)->where('fiscal.status', 'certified'));
+    }
+
+    public static function filterCurrency(Builder $sales, string $currency, string $businessCurrency): Builder
+    {
+        return $sales->whereRaw("coalesce(nullif(upper(btrim(fiscal.request_payload#>>'{Header,Currency}')), ''), ?) = ?",
+            [$businessCurrency, $currency]);
     }
 
     public static function paymentComponents(BranchReportScope $scope, Builder $sales): Builder

@@ -3,7 +3,10 @@ import { formatCurrency } from '@/utils/currency';
 import { reportDateErrors } from '@/lib/reportDateRange';
 import { Head, Link, router, usePage } from '@inertiajs/react';
 import { ReactNode } from 'react';
-import { FormEvent, useEffect, useMemo, useState } from 'react';
+import { FormEvent, lazy, Suspense, useEffect, useMemo, useState } from 'react';
+import type { ReportChart } from './ReportCharts';
+
+const ReportCharts = lazy(() => import('./ReportCharts'));
 
 type Column = {
     key: string;
@@ -61,6 +64,7 @@ type Props = {
     summary?: SummaryItem[];
     filters?: Record<string, string | number | null>;
     reportFields?: Record<string, { label: string; type?: 'number'; options?: Record<string, string> }> | null;
+    chart?: ReportChart | null;
     categories?: Option[];
     customers?: Option[];
     sellers?: Option[];
@@ -125,6 +129,7 @@ export default function GenericReport({
     summary = [],
     filters = {},
     reportFields = null,
+    chart = null,
     categories = [],
     customers = [],
     sellers = [],
@@ -450,6 +455,7 @@ export default function GenericReport({
                         </div>
                     )}
 
+                    {chart && <Suspense fallback={null}><ReportCharts chart={chart} /></Suspense>}
                     <section className="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-sm">
                         <div className="overflow-x-auto">
                             <table className="min-w-full text-sm">

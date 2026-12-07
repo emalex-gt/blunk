@@ -29,6 +29,9 @@ use App\Support\Permissions;
 use App\Support\PriceLists;
 use App\Support\ProductPurchaseCostHistory;
 use App\Support\Reports\BranchReportScope;
+use App\Support\Reports\CommercialReportSales;
+use App\Support\Reports\ParetoReport;
+use App\Support\Reports\ProductSalesAnalysis;
 use App\Support\Reports\DailyActivityReport;
 use App\Support\Reports\SalesProfitReport;
 use App\Support\Reports\ReportDateRange;
@@ -68,6 +71,7 @@ class ReportController extends Controller
         'warehouse-money' => ['method' => 'warehouseMoney', 'permission' => Permissions::REPORTS_WAREHOUSE_MONEY_VIEW, 'title' => 'Dinero en bodega'],
         'sales-by-seller' => ['method' => 'salesBySeller', 'permission' => Permissions::REPORTS_SALES_BY_SELLER_VIEW, 'title' => 'Ventas por vendedor'],
         'sales-by-date' => ['method' => 'salesByDate', 'permission' => Permissions::REPORTS_SALES_BY_DATE_VIEW, 'title' => 'Ventas por fecha'],
+        'pareto' => ['method' => 'pareto', 'permission' => Permissions::REPORTS_SALES_BY_CUSTOMER_VIEW, 'title' => 'Pareto (80-20)'],
         'sales-by-customer' => ['method' => 'salesByCustomer', 'permission' => Permissions::REPORTS_SALES_BY_CUSTOMER_VIEW, 'title' => 'Ventas por cliente'],
         'sales-detailed' => ['method' => 'salesDetailed', 'permission' => Permissions::REPORTS_SALES_DETAILED_VIEW, 'title' => 'Ventas detalladas'],
         'products-sold-detailed' => ['method' => 'productsSoldDetailed', 'permission' => Permissions::REPORTS_PRODUCTS_SOLD_DETAILED_VIEW, 'title' => 'Productos vendidos detallado'],
@@ -1733,19 +1737,10 @@ class ReportController extends Controller
             $totalSales = (int) (clone $filteredBase)->count();
             $totalSold = (float) (clone $filteredBase)->sum('total');
         } else {
-            $rows = DB::table('sales')
-                ->where('business_id', $businessId)
-                ->where('branch_id', $scope->branch->id)
-                ->whereBetween('created_at', [$range->start, $range->end])
-                ->where(fn ($query) => $query->where('status', 'completed')->orWhereNull('status'))
-                ->select([
-                    'customer_name as customer',
-                    'customer_doc_number as nit',
-                    DB::raw('COUNT(*) as sales_count'),
-                    DB::raw('SUM(total) as total'),
-                ])
-                ->groupBy('customer_id', 'customer_name', 'customer_doc_number')
-                ->orderByDesc(DB::raw('SUM(total)'))
+            $rows = CommercialReportSales::customerTotals((clone $base)->toBase()
+                ->select('customer_name as customer', 'customer_doc_number as nit'),
+                ['customer_id', 'customer_name', 'customer_doc_number'])
+                ->orderByDesc('total')
                 ->paginate($this->reportPerPage($request))
                 ->withQueryString();
             $columns = [['key' => 'customer', 'label' => 'Cliente'], ['key' => 'nit', 'label' => 'NIT'], ['key' => 'sales_count', 'label' => 'Cantidad de ventas', 'type' => 'number'], ['key' => 'total', 'label' => 'Total vendido', 'type' => 'money']];
@@ -1793,51 +1788,158 @@ class ReportController extends Controller
         ]);
     }
 
+    public function pareto(Request $request): Response
+    {
+        $business = Business::query()->findOrFail(currentBusinessId());
+        [$scope, $branches] = BranchReportScope::selected($request, $business->id);
+        $range = ReportDateRange::forReport($request, $business);
+        [$sales, $currency, $currencies] = $this->analysisSales($request, $business, $scope, $range);
+        $report = new ParetoReport($sales, $business->id);
+        $cohorts = $report->cohorts();
+        $statistics = (clone $cohorts)->groupBy('cohort')->selectRaw('cohort, sum(total) as total, min(total) as minimum,
+            count(distinct customer_id) as customers')->get()->keyBy('cohort');
+        $identified = $statistics->get('identified');
+        $count = (int) ($identified->customers ?? 0);
+        $base = (string) ($identified->total ?? '0');
+        $valid = bccomp($base, '0', 2) > 0 && bccomp((string) $identified->minimum, '0', 2) >= 0;
+        $topSize = intdiv($count + 4, 5);
+        $ranking = $report->ranking($cohorts);
+        $metrics = (clone $ranking)->selectRaw('coalesce(sum(total) filter (where position <= ?), 0) as top_total,
+            min(position) filter (where cumulative * 5 >= cast(? as numeric) * 4) as threshold', [$topSize, $base])->first();
+        $canOpenCustomer = module_enabled('customers', $business->id)
+            && Permissions::userHas($request->user(), Permissions::CUSTOMERS_VIEW);
+        $export = $request->attributes->get('administrative_report_export');
+        $rows = $ranking->orderBy('position')->paginate($this->administrativeReportPerPage($request), page: $export ? 1 : null)
+            ->withQueryString()->through(fn ($row) => [
+                'position' => (int) $row->position, 'customer' => $row->customer, 'count' => (int) $row->sales_count,
+                'total' => (float) $row->total, 'share' => $valid ? ParetoReport::percentage($row->total, $base) : null,
+                'accumulated' => $valid ? ParetoReport::percentage($row->cumulative, $base) : null,
+                'customer_url' => $canOpenCustomer && ! $export ? route('customers.edit', (int) $row->customer_id) : null,
+                'currency' => $currency,
+            ]);
+        $notice = 'Base: importes comerciales registrados con descuentos, en la moneda seleccionada. Una venta sin moneda fiscal registrada usa la moneda de la empresa.';
+        if (! $valid) {
+            $notice .= ' Los porcentajes requieren un total identificado positivo y ventas identificadas sin importes negativos.';
+        }
+
+        return $this->report('Pareto (80-20)', 'reports.pareto', [
+            ['key' => 'position', 'label' => 'Posición', 'type' => 'number'], ['key' => 'customer', 'label' => 'Cliente'],
+            ['key' => 'count', 'label' => 'Ventas', 'type' => 'number'],
+            ['key' => 'total', 'label' => 'Importe', 'type' => 'number', 'decimals' => 2],
+            ['key' => 'currency', 'label' => 'Moneda'],
+            ['key' => 'share', 'label' => 'Participación %', 'type' => 'number', 'decimals' => 2, 'missing' => 'No determinada'],
+            ['key' => 'accumulated', 'label' => 'Acumulado %', 'type' => 'number', 'decimals' => 2, 'missing' => 'No determinado'],
+            ...($canOpenCustomer ? [['key' => 'customer_url', 'label' => 'Expediente', 'type' => 'link']] : []),
+        ], $rows, [
+            'filters' => ['date_from' => $range->dateFrom, 'date_to' => $range->dateTo, 'branch_id' => $scope->branch->id, 'currency' => $currency],
+            'reportFields' => [
+                'branch_id' => ['label' => 'Sucursal', 'options' => $branches],
+                'currency' => ['label' => 'Moneda', 'options' => $currencies],
+            ],
+            'summary' => [
+                ['label' => 'Clientes identificados', 'value' => $count],
+                ['label' => "Ventas identificadas · $currency", 'value' => (float) $base],
+                ['label' => "Ventas de Consumidor Final · $currency", 'value' => (float) ($statistics->get('final')->total ?? 0)],
+                ['label' => 'Clientes en el 20 % superior', 'value' => $topSize],
+                ['label' => "Importe del 20 % superior · $currency", 'value' => (float) $metrics->top_total],
+                ['label' => 'Participación del 20 % superior (%)', 'value' => $valid ? ParetoReport::percentage($metrics->top_total, $base) : null, 'missing' => 'No determinada'],
+                ['label' => 'Clientes para alcanzar el 80 %', 'value' => $valid ? (int) $metrics->threshold : null, 'missing' => 'No determinado'],
+                ['label' => "Ventas sin cliente identificable · $currency", 'value' => (float) ($statistics->get('unidentified')->total ?? 0)],
+            ],
+            'chart' => $valid && ! $export ? ['kind' => 'pareto', 'points' => $report->chart($ranking, $base)] : null,
+            'branch' => $scope->payload(),
+            'notice' => $notice,
+        ]);
+    }
+
     public function productsSoldSummary(Request $request): Response
     {
-        $businessId = currentBusinessId();
-        $business = Business::query()->select('id', 'country')->find($businessId);
-        $scope = BranchReportScope::current($businessId);
+        $business = Business::query()->findOrFail(currentBusinessId());
+        [$scope, $branches] = BranchReportScope::selected($request, $business->id);
         $range = ReportDateRange::forReport($request, $business);
-        $base = DB::table('sale_items')
-            ->join('sales', 'sale_items.sale_id', '=', 'sales.id')
-            ->where('sale_items.business_id', $businessId)
-            ->where('sales.business_id', $businessId)
-            ->where('sales.branch_id', $scope->branch->id)
-            ->whereBetween('sales.created_at', [$range->start, $range->end])
-            ->where(fn ($query) => $query->where('sales.status', 'completed')->orWhereNull('sales.status'));
-        $distinctProducts = (int) (clone $base)->distinct('sale_items.product_id')->count('sale_items.product_id');
-        $unitsSold = $this->physicalQuantity((clone $base)->sum('sale_items.quantity'));
-        $totalSold = (float) (clone $base)->sum('sale_items.total');
-        $rows = $base
-            ->select([
-                'sale_items.product_name as product',
-                DB::raw('SUM(sale_items.quantity) as quantity'),
-                DB::raw('SUM(sale_items.total) as total'),
-            ])
-            ->groupBy('sale_items.product_id', 'sale_items.product_name')
-            ->orderByDesc(DB::raw('SUM(sale_items.quantity)'))
-            ->paginate($this->reportPerPage($request))
-            ->withQueryString()
-            ->through(function ($row) {
-                $row->quantity = $this->physicalQuantity($row->quantity);
-
-                return $row;
-            });
-
-        return $this->report('Productos vendidos resumido', 'reports.products-sold-summary', [
-            ['key' => 'product', 'label' => 'Producto'],
-            ['key' => 'quantity', 'label' => 'Cantidad vendida', 'type' => 'quantity'],
-            ['key' => 'total', 'label' => 'Total monetario vendido', 'type' => 'money'],
-        ], $rows, [
-            'filters' => ['date_from' => $range->dateFrom, 'date_to' => $range->dateTo],
-            'summary' => [
-                ['label' => 'Total productos distintos', 'value' => $distinctProducts],
-                ['label' => 'Total unidades vendidas', 'value' => $unitsSold, 'type' => 'quantity'],
-                ['label' => 'Total monetario vendido', 'value' => $totalSold, 'money' => true],
-            ],
-            'branch' => $scope->payload(),
+        [$sales, $currency, $currencies] = $this->analysisSales($request, $business, $scope, $range);
+        $filters = $request->validate([
+            'rank_by' => ['nullable', 'in:amount,quantity'],
+            'measure' => ['nullable', 'regex:/^(unknown|[A-Z0-9]{2,5})$/D'],
         ]);
+        $rankBy = $filters['rank_by'] ?? 'amount';
+        $measure = $filters['measure'] ?? null;
+        if ($rankBy === 'quantity' && ($measure === null || $measure === ProductSalesAnalysis::UNKNOWN)) {
+            throw ValidationException::withMessages(['measure' => 'Selecciona una medida histórica verificable para ordenar por cantidad.']);
+        }
+
+        $report = new ProductSalesAnalysis($sales, $scope, $range);
+        $lines = $report->lines();
+        $units = (clone $lines)->distinct()->orderBy('unit')->pluck('unit')
+            ->mapWithKeys(fn ($unit) => [$unit => $unit === ProductSalesAnalysis::UNKNOWN ? 'Sin medida verificable' : $unit]);
+        if ($measure !== null) {
+            $units->put($measure, $measure === ProductSalesAnalysis::UNKNOWN ? 'Sin medida verificable' : $measure);
+            $lines->where('unit', $measure);
+        }
+        $measureLabel = $measure !== null && $measure !== ProductSalesAnalysis::UNKNOWN ? $units->get($measure) : null;
+        $totalQuery = (clone $lines)->selectRaw('count(distinct product_id) as products, coalesce(sum(total), 0) as amount,
+            count(*) filter (where unit = ?) as unknown_lines', [ProductSalesAnalysis::UNKNOWN]);
+        if ($measureLabel !== null) {
+            $totalQuery->selectRaw('coalesce(sum(quantity), 0) as quantity');
+        }
+        $total = $totalQuery->first();
+        $refunds = $report->unallocatedRefunds($lines);
+        $ranking = $report->ranked($lines, $rankBy);
+        $export = $request->attributes->get('administrative_report_export');
+        $rows = (clone $ranking)->paginate($this->administrativeReportPerPage($request), page: $export ? 1 : null)->withQueryString();
+        $chart = null;
+        if (! $export && $rows->total() > 0) {
+            $points = $rows->currentPage() === 1 ? $rows->getCollection()->take(12) : $ranking->limit(12)->get();
+            $chart = ['kind' => 'products', 'currency' => $currency,
+                'unit' => $measure !== ProductSalesAnalysis::UNKNOWN ? $measure : null,
+                'points' => $points->map(fn ($row) => [
+                    'name' => $row->product, 'label' => $row->product.' · '.$units->get($row->unit, $row->unit).' #'.$row->product_id,
+                    'amount' => (float) $row->total, 'quantity' => (float) $row->quantity,
+                ])->all()];
+        }
+        $rows->through(fn ($row) => [
+                'product' => $row->product, 'unit' => $units->get($row->unit, $row->unit),
+                'quantity' => $this->physicalQuantity($row->quantity), 'total' => $row->total, 'currency' => $currency,
+            ]);
+        return $this->report('Análisis de ventas por producto', 'reports.products-sold-summary', [
+            ['key' => 'product', 'label' => 'Producto (nombre registrado)'],
+            ['key' => 'unit', 'label' => 'Medida histórica'],
+            ['key' => 'quantity', 'label' => 'Cantidad registrada', 'type' => 'quantity'],
+            ['key' => 'total', 'label' => 'Importe registrado', 'type' => 'number', 'decimals' => 2],
+            ['key' => 'currency', 'label' => 'Moneda'],
+        ], $rows, [
+            'filters' => ['date_from' => $range->dateFrom, 'date_to' => $range->dateTo, 'branch_id' => $scope->branch->id,
+                'currency' => $currency, 'rank_by' => $rankBy, 'measure' => $measure],
+            'reportFields' => [
+                'branch_id' => ['label' => 'Sucursal', 'options' => $branches],
+                'currency' => ['label' => 'Moneda', 'options' => $currencies],
+                'rank_by' => ['label' => 'Ordenar por', 'options' => ['amount' => 'Importe', 'quantity' => 'Cantidad de la medida elegida']],
+                'measure' => ['label' => 'Medida histórica', 'options' => $units],
+            ],
+            'summary' => [
+                ['label' => 'Productos distintos', 'value' => (int) $total->products],
+                ['label' => "Importe registrado con descuentos · $currency", 'value' => $total->amount],
+                ['label' => 'Líneas sin medida verificable', 'value' => (int) $total->unknown_lines],
+                ['label' => "Devoluciones de cobro sin desglose por línea · $currency", 'value' => $refunds],
+                ...($measureLabel === null ? [] : [['label' => 'Cantidad registrada · '.$measureLabel,
+                    'value' => $this->physicalQuantity($total->quantity), 'type' => 'quantity']]),
+            ],
+            'branch' => $scope->payload(), 'chart' => $chart,
+            'notice' => 'Importes de ventas vigentes después de descuentos. Las devoluciones sin desglose se muestran aparte. Selecciona una medida verificable para comparar cantidades. La gráfica muestra hasta 12 resultados del conjunto filtrado. Las ventas sin moneda fiscal registrada usan la moneda de la empresa.',
+        ]);
+    }
+
+    private function analysisSales(Request $request, Business $business, BranchReportScope $scope, ReportDateRange $range): array
+    {
+        $code = $request->validate(['currency' => ['nullable', 'regex:/^[A-Za-z]{3}$/D']])['currency'] ?? $business->currency;
+        $currency = strtoupper($code);
+        $businessCurrency = strtoupper($business->currency);
+        $sales = CommercialReportSales::withDocument(CommercialReportSales::inPeriod($scope, $range), $business->id);
+        $currencies = (clone $sales)->selectRaw("distinct upper(btrim(fiscal.request_payload#>>'{Header,Currency}')) as code")
+            ->get()->pluck('code')->filter(fn ($value) => $value !== null && preg_match('/^[A-Z]{3}$/D', $value))
+            ->push($businessCurrency)->push($currency)->unique()->sort()->mapWithKeys(fn ($value) => [$value => $value]);
+
+        return [CommercialReportSales::filterCurrency($sales, $currency, $businessCurrency), $currency, $currencies];
     }
 
     private function saleLinesReport(Request $request, string $title, string $routeName, array $columns, bool $includeCost = false): Response
@@ -1911,6 +2013,7 @@ class ReportController extends Controller
             'summary' => $extra['summary'] ?? [],
             'filters' => $extra['filters'] ?? [],
             'reportFields' => $extra['reportFields'] ?? null,
+            'chart' => $extra['chart'] ?? null,
             'categories' => $extra['categories'] ?? [],
             'customers' => $extra['customers'] ?? [],
             'sellers' => $extra['sellers'] ?? [],
@@ -2070,7 +2173,7 @@ class ReportController extends Controller
     {
         $exportRequest = clone $request;
         $exportRequest->query->set('__export', '1');
-        if (in_array($method, ['expenses', 'confirmations', 'daily', 'profit'], true)) {
+        if (in_array($method, ['expenses', 'confirmations', 'daily', 'profit', 'pareto', 'productsSoldSummary'], true)) {
             $exportRequest->attributes->set('administrative_report_export', true);
         }
         $exportRequest->headers->set('X-Inertia', 'true');
@@ -2094,7 +2197,7 @@ class ReportController extends Controller
 
     private function normalizeTableExportPayload(array $props, array $data): array
     {
-        $literalStrings = in_array($props['routeName'] ?? null, ['reports.expenses', 'reports.confirmations', 'reports.daily', 'reports.profit'], true);
+        $literalStrings = in_array($props['routeName'] ?? null, ['reports.expenses', 'reports.confirmations', 'reports.daily', 'reports.profit', 'reports.pareto', 'reports.products-sold-summary'], true);
         $columns = collect($props['columns'] ?? [])
             ->reject(fn (array $column) => ($column['type'] ?? null) === 'link')
             ->values();

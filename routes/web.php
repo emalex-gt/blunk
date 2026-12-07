@@ -734,6 +734,7 @@ Route::middleware('auth')->group(function () {
             Route::get('/reports/sales-by-seller', [ReportController::class, 'salesBySeller'])->middleware('permission:reports.sales_by_seller.view')->name('reports.sales-by-seller');
             Route::get('/reports/sales-by-date', [ReportController::class, 'salesByDate'])->middleware('permission:reports.sales_by_date.view')->name('reports.sales-by-date');
             Route::get('/reports/sales-by-customer', [ReportController::class, 'salesByCustomer'])->middleware('permission:reports.sales_by_customer.view')->name('reports.sales-by-customer');
+            Route::get('/reports/pareto', [ReportController::class, 'pareto'])->middleware('permission:reports.sales_by_customer.view')->name('reports.pareto');
             Route::get('/reports/sales-detailed', [ReportController::class, 'salesDetailed'])->middleware('permission:reports.sales_detailed.view')->name('reports.sales-detailed');
             Route::get('/reports/products-sold-detailed', [ReportController::class, 'productsSoldDetailed'])->middleware('permission:reports.products_sold_detailed.view')->name('reports.products-sold-detailed');
             Route::get('/reports/products-sold-summary', [ReportController::class, 'productsSoldSummary'])->middleware('permission:reports.products_sold_summary.view')->name('reports.products-sold-summary');

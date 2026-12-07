@@ -15,6 +15,7 @@ use App\Models\CreditReceiptLine;
 use App\Models\Customer;
 use App\Models\CustomerCreditAccount;
 use App\Models\CustomerCreditPayment;
+use App\Models\ElectronicDocument;
 use App\Models\PaymentConfirmation;
 use App\Models\PreSale;
 use App\Models\PreSaleItem;
@@ -1055,6 +1056,147 @@ class TenantReportsTest extends TestCase
                 ->where('rows.data.0.quantity', '2')
                 ->where('rows.data.0.total', '250.00')
                 ->where('rows.total', 1));
+    }
+
+    public function test_pareto_excludes_unidentified_sales_and_uses_stable_ranks_and_ceilings(): void
+    {
+        [$business, $user, $main] = $this->tenant('owner');
+        $product = $this->product($business, $main);
+        $url = route('reports.pareto');
+        $this->actingAs($user)->get($url)->assertOk()
+            ->assertInertia(fn (Assert $page) => $page->where('rows.total', 0)->where('summary.0.value', 0)
+                ->where('summary.5.value', null));
+        $first = Customer::create(['business_id' => $business->id, 'name' => 'Cliente A']);
+        $second = Customer::create(['business_id' => $business->id, 'name' => 'Cliente B']);
+        $firstSale = $this->sale($business, $main, $user, $product, total: 0, customer: $first);
+        $this->get($url)->assertOk()->assertInertia(fn (Assert $page) => $page->where('rows.total', 1)
+            ->where('summary.5.value', null)->where('chart', null));
+        $firstSale->update(['total' => 70]);
+        $this->get($url)->assertOk()->assertInertia(fn (Assert $page) => $page->where('rows.total', 1)
+            ->where('summary.3.value', 1)->where('summary.4.value', 70)->where('summary.5.value', 100)
+            ->where('summary.6.value', 1));
+        $this->sale($business, $main, $user, $product, total: 70, customer: $second);
+        $this->sale($business, $main, $user, $product, total: 100, status: 'cancelled', customer: $second);
+        $this->sale($business, $main, $user, $product, total: 25, customer: Customer::getOrCreateGenericFinalConsumer($business));
+        $anonymous = $this->sale($business, $main, $user, $product, total: 5);
+        $anonymous->update(['customer_name' => 'Sin ficha']);
+        $this->get($url)->assertOk()->assertInertia(fn (Assert $page) => $page->where('rows.total', 2)
+            ->where('summary.1.value', 140)->where('summary.2.value', 25)->where('summary.7.value', 5)
+            ->where('summary.3.value', 1)->where('summary.5.value', 50)->where('summary.6.value', 2)
+            ->where('rows.data.0.customer', 'Cliente A')->where('rows.data.0.customer_url', null)
+            ->where('rows.data.1.accumulated', 100));
+        foreach ([20, 10, 5, 5] as $i => $amount) {
+            $customer = Customer::create(['business_id' => $business->id, 'name' => 'Cliente adicional '.$i]);
+            $this->sale($business, $main, $user, $product, total: $amount, customer: $customer);
+        }
+        TenantModule::create(['business_id' => $business->id, 'module' => 'customers', 'is_enabled' => true, 'enabled_at' => now()]);
+        $this->get($url)->assertOk()->assertInertia(fn (Assert $page) => $page->where('rows.total', 6)
+            ->where('summary.3.value', 2)->where('summary.4.value', 140)->where('summary.5.value', 77.78)
+            ->where('summary.6.value', 3)->where('chart.points.6.value', 100)
+            ->where('rows.data.0.customer_url', route('customers.edit', $first)));
+        $firstSale->update(['total' => -5]);
+        $this->get($url)->assertOk()->assertInertia(fn (Assert $page) => $page->where('summary.5.value', null)
+            ->where('rows.data.0.accumulated', null)->where('chart', null));
+    }
+
+    public function test_product_analysis_ranks_only_verified_homogeneous_quantities(): void
+    {
+        [$business, $user, $main] = $this->tenant('owner');
+        foreach ([
+            ['Producto A', 'KGM', '2.1250', 60], ['Producto B', 'LTR', '15.4321', 30],
+            ['Producto C', 'UNI', '4.5000', 40], ['Producto D', 'KGM', '1.0001', 110],
+        ] as [$name, $unit, $quantity, $amount]) {
+            $product = $this->product($business, $main, name: $name);
+            $sale = $this->sale($business, $main, $user, $product, total: $amount);
+            $sale->items()->update(['quantity' => $quantity, 'total_after_discount' => $amount, 'discount_amount' => 5]);
+            $doc = ElectronicDocument::create([
+                'business_id' => $business->id, 'sale_id' => $sale->id, 'provider' => 'digifact',
+                'environment' => 'testing', 'document_type' => 'FACT', 'status' => 'certified',
+                'request_payload' => ['Header' => ['Currency' => 'GTQ'], 'Items' => [
+                    ['Description' => $name, 'Qty' => $quantity, 'Totals' => ['TotalItem' => $amount], 'UnitOfMeasure' => $unit],
+                ]],
+            ]);
+            $sale->update(['electronic_document_id' => $doc->id]);
+        }
+        $this->actingAs($user)->get(route('reports.products-sold-summary'))->assertOk()
+            ->assertInertia(fn (Assert $page) => $page->where('rows.total', 4)
+                ->where('rows.data.0.product', 'Producto D')->where('summary.0.value', 4)->where('summary.1.value', '240.00')
+                ->where('chart.points.0.name', 'Producto D'));
+        $filters = ['rank_by' => 'quantity', 'measure' => 'KGM'];
+        $this->get(route('reports.products-sold-summary', $filters))->assertOk()
+            ->assertInertia(fn (Assert $page) => $page->where('rows.total', 2)
+                ->where('rows.data.0.product', 'Producto A')->where('rows.data.0.quantity', '2.125')
+                ->where('summary.1.value', '170.00')->where('chart.points.0.name', 'Producto A'));
+        $csv = $this->get(route('reports.export', ['report' => 'products-sold-summary', 'format' => 'csv'] + $filters))
+            ->assertOk()->streamedContent();
+        $this->assertStringContainsString('2.125', $csv);
+        $this->assertStringNotContainsString('Producto B', $csv);
+        $this->getJson(route('reports.products-sold-summary', ['rank_by' => 'quantity']))
+            ->assertUnprocessable()->assertJsonValidationErrors('measure');
+    }
+
+    public function test_commercial_analyses_preserve_corrected_sales_and_isolate_currency_and_scope(): void
+    {
+        [$business, $user, $main, $other] = $this->tenant('owner');
+        [$otherBusiness, $otherUser, $foreign] = $this->tenant('owner');
+        $customer = Customer::create(['business_id' => $business->id, 'name' => 'Cliente identificado']);
+        $product = $this->product($business, $main, name: 'Producto corregido');
+        $original = $this->sale($business, $main, $user, $product, total: 90, customer: $customer, createdAt: '2026-06-01 05:45:00');
+        $original->update(['status' => 'cancelled']);
+        $replacement = $this->sale($business, $main, $user, $product, total: 70, customer: $customer, createdAt: '2026-06-02 18:00:00');
+        $replacement->items()->update(['quantity' => '0.7501', 'total_after_discount' => 70, 'discount_amount' => 20]);
+        $preSale = PreSale::create([
+            'business_id' => $business->id, 'branch_id' => $main->id, 'customer_id' => $customer->id,
+            'seller_id' => $user->id, 'status' => 'draft', 'subtotal' => 90, 'discount_total' => 0, 'total' => 90,
+        ]);
+        $correction = RouteCommercialCorrection::create([
+            'business_id' => $business->id, 'branch_id' => $main->id, 'pre_sale_id' => $preSale->id,
+            'superseded_sale_id' => $original->id, 'replacement_sale_id' => $replacement->id, 'created_by' => $user->id,
+            'reason' => 'Ajuste', 'stock_changes' => [],
+        ]);
+        SaleRefund::create([
+            'business_id' => $business->id, 'branch_id' => $main->id, 'sale_id' => $replacement->id,
+            'sale_payment_id' => $original->payments()->sole()->id, 'route_commercial_correction_id' => $correction->id,
+            'status' => 'confirmed', 'amount' => 20, 'original_payment_method' => 'cash', 'refund_method' => 'cash',
+            'refund_source' => 'custody', 'reason' => 'Excedente', 'evidence' => 'Comprobante devolución',
+            'refunded_at' => '2026-06-02 20:00:00', 'refunded_by' => $user->id, 'idempotency_key' => 'rep-c-refund',
+        ]);
+        $at = '2026-06-01 03:00:00';
+        $dollarSale = $this->sale($business, $main, $user, $product, total: 12, customer: $customer, createdAt: $at);
+        $doc = ElectronicDocument::create([
+            'business_id' => $business->id, 'sale_id' => $dollarSale->id, 'provider' => 'digifact',
+            'environment' => 'testing', 'document_type' => 'FACT', 'status' => 'certified',
+            'request_payload' => ['Header' => ['Currency' => 'USD']],
+        ]);
+        $dollarSale->update(['electronic_document_id' => $doc->id]);
+        $account = CustomerCreditAccount::create(['business_id' => $business->id, 'customer_id' => $customer->id]);
+        CustomerCreditPayment::create(['business_id' => $business->id, 'branch_id' => $main->id, 'customer_id' => $customer->id,
+            'customer_credit_account_id' => $account->id, 'payment_method' => 'transfer', 'amount' => 99, 'status' => 'completed'])
+            ->forceFill(['created_at' => $at])->save();
+        $this->sale($business, $other, $user, $this->product($business, $other), total: 500, customer: $customer, createdAt: $at);
+        $this->sale($otherBusiness, $foreign, $otherUser, $this->product($otherBusiness, $foreign), total: 900, createdAt: $at);
+        $filters = ['date_from' => '2026-05-31', 'date_to' => '2026-05-31'];
+        $this->actingAs($user)->get(route('reports.pareto', $filters))->assertOk()
+            ->assertInertia(fn (Assert $page) => $page->where('rows.total', 1)->where('summary.1.value', 70));
+        $this->get(route('reports.pareto', ['currency' => 'USD'] + $filters))->assertOk()
+            ->assertInertia(fn (Assert $page) => $page->where('rows.total', 1)->where('summary.1.value', 12));
+        $this->get(route('reports.products-sold-summary', $filters))->assertOk()
+            ->assertInertia(fn (Assert $page) => $page->where('rows.total', 1)->where('rows.data.0.quantity', '0.7501')
+                ->where('summary.1.value', '70.00')->where('summary.3.value', '0'));
+        $this->get(route('reports.products-sold-summary', array_replace($filters, ['date_to' => '2026-06-02'])))->assertOk()
+            ->assertInertia(fn (Assert $page) => $page->where('rows.total', 1)->where('summary.1.value', '70.00')
+                ->where('summary.3.value', '0'));
+        foreach (['excel', 'pdf', 'csv'] as $format) {
+            foreach (['pareto', 'products-sold-summary'] as $report) {
+                $this->get(route('reports.export', ['report' => $report, 'format' => $format, 'page' => 2] + $filters))
+                    ->assertOk()->assertDownload();
+            }
+        }
+        $this->getJson(route('reports.pareto', ['date_from' => '2026-01-31', 'date_to' => '2026-05-01']))
+            ->assertUnprocessable()->assertJsonValidationErrors(['date_from', 'date_to']);
+        app(BranchAccessService::class)->replaceAccess($user, false, [$main->id], $main->id);
+        $this->actingAs($user->refresh())->get(route('reports.pareto', ['branch_id' => $other->id] + $filters))->assertForbidden();
+        $this->get(route('reports.products-sold-summary', ['branch_id' => $foreign->id] + $filters))->assertForbidden();
     }
 
     public function test_sales_by_customer_searches_by_name_and_is_branch_scoped(): void
