@@ -55,6 +55,15 @@ class RouteCommercialCorrectionController extends Controller
         } catch (ValidationException $exception) {
             $blocked = $exception->getMessage();
         }
+        $financialReviewable = ! $blocked;
+        if ($blocked && $sale && ! $sale->is_credit_sale && $plan?->intent?->status === FiscalDocumentIntent::FINALIZED) {
+            try {
+                $payment = $corrections->assertFinancialReviewable($entry, $preSale, $sale);
+                $financialReviewable = true;
+            } catch (ValidationException) {
+                // This operator can only see financial actions for an eligible replacement.
+            }
+        }
         $history = RouteCommercialCorrection::query()->where('entry_id', $entry->id)
             ->where('business_id', $batch->business_id)->where('branch_id', $batch->branch_id)
             ->latest('id')->get()->keyBy('superseded_sale_id');
@@ -68,13 +77,13 @@ class RouteCommercialCorrectionController extends Controller
         if ($request->query('from') === 'global' && Permissions::userHas($actor, Permissions::ROUTES_PRE_SALES_ADMIN_VIEW)) {
             $backUrl = route('routes.global-operations.index');
         }
-        $complement = $blocked ? null : $sale?->routeComplementDue();
+        $complement = $financialReviewable ? $sale?->routeComplementDue() : null;
         $allowedMethods = RouteBranchCollectionSettingsService::PAYMENT_METHODS;
         if ($complement !== null && $batch->collection_responsibility_snapshot === 'pre_seller') {
             $allowedMethods = app(\App\Services\Routes\RoutePostConversionCollectionReader::class)
                 ->displayPolicy((int) $batch->business_id, (int) $batch->branch_id)['allowed_methods'];
         }
-        $excess = $sale && ! $sale->is_credit_sale && ! $blocked ? bcsub($sale->amount_paid ?? '0', $sale->total, 2) : '0.00';
+        $excess = $sale && ! $sale->is_credit_sale && $financialReviewable ? bcsub($sale->amount_paid ?? '0', $sale->total, 2) : '0.00';
         $canRefund = bccomp($excess, '0', 2) > 0 && Permissions::userHas($actor, Permissions::SALES_CANCEL);
         $cashier = Permissions::userHas($actor, Permissions::ROUTES_CASH_SETTLEMENTS_CONFIRM);
         $refundOptions = $canRefund ? SalePayment::query()->whereIn('id', $payment['payment_ids'] ?? [])->where('method', 'cash')

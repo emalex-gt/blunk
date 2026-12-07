@@ -12,6 +12,7 @@ use App\Models\FiscalDocumentIntent;
 use App\Models\PreSale;
 use App\Models\Product;
 use App\Models\Quotation;
+use App\Models\RouteFelCorrectionPlan;
 use App\Models\Sale;
 use App\Models\SaleItem;
 use App\Models\StockReservation;
@@ -192,11 +193,12 @@ class FiscalDocumentIntentService
      * This intent certifies that exact operation; finalization only attaches
      * FEL evidence and never replays stock, cash, payments or CxC.
      */
-    public function createForExistingSale(Sale $sale, string $idempotencyKey, ?int $userId, string $operationType = 'certify_existing_sale'): FiscalDocumentIntent
+    public function createForExistingSale(Sale $sale, string $idempotencyKey, ?int $userId, string $operationType = 'certify_existing_sale', ?RouteFelCorrectionPlan $routePlan = null): FiscalDocumentIntent
     {
-        return DB::transaction(function () use ($sale, $idempotencyKey, $userId, $operationType) {
+        return DB::transaction(function () use ($sale, $idempotencyKey, $userId, $operationType, $routePlan) {
             $sale = Sale::query()->with(['business', 'branch', 'customer', 'items.product'])->lockForUpdate()->findOrFail($sale->id);
-            if ($sale->commercialCorrection()->whereNotNull('financial_snapshot')->exists()) {
+            if ($sale->commercialCorrection()->whereNotNull('financial_snapshot')->exists()
+                && (! $routePlan || ! RouteFelCorrectionPlan::allowsReplacementIntent($sale, $routePlan))) {
                 throw ValidationException::withMessages(['sale' => 'Una venta corregida con pagos históricos requiere el procedimiento fiscal específico.']);
             }
             // The sale already serializes intent creation for this operation.
@@ -1700,6 +1702,19 @@ class FiscalDocumentIntentService
                 'message' => 'Digifact rechazó una certificación después de aceptar una constancia provisional; requiere revisión fiscal.',
                 'metadata' => ['intent_id' => $intent->id, 'reason_code' => 'provider_rejected_after_provisional'],
                 'created_by' => $intent->provisional_accepted_by,
+            ]);
+        }
+        $routePlan = RouteFelCorrectionPlan::query()->where('fiscal_document_intent_id', $intent->id)->first(['id']);
+        if ($routePlan) {
+            FelIncident::query()->firstOrCreate([
+                'business_id' => $intent->business_id,
+                'sale_id' => $intent->finalized_sale_id,
+                'internal_reference' => $intent->internal_reference,
+                'type' => 'route_fiscal_replacement_rejected',
+            ], [
+                'severity' => 'critical', 'status' => 'open', 'created_by' => $intent->created_by,
+                'message' => 'El reemplazo de ruta fue rechazado. Requiere resolución fiscal sobre la misma venta e intención.',
+                'metadata' => ['intent_id' => $intent->id, 'route_fel_correction_plan_id' => $routePlan->id],
             ]);
         }
 

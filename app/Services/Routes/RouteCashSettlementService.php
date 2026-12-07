@@ -2,6 +2,8 @@
 
 namespace App\Services\Routes;
 
+use App\Models\RouteFelCorrectionPlan;
+
 use App\Models\OperationIdempotencyKey;
 use App\Models\RouteCashSettlement;
 use App\Models\RouteCashSettlementItem;
@@ -163,6 +165,8 @@ class RouteCashSettlementService
         $pre = RoutePreSaleCollection::query()->whereIn('id', $preIds)->orderBy('id')->lockForUpdate()->get()->keyBy('id');
         $delivery = RouteDeliveryCollection::query()->captured()->whereIn('id', $deliveryIds)->orderBy('id')->lockForUpdate()->get()->keyBy('id');
         $post = RoutePostConversionCollection::query()->captured()->whereIn('id', $postIds)->orderBy('id')->lockForUpdate()->get()->keyBy('id');
+        RouteFelCorrectionPlan::assertCanChangeCollections((int) $settlement->business_id, (int) $settlement->branch_id,
+            $pre->concat($delivery)->concat($post)->pluck('pre_sale_id')->unique());
         if ($pre->count() !== count($preIds) || $delivery->count() !== count($deliveryIds) || $post->count() !== count($postIds)) {
             throw ValidationException::withMessages(['items' => 'Uno de los cobros de la liquidación ya no existe.']);
         }

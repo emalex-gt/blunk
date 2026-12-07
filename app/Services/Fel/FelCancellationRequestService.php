@@ -53,7 +53,7 @@ class FelCancellationRequestService
 
     public function validateRouteCorrectionOrigin(ElectronicDocument $document, User $actor, string $reason): array
     {
-        $this->assertCanSend($document, $actor);
+        $this->assertCanSend($document, $actor, planningRouteCorrection: true);
         return FelCancellationDiagnostics::sanitize($this->invoiceService->buildCancellationPayload($document, $reason));
     }
 
@@ -123,7 +123,7 @@ class FelCancellationRequestService
 
                 $actor = User::query()->find($requestedBy);
                 abort_unless($actor && Permissions::userHas($actor, Permissions::SALES_CANCEL), 403);
-                $this->assertCanSend($lockedDocument, $actor);
+                $this->assertCanSend($lockedDocument, $actor, routePlan: $plan);
                 $payload = $this->invoiceService->buildCancellationPayload($lockedDocument, $reason);
                 if ($plan && $plan->commercial_snapshot['cancellation_payload'] != FelCancellationDiagnostics::sanitize($payload)) {
                     throw new FelException('La identidad fiscal original cambió desde que se guardó el plan.');
@@ -584,20 +584,29 @@ class FelCancellationRequestService
             || ($sale->status === 'cancelled' && $retry?->hasContingencyReversal());
     }
 
-    private function assertCanSend(ElectronicDocument $document, User $actor, ?FelCancellationRequest $retry = null): void
+    private function assertCanSend(ElectronicDocument $document, User $actor, ?FelCancellationRequest $retry = null,
+        ?RouteFelCorrectionPlan $routePlan = null, bool $planningRouteCorrection = false): void
     {
         $sale = $document->sale;
         if (! config('digifact.cancel_invoice_enabled')) {
             throw new FelException('El envío de anulaciones FEL está desactivado.');
         }
         abort_unless(Permissions::userHas($actor, Permissions::SALES_CANCEL), 403);
+        if ($retry?->route_fel_correction_plan_id) {
+            $routePlan = RouteFelCorrectionPlan::query()->findOrFail($retry->route_fel_correction_plan_id);
+        }
+        $preservesPayments = $planningRouteCorrection || ($routePlan
+            && (int) $routePlan->electronic_document_id === (int) $document->id
+            && (int) $routePlan->sale_id === (int) $document->sale_id
+            && (int) $routePlan->business_id === (int) $document->business_id
+            && isset($routePlan->commercial_snapshot['financial']));
         if (! $sale || ! $this->hasRecoverableSaleStatus($sale, $retry) || $document->status !== 'certified'
             || (int) $sale->business_id !== (int) $document->business_id
             || ($sale->electronic_document_id && (int) $sale->electronic_document_id !== (int) $document->id)
             || ($sale->fel_uuid && strcasecmp((string) $sale->fel_uuid, (string) $document->uuid) !== 0)
             || strtoupper((string) $document->business?->country) !== 'GT' || $document->provider !== 'digifact'
             || ! in_array($document->environment, ['test', 'production'], true)
-            || ! $document->uuid || ! $retry?->hasContingencyReversal()
+            || ! $document->uuid || ! $preservesPayments && ! $retry?->hasContingencyReversal()
                 && $sale->is_credit_sale && bccomp((string) $sale->amount_paid, '0', 2) > 0) {
             throw new FelException('El DTE o la venta no cumplen las condiciones para un envío de anulación.');
         }
@@ -612,7 +621,7 @@ class FelCancellationRequestService
             throw new FelException('La sucursal de la reversión comercial requiere revisión.');
         }
         $this->branches->authorize($actor, $sale, $branch);
-        if ($retry && ! $retry->hasContingencyReversal() && CashRegister::cashAmountFromPayments($sale->capturedPayments()->get()) > 0
+        if ($retry && ! $preservesPayments && ! $retry->hasContingencyReversal() && CashRegister::cashAmountFromPayments($sale->capturedPayments()->get()) > 0
             && ! CashRegister::currentOpenSession((int) $sale->business_id, false, (int) $branch->id)) {
             throw new FelException('Debes abrir caja en la sucursal de origen antes del envío fiscal.');
         }
@@ -656,7 +665,8 @@ class FelCancellationRequestService
                 }
                 $document->setRelation('sale', $locked->sale()->lockForUpdate()->firstOrFail());
                 $actor = User::query()->findOrFail($attempt->actor_id);
-                $this->assertCanSend($document, $actor, retry: $recovery ? $locked : null);
+                $this->assertCanSend($document, $actor, retry: $recovery ? $locked : null,
+                    routePlan: $locked->route_fel_correction_plan_id ? RouteFelCorrectionPlan::query()->findOrFail($locked->route_fel_correction_plan_id) : null);
                 $payload = $this->buildPayload($locked->setRelation('electronicDocument', $document), $document, $recovery);
                 $safePayload = FelCancellationDiagnostics::sanitize($payload);
                 if (! $recovery && $locked->request_payload !== null && $locked->request_payload != $safePayload) {

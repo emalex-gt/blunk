@@ -54,7 +54,7 @@ class RouteCommercialCashRefundService
         if (! $correction || $sale->is_credit_sale || $sale->id !== $data['sale_id']) {
             throw ValidationException::withMessages(['sale_id' => 'Consulta la venta vigente de ruta sin crédito antes de devolver efectivo.']);
         }
-        $financial = $this->corrections->assertReviewable($entry, $preSale, $sale);
+        $financial = $this->corrections->assertFinancialReviewable($entry, $preSale, $sale);
         $excess = bcsub($sale->amount_paid, $sale->total, 2);
         if (! in_array($data['payment_id'], $financial['payment_ids'] ?? [], true)
             || bccomp($data['amount'], $excess, 2) > 0) {

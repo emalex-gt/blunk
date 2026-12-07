@@ -2,6 +2,8 @@
 
 namespace App\Services\Routes;
 
+use App\Models\RouteFelCorrectionPlan;
+
 use App\Models\CashMovement;
 use App\Models\OperationIdempotencyKey;
 use App\Models\RouteDeliveryBatch;
@@ -49,6 +51,7 @@ class RoutePostConversionCollectionReversalService
             $entry = RouteDeliveryBatchPreSale::query()->lockForUpdate()->findOrFail($entryIdentity->id);
             $sale = Sale::query()->where('business_id', $input->business_id)->where('branch_id', $input->branch_id)
                 ->lockForUpdate()->findOrFail($entry->sale_id);
+            RouteFelCorrectionPlan::assertCanApplyPayment($sale);
             $locked = RoutePostConversionCollection::query()->whereKey($input->id)->lockForUpdate()->firstOrFail();
             $businessId = (int) $locked->business_id;
             $branchId = (int) $locked->branch_id;
@@ -69,7 +72,7 @@ class RoutePostConversionCollectionReversalService
             $remainingMethod = null;
             $after = bcsub($sale->amount_paid, $locked->amount, 2);
             if ($extended) {
-                $financial = $this->corrections->assertReviewable($entry, $entry->preSale()->firstOrFail(), $sale);
+                $financial = $this->corrections->assertFinancialReviewable($entry, $entry->preSale()->firstOrFail(), $sale);
                 if (! in_array($payment->id, $financial['payment_ids'] ?? [], true) || bccomp($after, '0', 2) < 0) {
                     throw ValidationException::withMessages(['sale' => 'El cobro no se puede descontar del saldo vigente.']);
                 }

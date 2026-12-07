@@ -77,7 +77,7 @@ class RoutePostConversionCollectionService
                         throw ValidationException::withMessages(['sale' => 'Registra la diferencia desde la liquidación comercial de la entrega.']);
                     }
                     if ($complement !== null) {
-                        app(RouteCommercialCorrectionService::class)->assertReviewable($lockedEntry, $preSale, $sale);
+                        app(RouteCommercialCorrectionService::class)->assertFinancialReviewable($lockedEntry, $preSale, $sale);
                     }
                     if ($complement === null && ($sale->payment_status !== 'unpaid' || (string) $sale->amount_paid !== '0.00' || (string) $sale->credit_balance !== '0.00' || (bool) $sale->is_credit_sale || $sale->status === 'cancelled')) {
                         throw ValidationException::withMessages(['sale' => 'La venta no está disponible para cobrar.']);

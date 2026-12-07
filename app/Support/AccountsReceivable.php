@@ -295,6 +295,9 @@ class AccountsReceivable
                     }
                 }
 
+                if ($sale->document_type === 'invoice') {
+                    RouteFelCorrectionPlan::assertCanApplyPayment($sale);
+                }
                 $amountPaid = max(0, round((float) $sale->amount_paid - (float) $allocation->amount, 2));
                 $creditBalance = round((float) $sale->total - $amountPaid, 2);
                 $sale->update([

@@ -67,7 +67,7 @@ class RouteDeliveryCollectionService
             }
             if ($complement !== null) {
                 $entry = RouteDeliveryBatchPreSale::query()->findOrFail($lockedItem->route_delivery_batch_pre_sale_id);
-                app(RouteCommercialCorrectionService::class)->assertReviewable($entry, $entry->preSale()->firstOrFail(), $sale);
+                app(RouteCommercialCorrectionService::class)->assertFinancialReviewable($entry, $entry->preSale()->firstOrFail(), $sale);
             }
             if (($complement === null && ($sale->payment_status !== 'unpaid' || (float) $sale->amount_paid !== 0.0))
                 || $sale->is_credit_sale || ($complement === null && $sale->capturedPayments()->lockForUpdate()->exists())) {

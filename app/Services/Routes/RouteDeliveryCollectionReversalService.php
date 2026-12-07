@@ -2,6 +2,8 @@
 
 namespace App\Services\Routes;
 
+use App\Models\RouteFelCorrectionPlan;
+
 use App\Models\OperationIdempotencyKey;
 use App\Models\RouteCashSettlementItem;
 use App\Models\RouteCashSettlement;
@@ -77,6 +79,7 @@ class RouteDeliveryCollectionReversalService
                 throw ValidationException::withMessages(['sale' => 'No se pudo identificar la venta vigente de la entrega.']);
             }
             $sale = Sale::query()->where('business_id', $businessId)->where('branch_id', $branchId)->lockForUpdate()->findOrFail($entry->sale_id);
+            RouteFelCorrectionPlan::assertCanApplyPayment($sale);
             $commercial = $sale->commercialCorrection()->where('entry_id', $entry->id)->exists();
             if (! $commercial && (int) $preview->sale_id !== (int) $sale->id) {
                 throw ValidationException::withMessages(['sale' => 'El cobro no pertenece al historial de la venta vigente.']);
@@ -120,7 +123,7 @@ class RouteDeliveryCollectionReversalService
             $remainingMethod = null;
             $remaining = bcsub($sale->amount_paid, $locked->amount, 2);
             if ($commercial) {
-                $financial = $this->corrections->assertReviewable($entry, $entry->preSale()->firstOrFail(), $sale);
+                $financial = $this->corrections->assertFinancialReviewable($entry, $entry->preSale()->firstOrFail(), $sale);
                 if (! in_array($payment->id, $financial['payment_ids'] ?? [], true) || bccomp($remaining, '0', 2) < 0) {
                     throw ValidationException::withMessages(['sale' => 'El cobro no coincide con los pagos de la venta vigente.']);
                 }

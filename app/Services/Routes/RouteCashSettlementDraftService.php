@@ -2,6 +2,8 @@
 
 namespace App\Services\Routes;
 
+use App\Models\RouteFelCorrectionPlan;
+
 use App\Models\RouteCashSettlement;
 use App\Models\RouteCashSettlementItem;
 use App\Models\RouteDeliveryCollection;
@@ -192,6 +194,8 @@ class RouteCashSettlementDraftService
         $pre = RoutePreSaleCollection::query()->whereIn('id', $preIds)->orderBy('id')->lockForUpdate()->get()->keyBy('id');
         $delivery = RouteDeliveryCollection::query()->captured()->whereIn('id', $deliveryIds)->orderBy('id')->lockForUpdate()->get()->keyBy('id');
         $post = RoutePostConversionCollection::query()->captured()->whereIn('id', $postIds)->orderBy('id')->lockForUpdate()->get()->keyBy('id');
+        RouteFelCorrectionPlan::assertCanChangeCollections($businessId, $branchId,
+            $pre->concat($delivery)->concat($post)->pluck('pre_sale_id')->unique());
         if ($pre->count() !== count($preIds) || $delivery->count() !== count($deliveryIds) || $post->count() !== count($postIds)) {
             throw ValidationException::withMessages(['sources' => 'Uno de los cobros seleccionados ya no existe.']);
         }
