@@ -29,6 +29,8 @@ use App\Support\Permissions;
 use App\Support\PriceLists;
 use App\Support\ProductPurchaseCostHistory;
 use App\Support\Reports\BranchReportScope;
+use App\Support\Reports\DailyActivityReport;
+use App\Support\Reports\SalesProfitReport;
 use App\Support\Reports\ReportDateRange;
 use App\Support\Reports\PaymentConfirmationReport;
 use App\Support\CsvSpreadsheet;
@@ -1164,145 +1166,165 @@ class ReportController extends Controller
 
     public function daily(Request $request): Response
     {
-        $businessId = currentBusinessId();
-        $business = Business::query()->select('id', 'country')->find($businessId);
-        $scope = BranchReportScope::current($businessId);
-        $range = ReportDateRange::daily($request, $business);
-        $paymentMethod = (string) $request->query('payment_method', 'all');
-        $allowedMethods = ['all', 'cash', 'card', 'bank_transfer', 'transfer', 'check', 'credit', 'other'];
-        $paymentMethod = in_array($paymentMethod, $allowedMethods, true) ? $paymentMethod : 'all';
-        $salePaymentMethod = $paymentMethod === 'bank_transfer' ? 'transfer' : $paymentMethod;
-
-        $salesQuery = Sale::query()
-            ->where('sales.business_id', $businessId)
-            ->where('sales.branch_id', $scope->branch->id)
-            ->where(fn ($query) => $query->where('sales.status', 'completed')->orWhereNull('sales.status'))
-            ->whereBetween('sales.created_at', [$range->start, $range->end])
-            ->with(['customer:id,name', 'payments:id,sale_id,method,amount']);
-
-        if ($paymentMethod !== 'all') {
-            $salesQuery->whereHas('payments', fn ($query) => $query->where('method', $salePaymentMethod));
+        $business = Business::query()->findOrFail(currentBusinessId());
+        [$scope, $branches] = BranchReportScope::selected($request, $business->id);
+        $zone = tenantTimezone($business);
+        $today = now($zone)->toDateString();
+        if ($request->has('date') && ! $request->hasAny(['date_from', 'date_to'])) {
+            $today = ReportDateRange::daily($request, $business)->dateFrom;
+        }
+        $range = ReportDateRange::forReport($request, $business, $today, $today);
+        $methods = collect(PaymentConfirmationService::methods($business->country, 'sale'))->pluck('label', 'id')
+            ->merge(['cash' => 'Efectivo', 'card' => 'Tarjeta', 'transfer' => 'Transferencia',
+                'deposit' => 'Depósito', 'check' => 'Cheque', 'credit' => 'Crédito', 'other' => 'Otro']);
+        $paymentMethod = $request->validate(['payment_method' => ['nullable', 'string', 'max:32']]);
+        $method = PaymentConfirmationService::canonicalMethod($paymentMethod['payment_method'] ?? 'all');
+        if ($method !== 'all' && ! $methods->has($method)) {
+            throw ValidationException::withMessages(['payment_method' => 'Selecciona un medio de pago válido.']);
         }
 
-        $sales = $salesQuery->latest('sales.created_at')
-            ->paginate($this->reportPerPage($request))
-            ->withQueryString()
-            ->through(fn (Sale $sale) => [
-                'number' => format_sale_number($sale),
-                'customer' => $sale->customer_name ?: $sale->customer?->name ?: 'Consumidor Final',
-                'payment_method' => $sale->payments->pluck('method')->unique()->join(', '),
-                'total' => (float) $sale->total,
+        $report = new DailyActivityReport($scope, $range);
+        $facts = $report->rows($method);
+        $groups = (clone $facts)->groupBy('kind')->selectRaw('kind, sum(amount) as net,
+            sum(amount) filter (where amount > 0) as inflow, -sum(amount) filter (where amount < 0) as outflow,
+            sum(amount) filter (where condition = ?) as credit_sales', ['Crédito'])
+            ->get()->keyBy('kind');
+        $cashVisible = in_array($method, ['all', 'cash'], true);
+        [$initial, $final] = $cashVisible ? $report->cashBalances() : [null, null];
+        $cash = $groups->get('cash');
+        $labels = [
+            'sale' => 'Venta vigente', 'cash' => 'Movimiento de caja', 'credit_payment' => 'Abono de cliente',
+            'custody' => 'Custodia de reparto', 'route_collection' => 'Cobro de ruta',
+            'refund' => 'Devolución registrada', 'historical' => 'Corrección de cierre histórica',
+            'ledger_adjustment' => 'Ajuste de libro de caja',
+        ];
+        $rows = $facts->orderByDesc('happened_at')->orderBy('kind')->orderBy('origin')->orderByDesc('source_id')
+            ->paginate($this->administrativeReportPerPage($request), page: $request->attributes->get('administrative_report_export') ? 1 : null)
+            ->withQueryString()->through(fn ($row) => [
+                'date' => \Illuminate\Support\Carbon::parse($row->happened_at, 'UTC')->timezone($zone)->format('Y-m-d H:i'),
+                'kind' => $labels[$row->kind], 'origin' => $row->origin,
+                'number' => $row->document, 'description' => $row->description,
+                'payment_method' => $row->kind === 'sale'
+                    ? (collect(json_decode($row->method ?? '{}', true))->map(
+                        fn ($amount, $key) => $methods->get($key, $key).': '.$amount
+                    )->implode(' · ') ?: 'Sin desglose registrado')
+                    : ($row->method === null ? null : $methods->get($row->method, $row->method)),
+                'condition' => $row->condition,
+                'total' => $row->amount === null ? null : (float) $row->amount, 'currency' => $business->currency,
             ]);
-
-        $cashOnly = $paymentMethod === 'all' || $paymentMethod === 'cash';
-        $cashSales = (float) DB::table('sale_payments')
-            ->join('sales', 'sale_payments.sale_id', '=', 'sales.id')
-            ->where('sale_payments.business_id', $businessId)
-            ->where('sale_payments.status', 'captured')
-            ->where('sales.business_id', $businessId)
-            ->where('sales.branch_id', $scope->branch->id)
-            ->where('sale_payments.method', $salePaymentMethod === 'all' ? 'cash' : $salePaymentMethod)
-            ->where(fn ($query) => $query->where('sales.status', 'completed')->orWhereNull('sales.status')
-                ->orWhereExists(RouteCommercialCorrection::recognizedPayment()))
-            ->whereBetween('sales.created_at', [$range->start, $range->end])
-            ->sum('sale_payments.amount');
-        $selectedSales = $paymentMethod === 'all'
-            ? (float) Sale::query()->where('business_id', $businessId)->where('branch_id', $scope->branch->id)->whereBetween('created_at', [$range->start, $range->end])->where(fn ($query) => $query->where('status', 'completed')->orWhereNull('status'))->sum('total')
-            : $cashSales;
-        $opening = $cashOnly ? (float) CashRegisterSession::query()->where('business_id', $businessId)->where('branch_id', $scope->branch->id)->whereBetween('opened_at', [$range->start, $range->end])->sum('opening_amount') : 0;
-        $cashPurchases = $cashOnly ? (float) Purchase::query()->where('business_id', $businessId)->where('branch_id', $scope->branch->id)->where('paid_from_cash', true)->where('payment_method', 'cash')->whereBetween('created_at', [$range->start, $range->end])->sum('total') : 0;
-        $expenses = $cashOnly ? (float) CashExpense::query()->where('business_id', $businessId)->where('branch_id', $scope->branch->id)->whereBetween('created_at', [$range->start, $range->end])->sum('amount') : 0;
-        $cashRefunds = $cashOnly ? (float) DB::table('sale_refunds')
-            ->where('business_id', $businessId)
-            ->where('branch_id', $scope->branch->id)
-            ->where('status', 'confirmed')
-            ->whereNotNull('cash_movement_id')
-            ->whereBetween('refunded_at', [$range->start, $range->end])
-            ->sum('amount') : 0;
+        $currency = $business->currency;
 
         return $this->report('Diario', 'reports.daily', [
-            ['key' => 'number', 'label' => 'No. venta'],
-            ['key' => 'customer', 'label' => 'Cliente'],
-            ['key' => 'payment_method', 'label' => 'Forma de pago'],
-            ['key' => 'total', 'label' => 'Total de venta', 'type' => 'money'],
-        ], $sales, [
-            'filters' => ['date' => $range->dateFrom, 'payment_method' => $paymentMethod],
+            ['key' => 'date', 'label' => 'Fecha local'], ['key' => 'kind', 'label' => 'Actividad'],
+            ['key' => 'origin', 'label' => 'Origen'], ['key' => 'number', 'label' => 'Documento o referencia'],
+            ['key' => 'description', 'label' => 'Detalle'], ['key' => 'condition', 'label' => 'Condición vigente'],
+            ['key' => 'payment_method', 'label' => 'Método o desglose'],
+            ['key' => 'total', 'label' => 'Importe', 'type' => 'number', 'decimals' => 2, 'missing' => 'No determinado'],
+            ['key' => 'currency', 'label' => 'Moneda'],
+        ], $rows, [
+            'filters' => ['date_from' => $range->dateFrom, 'date_to' => $range->dateTo,
+                'branch_id' => $scope->branch->id, 'payment_method' => $method],
+            'reportFields' => [
+                'branch_id' => ['label' => 'Sucursal', 'options' => $branches],
+                'payment_method' => ['label' => 'Forma de pago', 'options' => ['all' => 'Todas'] + $methods->all()],
+            ],
             'summary' => [
-                ['label' => 'Apertura de caja', 'value' => $opening, 'money' => true, 'hidden' => ! $cashOnly],
-                ['label' => 'Ventas', 'value' => $selectedSales, 'money' => true],
-                ['label' => 'Reembolsos', 'value' => $cashRefunds, 'money' => true, 'hidden' => ! $cashOnly],
-                ['label' => 'Compras', 'value' => $cashPurchases, 'money' => true, 'hidden' => ! $cashOnly],
-                ['label' => 'Gastos', 'value' => $expenses, 'money' => true, 'hidden' => ! $cashOnly],
-                ['label' => 'Total', 'value' => $cashOnly ? $opening + $cashSales - $cashRefunds - $cashPurchases - $expenses : $selectedSales, 'money' => true],
+                ['label' => "Ventas vigentes · $currency", 'value' => (float) ($groups->get('sale')->net ?? 0)],
+                ['label' => "Ingresos efectivos de caja · $currency", 'value' => (float) ($cash->inflow ?? 0), 'hidden' => ! $cashVisible],
+                ['label' => "Egresos efectivos de caja · $currency", 'value' => (float) ($cash->outflow ?? 0), 'hidden' => ! $cashVisible],
+                ['label' => "Flujo neto de caja · $currency", 'value' => (float) ($cash->net ?? 0), 'hidden' => ! $cashVisible],
+                ['label' => "Saldo inicial respaldado · $currency", 'value' => $initial, 'missing' => 'No determinado', 'hidden' => ! $cashVisible],
+                ['label' => "Saldo final respaldado · $currency", 'value' => $final, 'missing' => 'No determinado', 'hidden' => ! $cashVisible],
+                ['label' => "Ventas a crédito · $currency", 'value' => (float) ($groups->get('sale')->credit_sales ?? 0)],
+                ...collect(['credit_payment', 'custody', 'route_collection', 'refund', 'historical', 'ledger_adjustment'])->filter(fn ($kind) => $groups->has($kind))
+                    ->map(fn ($kind) => ['label' => $labels[$kind]." · $currency", 'value' => (float) $groups->get($kind)->net])->values(),
             ],
             'branch' => $scope->payload(),
+            'notice' => 'Ventas, abonos y custodia describen actividades distintas. El flujo efectivo procede del libro de caja y excluye aperturas y ajustes de cierre. Los saldos son del libro cuando una sesión respalda el corte. Con un método seleccionado, el importe de venta corresponde a sus componentes registrados.',
         ]);
     }
 
     public function profit(Request $request): Response
     {
-        $businessId = currentBusinessId();
-        $business = Business::query()->select('id', 'country')->find($businessId);
-        $scope = BranchReportScope::current($businessId);
+        $business = Business::query()->findOrFail(currentBusinessId());
+        [$scope, $branches] = BranchReportScope::selected($request, $business->id);
         $range = ReportDateRange::forReport($request, $business);
+        $group = $request->validate(['group_by' => ['nullable', 'in:detail,day,month']])['group_by'] ?? 'detail';
+        $zone = tenantTimezone($business);
+        $currency = $business->currency;
+        $report = new SalesProfitReport($scope, $range);
+        $facts = $report->facts();
+        $totals = $report->totals($facts);
+        $expenses = $report->expenses();
+        $verifiableDifference = $totals->supported_cost === null ? null
+            : bcsub($totals->supported_revenue, $totals->supported_cost, 2);
+        $percent = static fn ($value, $base) => $value !== null && (float) $base > 0 ? round((float) $value / (float) $base * 100, 2) : null;
+        $page = $request->attributes->get('administrative_report_export') ? 1 : null;
+        if ($group === 'detail') {
+            $rows = $facts->orderByDesc('recognized_at')->orderByDesc('id')
+                ->paginate($this->administrativeReportPerPage($request), page: $page)->withQueryString()
+                ->through(fn ($row) => [
+                    'number' => (string) ($row->business_number ?: $row->id),
+                    'date' => \Illuminate\Support\Carbon::parse($row->recognized_at, 'UTC')->timezone($zone)->format('Y-m-d H:i'),
+                    'customer' => $row->customer_name ?: 'Consumidor Final', 'total' => (float) $row->total,
+                    'cost' => $row->verified ? (float) $row->historical_cost : null,
+                    'profit' => $row->verified ? (float) bcsub($row->total, $row->historical_cost, 2) : null,
+                    'margin' => $row->verified ? $percent(bcsub($row->total, $row->historical_cost, 2), $row->total) : null,
+                    'basis' => match (true) {
+                        $row->verified => 'Importes registrados y costo histórico',
+                        (float) $row->unallocated_refunds > 0 => 'Devolución sin desglose de ingreso y costo',
+                        (int) $row->lines === 0 || (int) $row->lines !== (int) $row->costed_lines => 'Costo histórico insuficiente',
+                        default => 'Detalle de venta sin conciliar',
+                    },
+                    'currency' => $currency,
+                ]);
+            $columns = ['number' => 'No. venta', 'date' => 'Fecha reconocida local', 'customer' => 'Cliente',
+                'total' => 'Venta registrada', 'cost' => 'Costo histórico', 'profit' => 'Diferencia registrada',
+                'margin' => 'Margen registrado %', 'basis' => 'Base', 'currency' => 'Moneda'];
+        } else {
+            $rows = $report->grouped($facts, $group, $zone)->paginate($this->administrativeReportPerPage($request), page: $page)
+                ->withQueryString()->through(function ($row) use ($currency, $percent) {
+                    $difference = $row->supported_cost === null ? null : bcsub($row->supported_revenue, $row->supported_cost, 2);
 
-        $query = Sale::query()
-            ->where('business_id', $businessId)
-            ->where('branch_id', $scope->branch->id)
-            ->where(fn ($query) => $query->where('status', 'completed')->orWhereNull('status'))
-            ->whereBetween('created_at', [$range->start, $range->end])
-            ->withSum('items as total_cost_sum', 'total_cost')
-            ->withSum('items as profit_amount_sum', 'profit_amount');
+                    return [
+                        'date' => $row->period, 'total' => (float) $row->revenue, 'count' => (int) $row->sale_count,
+                        'cost' => $row->supported_cost === null ? null : (float) $row->supported_cost,
+                        'profit' => $difference === null ? null : (float) $difference,
+                        'margin' => $percent($difference, $row->supported_revenue), 'unsupported' => (float) $row->unsupported_revenue,
+                        'currency' => $currency,
+                    ];
+                });
+            $columns = ['date' => 'Inicio del período', 'count' => 'Ventas', 'total' => 'Ventas registradas',
+                'cost' => 'Costo histórico verificable', 'profit' => 'Diferencia verificable',
+                'margin' => 'Margen registrado %', 'unsupported' => 'Ventas sin base suficiente', 'currency' => 'Moneda'];
+        }
 
-        $summaryBase = DB::table('sales')
-            ->join('sale_items', 'sales.id', '=', 'sale_items.sale_id')
-            ->where('sales.business_id', $businessId)
-            ->where('sales.branch_id', $scope->branch->id)
-            ->whereBetween('sales.created_at', [$range->start, $range->end])
-            ->where(fn ($query) => $query->where('sales.status', 'completed')->orWhereNull('sales.status'));
-
-        $salesTotal = (float) (clone $query)->sum('total');
-        $costTotal = (float) (clone $summaryBase)->sum('sale_items.total_cost');
-        $profitBeforeExpenses = (float) (clone $summaryBase)->sum('sale_items.profit_amount');
-        $operatingExpenses = (float) CashExpense::query()
-            ->where('business_id', $businessId)
-            ->where('branch_id', $scope->branch->id)
-            ->where('status', CashExpense::STATUS_ACTIVE)
-            ->whereBetween('created_at', [$range->start, $range->end])
-            ->sum('amount');
-        $profitAfterExpenses = $profitBeforeExpenses - $operatingExpenses;
-
-        $rows = $query->latest()
-            ->paginate($this->reportPerPage($request))
-            ->withQueryString()
-            ->through(fn (Sale $sale) => [
-                'number' => format_sale_number($sale),
-                'date' => $sale->created_at?->timezone(tenantTimezone($business))->format('Y-m-d H:i'),
-                'customer' => $sale->customer_name ?: 'Consumidor Final',
-                'total' => (float) $sale->total,
-                'cost' => (float) $sale->total_cost_sum,
-                'profit' => (float) $sale->profit_amount_sum,
-            ]);
-
-        return $this->report('Utilidades', 'reports.profit', [
-            ['key' => 'number', 'label' => 'No. venta'],
-            ['key' => 'date', 'label' => 'Fecha'],
-            ['key' => 'customer', 'label' => 'Cliente'],
-            ['key' => 'total', 'label' => 'Total venta', 'type' => 'money'],
-            ['key' => 'cost', 'label' => 'Costo venta', 'type' => 'money'],
-            ['key' => 'profit', 'label' => 'Utilidad', 'type' => 'money'],
-        ], $rows, [
-            'filters' => ['date_from' => $range->dateFrom, 'date_to' => $range->dateTo],
+        return $this->report('Utilidades', 'reports.profit', collect($columns)->map(fn ($label, $key) =>
+            ['key' => $key, 'label' => $label] + (in_array($key, ['total', 'cost', 'profit', 'margin', 'unsupported'], true)
+                ? ['type' => 'number', 'decimals' => 2, 'missing' => 'No determinado'] : []))->values()->all(), $rows, [
+            'filters' => ['date_from' => $range->dateFrom, 'date_to' => $range->dateTo,
+                'branch_id' => $scope->branch->id, 'group_by' => $group],
+            'reportFields' => [
+                'branch_id' => ['label' => 'Sucursal', 'options' => $branches],
+                'group_by' => ['label' => 'Agrupar por', 'options' => ['detail' => 'Venta', 'day' => 'Día', 'month' => 'Mes']],
+            ],
             'summary' => [
-                ['label' => 'Ventas netas', 'value' => $salesTotal, 'money' => true],
-                ['label' => 'Costo de ventas', 'value' => $costTotal, 'money' => true],
-                ['label' => 'Utilidad antes de gastos', 'value' => $profitBeforeExpenses, 'money' => true],
-                ['label' => 'Margen antes de gastos %', 'value' => $salesTotal > 0 ? round(($profitBeforeExpenses / $salesTotal) * 100, 2) : 0],
-                ['label' => 'Gastos operativos', 'value' => $operatingExpenses, 'money' => true],
-                ['label' => 'Utilidad después de gastos', 'value' => $profitAfterExpenses, 'money' => true],
-                ['label' => 'Margen después de gastos %', 'value' => $salesTotal > 0 ? round(($profitAfterExpenses / $salesTotal) * 100, 2) : 0],
+                ['label' => "Ventas registradas · $currency", 'value' => (float) $totals->revenue],
+                ['label' => "Costo histórico verificable · $currency", 'value' => $totals->supported_cost === null ? null : (float) $totals->supported_cost, 'missing' => 'No determinado'],
+                ['label' => "Diferencia verificable sobre importes registrados · $currency", 'value' => $verifiableDifference === null ? null : (float) $verifiableDifference, 'missing' => 'No determinada'],
+                ['label' => 'Margen sobre importes registrados %', 'value' => $percent($verifiableDifference, $totals->supported_revenue), 'missing' => 'No determinado'],
+                ['label' => 'Ventas con base suficiente', 'value' => $totals->verified_sales.' / '.$totals->sale_count],
+                ['label' => 'Líneas con costo histórico', 'value' => $totals->known_cost_lines.' / '.$totals->total_lines],
+                ['label' => "Ventas sin base suficiente · $currency", 'value' => (float) $totals->unsupported_revenue],
+                ['label' => "Devoluciones sin desglose comercial · $currency", 'value' => (float) $totals->unallocated_refunds],
+                ['label' => "Gastos operativos registrados · $currency", 'value' => (float) $expenses],
+                ['label' => "Resultado registrado después de gastos · $currency", 'value' => $verifiableDifference !== null
+                    && (int) $totals->verified_sales === (int) $totals->sale_count
+                    ? (float) bcsub($verifiableDifference, $expenses, 2) : 'No determinado'],
+                ['label' => 'Utilidad bruta y margen sobre base fiscal neta', 'value' => 'No determinados'],
             ],
             'branch' => $scope->payload(),
+            'notice' => 'La diferencia usa el total comercial descontado y el costo histórico registrado. La base fiscal neta no puede conciliarse con estos datos. Los gastos incluyen egresos operativos activos registrados y se descuentan del resultado solo con cobertura suficiente.',
         ]);
     }
 
@@ -2048,7 +2070,7 @@ class ReportController extends Controller
     {
         $exportRequest = clone $request;
         $exportRequest->query->set('__export', '1');
-        if (in_array($method, ['expenses', 'confirmations'], true)) {
+        if (in_array($method, ['expenses', 'confirmations', 'daily', 'profit'], true)) {
             $exportRequest->attributes->set('administrative_report_export', true);
         }
         $exportRequest->headers->set('X-Inertia', 'true');
@@ -2072,7 +2094,7 @@ class ReportController extends Controller
 
     private function normalizeTableExportPayload(array $props, array $data): array
     {
-        $literalStrings = in_array($props['routeName'] ?? null, ['reports.expenses', 'reports.confirmations'], true);
+        $literalStrings = in_array($props['routeName'] ?? null, ['reports.expenses', 'reports.confirmations', 'reports.daily', 'reports.profit'], true);
         $columns = collect($props['columns'] ?? [])
             ->reject(fn (array $column) => ($column['type'] ?? null) === 'link')
             ->values();
@@ -2081,7 +2103,7 @@ class ReportController extends Controller
             ->map(fn (array $row) => $columns
                 ->map(fn (array $column) => $literalStrings && ! isset($column['type'])
                     ? (string) ($row[$column['key']] ?? '')
-                    : TableExporter::value($row[$column['key']] ?? null, $column['type'] ?? null))
+                    : TableExporter::value($row[$column['key']] ?? $column['missing'] ?? null, $column['type'] ?? null))
                 ->all())
             ->all();
 
@@ -2107,7 +2129,7 @@ class ReportController extends Controller
                 ->reject(fn (array $item) => (bool) ($item['hidden'] ?? false))
                 ->map(fn (array $item) => [
                     'label' => $item['label'] ?? '',
-                    'value' => TableExporter::value($item['value'] ?? null, $item['type'] ?? null),
+                    'value' => TableExporter::value($item['value'] ?? $item['missing'] ?? null, $item['type'] ?? null),
                 ])
                 ->values()
                 ->all(),

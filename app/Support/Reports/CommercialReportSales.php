@@ -1,0 +1,66 @@
+<?php
+
+namespace App\Support\Reports;
+
+use App\Models\RouteCommercialCorrection;
+use Illuminate\Database\Query\Builder;
+use Illuminate\Support\Facades\DB;
+
+final class CommercialReportSales
+{
+    public static function inPeriod(BranchReportScope $scope, ReportDateRange $range): Builder
+    {
+        $origins = DB::table('route_commercial_corrections as first')
+            ->join('sales as original', 'original.id', '=', 'first.superseded_sale_id')
+            ->where('first.business_id', $scope->businessId)->where('first.branch_id', $scope->branch->id)
+            ->whereColumn('original.business_id', 'first.business_id')->whereColumn('original.branch_id', 'first.branch_id')
+            ->whereNotExists(fn ($earlier) => $earlier->selectRaw('1')->from('route_commercial_corrections as earlier')
+                ->whereColumn('earlier.replacement_sale_id', 'first.superseded_sale_id'))
+            ->groupBy('first.pre_sale_id')->selectRaw('first.pre_sale_id,
+                case when count(*) = 1 then min(original.created_at) end as created_at');
+        $recognized = 'case when replacement.id is null then sales.created_at else origin.created_at end';
+        $sales = DB::table('sales')
+            ->leftJoin('route_commercial_corrections as replacement', fn ($join) => $join
+                ->on('replacement.replacement_sale_id', '=', 'sales.id')
+                ->on('replacement.business_id', '=', 'sales.business_id')
+                ->on('replacement.branch_id', '=', 'sales.branch_id'))
+            ->leftJoinSub($origins, 'origin', 'origin.pre_sale_id', '=', 'replacement.pre_sale_id')
+            ->where('sales.business_id', $scope->businessId)->where('sales.branch_id', $scope->branch->id)
+            ->where(fn ($query) => $query->where('sales.status', 'completed')->orWhereNull('sales.status'))
+            ->whereNotExists(fn ($prior) => $prior->selectRaw('1')->from('route_commercial_corrections as prior')
+                ->whereColumn('prior.superseded_sale_id', 'sales.id'))
+            ->whereRaw("$recognized >= ? and $recognized < ?", [$range->start, $range->endExclusive()])
+            ->select('sales.id', 'sales.business_number', 'sales.customer_name', 'sales.total', 'sales.is_credit_sale')
+            ->selectRaw("$recognized as recognized_at");
+
+        return DB::query()->fromSub($sales, 'commercial_sales');
+    }
+
+    public static function paymentComponents(BranchReportScope $scope, Builder $sales): Builder
+    {
+        $saleDates = (clone $sales)->select('id', 'recognized_at');
+        $direct = DB::table('sale_payments')
+            ->joinSub($saleDates, 'sale_dates', 'sale_dates.id', '=', 'sale_payments.sale_id')
+            ->where('sale_payments.business_id', $scope->businessId)->where('sale_payments.status', 'captured')
+            ->selectRaw("sale_id, case when method = 'bank_transfer' then 'transfer' else method end as method, amount");
+        $carried = DB::table('sale_payments')
+            ->join('route_commercial_corrections as prior', 'prior.superseded_sale_id', '=', 'sale_payments.sale_id')
+            ->join('route_commercial_corrections as current', fn ($join) => $join
+                ->on('current.pre_sale_id', '=', 'prior.pre_sale_id')->on('current.business_id', '=', 'prior.business_id')
+                ->on('current.branch_id', '=', 'prior.branch_id'))
+            ->joinSub($saleDates, 'sale_dates', 'sale_dates.id', '=', 'current.replacement_sale_id')
+            ->where('sale_payments.business_id', $scope->businessId)->where('sale_payments.status', 'captured')
+            ->where('prior.business_id', $scope->businessId)->where('prior.branch_id', $scope->branch->id)
+            ->whereExists(RouteCommercialCorrection::recognizedPayment())
+            ->selectRaw("current.replacement_sale_id as sale_id,
+                case when sale_payments.method = 'bank_transfer' then 'transfer' else sale_payments.method end as method, sale_payments.amount");
+
+        foreach ([$direct, $carried] as $components) {
+            $components->whereNull('sale_payments.route_post_conversion_collection_id')
+                ->where(fn ($query) => $query->whereNull('sale_payments.route_delivery_collection_id')
+                    ->orWhereRaw('coalesce(sale_payments.collected_at, sale_payments.created_at) <= sale_dates.recognized_at'));
+        }
+
+        return DB::query()->fromSub($direct->unionAll($carried), 'components');
+    }
+}

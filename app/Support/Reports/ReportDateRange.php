@@ -18,6 +18,11 @@ class ReportDateRange
     ) {
     }
 
+    public function endExclusive(): Carbon
+    {
+        return $this->end->copy()->addSecond()->startOfSecond();
+    }
+
     public static function monthToDate(Request $request, ?Business $business): self
     {
         $timezone = tenantTimezone($business);

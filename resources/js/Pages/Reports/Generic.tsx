@@ -11,6 +11,7 @@ type Column = {
     type?: 'money' | 'number' | 'quantity' | 'link' | 'reservations';
     link_label?: string;
     decimals?: number;
+    missing?: string;
 };
 
 type SummaryItem = {
@@ -18,6 +19,7 @@ type SummaryItem = {
     value: number | string | null;
     money?: boolean;
     hidden?: boolean;
+    missing?: string;
 };
 
 type Option = {
@@ -441,7 +443,7 @@ export default function GenericReport({
                                 <div key={item.label} className="rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
                                     <div className="text-xs font-semibold uppercase text-slate-500">{item.label}</div>
                                     <div className="mt-2 text-2xl font-semibold text-slate-950">
-                                        {item.money ? formatCurrency(item.value, country) : formatValue(item.value)}
+                                        {item.value === null && item.missing ? item.missing : item.money ? formatCurrency(item.value, country) : formatValue(item.value)}
                                     </div>
                                 </div>
                             ))}
@@ -590,7 +592,8 @@ function formatCell(value: unknown, column: Column, country: string): string {
     }
 
     if (column.type === 'number') {
-        return Number(value ?? 0).toLocaleString('en-US', { minimumFractionDigits: column.decimals ?? 0, maximumFractionDigits: column.decimals ?? 2 });
+        if (value === null || value === undefined || value === '') return column.missing ?? '-';
+        return Number(value).toLocaleString('en-US', { minimumFractionDigits: column.decimals ?? 0, maximumFractionDigits: column.decimals ?? 2 });
     }
 
     if (column.type === 'quantity') {

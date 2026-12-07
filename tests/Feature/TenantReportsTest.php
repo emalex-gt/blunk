@@ -7,6 +7,7 @@ use App\Models\Branch;
 use App\Models\BranchProductPrice;
 use App\Models\CashExpense;
 use App\Models\CashExpenseCategory;
+use App\Models\CashMovement;
 use App\Models\CashRegisterSession;
 use App\Models\HistoricalProductPurchaseCost;
 use App\Models\CreditReceipt;
@@ -27,14 +28,18 @@ use App\Models\Supplier;
 use App\Models\Purchase;
 use App\Models\PurchaseItem;
 use App\Models\RouteCommercialCorrection;
+use App\Models\RouteCashSettlement;
+use App\Models\RoutePreSaleCollection;
 use App\Models\Sale;
 use App\Models\SaleItem;
 use App\Models\SalePayment;
+use App\Models\SaleRefund;
 use App\Models\TenantModule;
 use App\Models\TenantSetting;
 use App\Models\User;
 use App\Services\BranchAccessService;
 use App\Services\PaymentConfirmationService;
+use App\Services\Routes\RouteCashSettlementService;
 use App\Support\BranchInventory;
 use App\Support\Permissions;
 use Illuminate\Foundation\Testing\RefreshDatabase;
@@ -720,7 +725,7 @@ class TenantReportsTest extends TestCase
             'expected_cash' => 0,
             'opened_at' => $utcTimestamp,
         ]);
-        $this->sale($business, $main, $user, $product, total: 100, method: 'cash', createdAt: $utcTimestamp);
+        $sale = $this->sale($business, $main, $user, $product, total: 100, method: 'cash', createdAt: $utcTimestamp);
         $purchase = Purchase::query()->create([
             'business_id' => $business->id,
             'branch_id' => $main->id,
@@ -741,18 +746,32 @@ class TenantReportsTest extends TestCase
             'created_by' => $user->id,
         ]);
         $expense->forceFill(['created_at' => $utcTimestamp, 'updated_at' => $utcTimestamp])->save();
+        $openingAt = $localDay->copy()->subDay()->utc()->toDateTimeString();
+        $session->update(['opened_at' => $openingAt]);
+        foreach ([
+            ['opening', 50, null, null, $openingAt],
+            ['sale_cash', 100, 'sale', $sale->id, $utcTimestamp],
+            ['purchase_cash', -30, 'purchase', $purchase->id, $utcTimestamp],
+            ['expense', -10, 'cash_expense', $expense->id, $utcTimestamp],
+            ['expense_cancel', 10, 'cash_expense', $expense->id, $utcTimestamp],
+        ] as [$type, $amount, $source, $sourceId, $at]) {
+            CashMovement::create(['business_id' => $business->id, 'branch_id' => $main->id,
+                'cash_register_session_id' => $session->id, 'type' => $type, 'amount' => $amount,
+                'reference_type' => $source, 'reference_id' => $sourceId])->forceFill(['created_at' => $at])->save();
+        }
 
         $this->actingAs($user)
             ->get(route('reports.daily', ['date' => $localDay->toDateString(), 'payment_method' => 'cash']))
             ->assertOk()
             ->assertInertia(fn (Assert $page) => $page
                 ->component('Reports/Generic')
-                ->where('summary.0.value', 50)
-                ->where('summary.1.value', 100)
-                ->where('summary.2.value', 0)
-                ->where('summary.3.value', 30)
-                ->where('summary.4.value', 10)
-                ->where('summary.5.value', 110));
+                ->where('rows.total', 5)
+                ->where('summary.0.value', 100)
+                ->where('summary.1.value', 110)
+                ->where('summary.2.value', 40)
+                ->where('summary.3.value', 70)
+                ->where('summary.4.value', 50)
+                ->where('summary.5.value', 120));
     }
 
     public function test_daily_report_non_cash_ignores_cash_only_movements(): void
@@ -768,10 +787,10 @@ class TenantReportsTest extends TestCase
             ->assertOk()
             ->assertInertia(fn (Assert $page) => $page
                 ->component('Reports/Generic')
-                ->where('summary.0.hidden', true)
-                ->where('summary.1.value', 80)
-                ->where('summary.2.hidden', true)
-                ->where('summary.5.value', 80));
+                ->where('summary.0.value', 80)
+                ->where('rows.total', 1)
+                ->where('summary.1.hidden', true)
+                ->where('summary.4.value', null));
     }
 
     public function test_profit_report_uses_stored_sale_line_cost_snapshot(): void
@@ -779,6 +798,7 @@ class TenantReportsTest extends TestCase
         [$business, $user, $main] = $this->tenant();
         $product = $this->product($business, $main, stock: 10, salePrice: 200);
         $this->sale($business, $main, $user, $product, total: 200, unitCost: 123, profit: 77);
+        $this->sale($business, $main, $user, $product, total: 71, unitCost: 0);
         $product->update(['cost_price' => 999]);
 
         $this->actingAs($user)
@@ -788,8 +808,138 @@ class TenantReportsTest extends TestCase
                 ->component('Reports/Generic')
                 ->where('summary.1.value', 123)
                 ->where('summary.2.value', 77)
-                ->where('rows.data.0.cost', 123)
-                ->where('rows.data.0.profit', 77));
+                ->where('rows.data.0.cost', null)
+                ->where('rows.data.0.profit', null)
+                ->where('rows.data.1.cost', 123)
+                ->where('rows.data.1.profit', 77));
+    }
+
+    public function test_daily_report_separates_mixed_sales_credit_and_custody_from_later_cash(): void
+    {
+        [$business, $user, $main] = $this->tenant('owner');
+        $customer = $this->customer($business);
+        $product = $this->product($business, $main);
+        $at = '2026-06-15 18:00:00';
+        $sale = $this->sale($business, $main, $user, $product, total: 100, createdAt: $at);
+        $sale->payments()->update(['amount' => 40]);
+        $sale->payments()->create(['business_id' => $business->id, 'method' => 'card', 'amount' => 60]);
+        $creditSale = $this->sale($business, $main, $user, $product, total: 80, method: 'credit', customer: $customer, createdAt: $at);
+        $creditSale->update(['is_credit_sale' => true]);
+        $account = CustomerCreditAccount::create(['business_id' => $business->id, 'customer_id' => $customer->id]);
+        foreach (['completed' => 'transfer', CustomerCreditPayment::PENDING_APPLICATION => 'check'] as $status => $method) {
+            $payment = CustomerCreditPayment::create([
+                'business_id' => $business->id, 'branch_id' => $main->id, 'customer_id' => $customer->id,
+                'customer_credit_account_id' => $account->id, 'payment_method' => $method, 'amount' => 25,
+                'deferred_application' => $method === 'check', 'status' => $status,
+            ]);
+            $payment->forceFill(['created_at' => '2026-06-16 16:00:00'])->save();
+            if ($method === 'check') {
+                app(PaymentConfirmationService::class)->creditPayment($payment->fresh());
+            }
+        }
+        $preSale = PreSale::create([
+            'business_id' => $business->id, 'branch_id' => $main->id, 'customer_id' => $customer->id,
+            'seller_id' => $user->id, 'status' => 'draft', 'subtotal' => 45, 'discount_total' => 0, 'total' => 45,
+        ]);
+        $collection = RoutePreSaleCollection::create([
+            'business_id' => $business->id, 'branch_id' => $main->id, 'pre_sale_id' => $preSale->id,
+            'collected_by' => $user->id, 'recorded_by' => $user->id, 'amount' => 45, 'payment_method' => 'cash',
+            'collected_at' => $at, 'status' => 'captured', 'custody_status' => 'held_by_collector',
+        ]);
+        CashMovement::create(['business_id' => $business->id, 'branch_id' => $main->id,
+            'type' => 'sale_cash', 'amount' => 40, 'reference_type' => 'sale', 'reference_id' => $sale->id])
+            ->forceFill(['created_at' => $at])->save();
+        $this->travelTo(\Illuminate\Support\Carbon::parse('2026-06-16 17:00:00', 'UTC'));
+        CashRegisterSession::create(['business_id' => $business->id, 'branch_id' => $main->id, 'opened_by' => $user->id,
+            'status' => 'open', 'opening_amount' => 0, 'opened_at' => now()]);
+        $settlement = RouteCashSettlement::create(['business_id' => $business->id, 'branch_id' => $main->id,
+            'collector_user_id' => $user->id, 'recorded_by' => $user->id, 'expected_amount' => 45, 'status' => 'draft']);
+        $settlement->items()->create(['route_pre_sale_collection_id' => $collection->id, 'amount_snapshot' => 45, 'is_active' => true]);
+        app(RouteCashSettlementService::class)->confirm($settlement, $user, $user->id, 45, null, 'rep-b-settlement');
+        $this->travelBack();
+        $this->actingAs($user)->get(route('reports.daily', ['date' => '2026-06-15']))->assertOk()
+            ->assertInertia(fn (Assert $page) => $page->where('rows.total', 4)
+                ->where('summary.0.value', 180)->where('summary.3.value', 40)
+                ->where('summary.4.value', null)->where('summary.5.value', null)
+                ->where('summary.6.value', 80)->where('summary.7.value', 45));
+        $this->get(route('reports.daily', ['date' => '2026-06-15', 'payment_method' => 'card']))->assertOk()
+            ->assertInertia(fn (Assert $page) => $page->where('rows.total', 1)
+                ->where('rows.data.0.total', 60)->where('summary.0.value', 60));
+        $dayTwo = ['date_from' => '2026-06-16', 'date_to' => '2026-06-16'];
+        $this->get(route('reports.daily', $dayTwo))->assertOk()
+            ->assertInertia(fn (Assert $page) => $page->where('rows.total', 2)
+                ->where('summary.0.value', 0)->where('summary.3.value', 45)->where('summary.7.value', 25));
+        $csv = $this->get(route('reports.export', ['report' => 'daily', 'format' => 'csv', 'page' => 2] + $dayTwo))
+            ->assertOk()->streamedContent();
+        $this->assertStringContainsString('route_cash_settlement', $csv);
+        $this->assertStringContainsString('Abono de cliente', $csv);
+        $this->assertStringNotContainsString('Cheque', $csv);
+        $this->get(route('reports.profit', $dayTwo))->assertOk()
+            ->assertInertia(fn (Assert $page) => $page->where('rows.total', 0)->where('summary.0.value', 0));
+    }
+
+    public function test_profit_and_daily_preserve_replaced_sale_date_costs_and_cash_refund(): void
+    {
+        [$business, $user, $main, $other] = $this->tenant('owner');
+        $customer = $this->customer($business);
+        $product = $this->product($business, $main);
+        $sale = $this->sale($business, $main, $user, $product, total: 90, customer: $customer, createdAt: '2026-06-01 05:45:00');
+        $payment = $sale->payments()->sole();
+        $replacement = $this->sale($business, $main, $user, $product, total: 70, unitCost: 42, customer: $customer, createdAt: '2026-06-03 15:00:00');
+        $replacement->payments()->delete();
+        $replacement->update(['subtotal_before_discount' => 100, 'discount_amount' => 30]);
+        $replacement->items()->update(['total_before_discount' => 100, 'total_after_discount' => 70, 'discount_amount' => 30]);
+        $sale->update(['status' => 'cancelled']);
+        $preSale = PreSale::create([
+            'business_id' => $business->id, 'branch_id' => $main->id, 'customer_id' => $customer->id,
+            'seller_id' => $user->id, 'status' => 'draft', 'subtotal' => 90, 'discount_total' => 0, 'total' => 90,
+        ]);
+        $correction = RouteCommercialCorrection::create([
+            'business_id' => $business->id, 'branch_id' => $main->id, 'pre_sale_id' => $preSale->id,
+            'superseded_sale_id' => $sale->id, 'replacement_sale_id' => $replacement->id, 'created_by' => $user->id,
+            'reason' => 'Ajuste', 'stock_changes' => [], 'financial_snapshot' => ['payment_ids' => [$payment->id]],
+        ]);
+        $session = CashRegisterSession::create([
+            'business_id' => $business->id, 'branch_id' => $main->id, 'opened_by' => $user->id,
+            'status' => 'open', 'opening_amount' => 45, 'opened_at' => '2026-06-03 15:00:00',
+        ]);
+        $refund = SaleRefund::create([
+            'business_id' => $business->id, 'branch_id' => $main->id, 'sale_id' => $replacement->id, 'sale_payment_id' => $payment->id,
+            'route_commercial_correction_id' => $correction->id, 'status' => 'confirmed', 'amount' => 20,
+            'original_payment_method' => 'cash', 'refund_method' => 'cash', 'refund_source' => 'branch_cash',
+            'reason' => 'Devolución parcial', 'evidence' => 'Recibo de devolución', 'cash_register_session_id' => $session->id,
+            'refunded_at' => '2026-06-03 16:00:00', 'refunded_by' => $user->id, 'idempotency_key' => 'rep-b-refund',
+        ]);
+        $outflow = CashMovement::create(['business_id' => $business->id, 'branch_id' => $main->id,
+            'type' => 'sale_refund_cash', 'amount' => -20, 'reference_type' => 'sale_refund', 'reference_id' => $refund->id,
+            'cash_register_session_id' => $session->id]);
+        $outflow->forceFill(['created_at' => '2026-06-03 16:00:00'])->save();
+        $refund->update(['cash_movement_id' => $outflow->id]);
+        $filters = ['date_from' => '2026-05-31', 'date_to' => '2026-06-03'];
+        foreach (['active' => 8, 'cancelled' => 99] as $status => $amount) {
+            CashExpense::create(['business_id' => $business->id, 'branch_id' => $main->id, 'description' => 'Gasolina',
+                'status' => $status, 'amount' => $amount])->forceFill(['created_at' => '2026-06-02 18:00:00'])->save();
+        }
+        $this->actingAs($user)->get(route('reports.profit', ['group_by' => 'month'] + $filters))->assertOk()
+            ->assertInertia(fn (Assert $page) => $page->where('rows.total', 1)
+                ->where('rows.data.0.date', '2026-05-01')->where('rows.data.0.count', 1)
+                ->where('rows.data.0.total', 70)->where('rows.data.0.cost', 42)->where('rows.data.0.profit', 28)
+                ->where('rows.data.0.margin', 40)->where('summary.8.value', 8)->where('summary.9.value', 20));
+        $this->get(route('reports.daily', $filters))->assertOk()
+            ->assertInertia(fn (Assert $page) => $page->where('rows.total', 2)
+                ->where('rows.data.1.date', '2026-05-31 23:45')->where('rows.data.1.payment_method', 'Efectivo: 90.00')
+                ->where('summary.0.value', 70)->where('summary.2.value', 20));
+        $export = ['report' => 'profit', 'group_by' => 'month'] + $filters;
+        $csv = $this->get(route('reports.export', ['format' => 'csv'] + $export))->assertOk()->streamedContent();
+        $this->assertStringContainsString('2026-05-01,1,70,42,28,40,0,GTQ', $csv);
+        foreach (['excel', 'pdf'] as $format) {
+            $this->get(route('reports.export', ['format' => $format] + $export))->assertOk()->assertDownload();
+        }
+        $this->getJson(route('reports.daily', ['date_from' => '2026-01-31', 'date_to' => '2026-04-30']))->assertOk();
+        $this->getJson(route('reports.export', ['report' => 'daily', 'format' => 'csv', 'date_from' => '2026-01-31', 'date_to' => '2026-05-01']))
+            ->assertUnprocessable()->assertJsonValidationErrors(['date_from', 'date_to']);
+        app(BranchAccessService::class)->replaceAccess($user, false, [$main->id], $main->id);
+        $this->actingAs($user->refresh())->get(route('reports.profit', ['branch_id' => $other->id] + $filters))->assertForbidden();
     }
 
     public function test_warehouse_money_uses_active_branch_stock_and_default_price(): void
