@@ -2,7 +2,6 @@
 
 namespace App\Support\Reports;
 
-use App\Models\Customer;
 use Illuminate\Database\Query\Builder;
 use Illuminate\Support\Facades\DB;
 
@@ -12,17 +11,7 @@ final class ParetoReport
 
     public function cohorts(): Builder
     {
-        $generic = Customer::query()->where('business_id', $this->businessId)->genericFinalConsumer()->select('id');
-        $classified = (clone $this->sales)
-            ->leftJoin('customers as identity', fn ($join) => $join->on('identity.id', '=', 'commercial_sales.customer_id')
-                ->where('identity.business_id', $this->businessId))
-            ->leftJoinSub($generic, 'generic', 'generic.id', '=', 'identity.id')
-            ->selectRaw("identity.id as customer_id, identity.name as customer, commercial_sales.total,
-                case when generic.id is not null or upper(regexp_replace(btrim(commercial_sales.customer_name), '\s+', ' ', 'g')) = 'CONSUMIDOR FINAL'
-                    then 'final' when identity.id is null or nullif(btrim(identity.name), '') is null
-                    then 'unidentified' else 'identified' end as cohort");
-
-        return DB::query()->fromSub($classified, 'classified_sales');
+        return DB::query()->fromSub(CommercialReportSales::customerCohorts($this->sales, $this->businessId), 'classified_sales');
     }
 
     public function ranking(Builder $cohorts): Builder

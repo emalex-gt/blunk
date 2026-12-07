@@ -30,6 +30,7 @@ use App\Support\PriceLists;
 use App\Support\ProductPurchaseCostHistory;
 use App\Support\Reports\BranchReportScope;
 use App\Support\Reports\CommercialReportSales;
+use App\Support\Reports\CustomerActivityReport;
 use App\Support\Reports\ParetoReport;
 use App\Support\Reports\ProductSalesAnalysis;
 use App\Support\Reports\DailyActivityReport;
@@ -71,6 +72,9 @@ class ReportController extends Controller
         'warehouse-money' => ['method' => 'warehouseMoney', 'permission' => Permissions::REPORTS_WAREHOUSE_MONEY_VIEW, 'title' => 'Dinero en bodega'],
         'sales-by-seller' => ['method' => 'salesBySeller', 'permission' => Permissions::REPORTS_SALES_BY_SELLER_VIEW, 'title' => 'Ventas por vendedor'],
         'sales-by-date' => ['method' => 'salesByDate', 'permission' => Permissions::REPORTS_SALES_BY_DATE_VIEW, 'title' => 'Ventas por fecha'],
+        'customers-new' => ['method' => 'newCustomers', 'permission' => Permissions::REPORTS_SALES_BY_CUSTOMER_VIEW, 'title' => 'Clientes nuevos'],
+        'customers-departures' => ['method' => 'departedCustomers', 'permission' => Permissions::REPORTS_SALES_BY_CUSTOMER_VIEW, 'title' => 'Clientes salidas'],
+        'customer-consistency' => ['method' => 'customerConsistency', 'permission' => Permissions::REPORTS_SALES_BY_CUSTOMER_VIEW, 'title' => 'Constancia'],
         'pareto' => ['method' => 'pareto', 'permission' => Permissions::REPORTS_SALES_BY_CUSTOMER_VIEW, 'title' => 'Pareto (80-20)'],
         'sales-by-customer' => ['method' => 'salesByCustomer', 'permission' => Permissions::REPORTS_SALES_BY_CUSTOMER_VIEW, 'title' => 'Ventas por cliente'],
         'sales-detailed' => ['method' => 'salesDetailed', 'permission' => Permissions::REPORTS_SALES_DETAILED_VIEW, 'title' => 'Ventas detalladas'],
@@ -1852,6 +1856,154 @@ class ReportController extends Controller
         ]);
     }
 
+    public function newCustomers(Request $request): Response
+    {
+        $business = Business::query()->findOrFail(currentBusinessId());
+        [$scope, $branches] = BranchReportScope::selected($request, $business->id);
+        $range = ReportDateRange::forReport($request, $business);
+        [$sales, $currency, $currencies] = $this->analysisSales($request, $business, $scope, $range);
+        $zone = tenantTimezone($business);
+        [$cohort, $summary] = (new CustomerActivityReport($scope, $range, $zone))->newCustomers($sales);
+        $rows = $this->customerAnalysisPage($request, $business, $cohort, fn ($row) => [
+            'first_purchase' => Carbon::parse($row->first_at, 'UTC')->timezone($zone)->toDateString(),
+            'first_sale_id' => (int) $row->first_sale_id, 'purchases' => (int) $row->sales_count,
+            'total' => (float) $row->total, 'currency' => $currency,
+            'coverage' => 'Primera compra registrada',
+        ], (int) $summary->observed_new);
+
+        return $this->customerAnalysisResponse($request, $business, $scope, $branches, 'Clientes nuevos', 'customers-new', [
+            ['key' => 'first_purchase', 'label' => 'Primera compra registrada'],
+            ['key' => 'purchases', 'label' => 'Compras del período', 'type' => 'number'],
+            ['key' => 'total', 'label' => 'Importe del período', 'type' => 'number', 'decimals' => 2],
+            ['key' => 'currency', 'label' => 'Moneda'], ['key' => 'coverage', 'label' => 'Clasificación'],
+        ], $rows, [
+            'filters' => ['date_from' => $range->dateFrom, 'date_to' => $range->dateTo, 'currency' => $currency],
+            'reportFields' => ['currency' => ['label' => 'Moneda del período', 'options' => $currencies]],
+            'summary' => [
+                ['label' => 'Clientes con primera compra registrada en el período', 'value' => (int) $summary->observed_new],
+                ['label' => 'Clientes nuevos acreditados', 'value' => null, 'missing' => 'No determinado'],
+                ['label' => 'Participación sobre compradores identificados (%)', 'value' => $summary->buyers
+                    ? round((int) $summary->observed_new / (int) $summary->buyers * 100, 2) : null, 'missing' => 'No determinada'],
+                ['label' => 'Participación en ventas identificadas (%)', 'value' => bccomp($summary->period_total, '0', 2) > 0
+                    ? ParetoReport::percentage($summary->observed_total, $summary->period_total) : null, 'missing' => 'No determinada'],
+                ['label' => 'Compradores identificados en el período', 'value' => (int) $summary->buyers],
+                ['label' => "Importe de la cohorte · $currency", 'value' => (float) $summary->observed_total],
+                ['label' => "Ventas identificadas del período · $currency", 'value' => (float) $summary->period_total],
+            ],
+            'notice' => 'La primera compra se busca en todo el historial disponible de la sucursal, en todas las monedas. Los importes, compras y porcentajes del período usan la moneda seleccionada. La cobertura histórica es desconocida, por lo que la primera compra registrada puede no ser la primera real.',
+        ]);
+    }
+
+    public function departedCustomers(Request $request): Response
+    {
+        $business = Business::query()->findOrFail(currentBusinessId());
+        [$scope, $branches] = BranchReportScope::selected($request, $business->id);
+        $limits = $request->validate([
+            'min_purchases' => ['nullable', 'integer', 'min:0', 'max:1000000'],
+            'min_days' => ['nullable', 'integer', 'min:0', 'max:36500'],
+        ]);
+        $minPurchases = (int) ($limits['min_purchases'] ?? 5);
+        $minDays = (int) ($limits['min_days'] ?? 60);
+        $cutoff = ReportDateRange::daily($request, $business);
+        $zone = tenantTimezone($business);
+        $buyers = (new CustomerActivityReport($scope, $cutoff, $zone))
+            ->departures(strtoupper($business->currency), $minPurchases, $minDays);
+        $rows = $this->customerAnalysisPage($request, $business, $buyers, fn ($row) => [
+            'last_purchase' => Carbon::parse($row->last_at, 'UTC')->timezone($zone)->toDateString(),
+            'purchases' => (int) $row->purchases, 'days' => (int) $row->days,
+            'total' => collect(json_decode($row->totals, true))->sortKeys()
+                ->map(fn ($amount, $currency) => $amount.' '.$currency)->implode(' · '),
+        ]);
+
+        return $this->customerAnalysisResponse($request, $business, $scope, $branches, 'Clientes salidas', 'customers-departures', [
+            ['key' => 'last_purchase', 'label' => 'Última compra registrada'],
+            ['key' => 'purchases', 'label' => 'Compras históricas', 'type' => 'number'],
+            ['key' => 'days', 'label' => 'Días de inactividad', 'type' => 'number'],
+            ['key' => 'total', 'label' => 'Importes históricos por moneda'],
+        ], $rows, [
+            'filters' => ['date' => $cutoff->dateTo, 'min_purchases' => $minPurchases, 'min_days' => $minDays],
+            'reportFields' => [
+                'min_purchases' => ['label' => 'Más de estas compras', 'type' => 'number'],
+                'min_days' => ['label' => 'Más de estos días de inactividad', 'type' => 'number'],
+            ],
+            'dateLabel' => 'Fecha de corte',
+            'maxRangeLabel' => 'Historial disponible hasta el corte',
+            'summary' => [['label' => 'Clientes sobre ambos umbrales', 'value' => $rows->total()]],
+            'notice' => 'Se cuentan las compras registradas hasta el fin del día de corte local. La falta de históricos puede subestimar la población y afectar la última fecha observada.',
+        ]);
+    }
+
+    public function customerConsistency(Request $request): Response
+    {
+        $business = Business::query()->findOrFail(currentBusinessId());
+        [$scope, $branches] = BranchReportScope::selected($request, $business->id);
+        $range = ReportDateRange::forReport($request, $business);
+        [$sales, $currency, $currencies] = $this->analysisSales($request, $business, $scope, $range);
+        $zone = tenantTimezone($business);
+        $buyers = (new CustomerActivityReport($scope, $range, $zone))->consistency($sales);
+        $summary = DB::query()->fromSub((clone $buyers)->reorder(), 'buyers')
+            ->selectRaw('count(*) as customers, count(score) as indexed, coalesce(sum(total), 0) as total')->first();
+        $rows = $this->customerAnalysisPage($request, $business, $buyers, fn ($row) => [
+            'first_purchase' => Carbon::parse($row->period_first_at, 'UTC')->timezone($zone)->toDateString(),
+            'last_purchase' => Carbon::parse($row->period_last_at, 'UTC')->timezone($zone)->toDateString(),
+            'purchases' => (int) $row->sales_count, 'total' => (float) $row->total, 'average' => (float) $row->average,
+            'days' => (int) $row->days, 'index' => $row->display_score, 'observed_age' => (int) $row->observed_age,
+            'currency' => $currency,
+        ], (int) $summary->customers);
+
+        return $this->customerAnalysisResponse($request, $business, $scope, $branches, 'Constancia', 'customer-consistency', [
+            ['key' => 'first_purchase', 'label' => 'Primera compra del período'], ['key' => 'last_purchase', 'label' => 'Última compra del período'],
+            ['key' => 'purchases', 'label' => 'Compras', 'type' => 'number'],
+            ['key' => 'total', 'label' => 'Importe', 'type' => 'number', 'decimals' => 2],
+            ['key' => 'average', 'label' => 'Importe promedio', 'type' => 'number', 'decimals' => 2],
+            ['key' => 'currency', 'label' => 'Moneda'],
+            ['key' => 'days', 'label' => 'Días hasta la fecha final', 'type' => 'number'],
+            ['key' => 'index', 'label' => 'Índice', 'type' => 'number', 'exact' => true, 'missing' => 'No determinado'],
+            ['key' => 'observed_age', 'label' => 'Días de antigüedad observada', 'type' => 'number'],
+        ], $rows, [
+            'filters' => ['date_from' => $range->dateFrom, 'date_to' => $range->dateTo, 'currency' => $currency],
+            'reportFields' => ['currency' => ['label' => 'Moneda del período', 'options' => $currencies]],
+            'summary' => [
+                ['label' => 'Compradores identificados del período', 'value' => (int) $summary->customers],
+                ['label' => 'Compradores con índice determinado', 'value' => (int) $summary->indexed],
+                ['label' => "Ventas identificadas del período · $currency", 'value' => (float) $summary->total],
+            ],
+            'notice' => 'Intensidad comercial: importe × compras / días² en la moneda elegida. Los días se calculan entre la primera compra del período y la fecha final. La antigüedad observada usa el historial disponible de la sucursal. La antigüedad real y la fidelidad no están acreditadas.',
+        ]);
+    }
+
+    private function customerAnalysisPage(Request $request, Business $business, $query, callable $row, ?int $total = null)
+    {
+        $export = $request->attributes->get('administrative_report_export');
+        $canOpen = ! $export && $this->canOpenCustomerReportFiles($request, $business);
+
+        return $query->paginate($this->administrativeReportPerPage($request), page: $export ? 1 : null, total: $total)
+            ->withQueryString()->through(fn ($buyer) => $row($buyer) + [
+                'customer' => $buyer->customer,
+                'customer_url' => $canOpen ? route('customers.edit', (int) $buyer->customer_id) : null,
+            ]);
+    }
+
+    private function customerAnalysisResponse(Request $request, Business $business, BranchReportScope $scope, $branches,
+        string $title, string $report, array $columns, $rows, array $extra): Response
+    {
+        array_unshift($columns, ['key' => 'customer', 'label' => 'Cliente']);
+        if ($this->canOpenCustomerReportFiles($request, $business)) {
+            $columns[] = ['key' => 'customer_url', 'label' => 'Expediente', 'type' => 'link'];
+        }
+        $extra['filters']['branch_id'] = $scope->branch->id;
+        $extra['reportFields'] = ['branch_id' => ['label' => 'Sucursal', 'options' => $branches]] + $extra['reportFields'];
+        $extra['branch'] = $scope->payload();
+        $extra['notice'] .= ' Alcance: sucursal seleccionada. Las ventas sin moneda fiscal registrada usan la moneda de la empresa.';
+
+        return $this->report($title, 'reports.'.$report, $columns, $rows, $extra);
+    }
+
+    private function canOpenCustomerReportFiles(Request $request, Business $business): bool
+    {
+        return module_enabled('customers', $business->id) && Permissions::userHas($request->user(), Permissions::CUSTOMERS_VIEW);
+    }
+
     public function productsSoldSummary(Request $request): Response
     {
         $business = Business::query()->findOrFail(currentBusinessId());
@@ -2027,6 +2179,7 @@ class ReportController extends Controller
             'notice' => $extra['notice'] ?? null,
             'emptyMessage' => $extra['emptyMessage'] ?? 'No hay datos para los filtros seleccionados.',
             'backUrl' => $extra['backUrl'] ?? null,
+            'dateLabel' => $extra['dateLabel'] ?? 'Fecha',
             'maxRangeLabel' => $extra['maxRangeLabel'] ?? 'Rango máximo: 3 meses',
             'limitDateRange' => $routeName !== 'reports.purchase-cost-history' && isset($extra['filters']['date_from'], $extra['filters']['date_to']),
         ]);
@@ -2173,7 +2326,7 @@ class ReportController extends Controller
     {
         $exportRequest = clone $request;
         $exportRequest->query->set('__export', '1');
-        if (in_array($method, ['expenses', 'confirmations', 'daily', 'profit', 'pareto', 'productsSoldSummary'], true)) {
+        if (in_array($method, ['expenses', 'confirmations', 'daily', 'profit', 'pareto', 'productsSoldSummary', 'newCustomers', 'departedCustomers', 'customerConsistency'], true)) {
             $exportRequest->attributes->set('administrative_report_export', true);
         }
         $exportRequest->headers->set('X-Inertia', 'true');
@@ -2197,15 +2350,15 @@ class ReportController extends Controller
 
     private function normalizeTableExportPayload(array $props, array $data): array
     {
-        $literalStrings = in_array($props['routeName'] ?? null, ['reports.expenses', 'reports.confirmations', 'reports.daily', 'reports.profit', 'reports.pareto', 'reports.products-sold-summary'], true);
+        $literalStrings = in_array($props['routeName'] ?? null, ['reports.expenses', 'reports.confirmations', 'reports.daily', 'reports.profit', 'reports.pareto', 'reports.products-sold-summary', 'reports.customers-new', 'reports.customers-departures', 'reports.customer-consistency'], true);
         $columns = collect($props['columns'] ?? [])
             ->reject(fn (array $column) => ($column['type'] ?? null) === 'link')
             ->values();
 
         $rows = collect($data)
             ->map(fn (array $row) => $columns
-                ->map(fn (array $column) => $literalStrings && ! isset($column['type'])
-                    ? (string) ($row[$column['key']] ?? '')
+                ->map(fn (array $column) => ($column['exact'] ?? false) || ($literalStrings && ! isset($column['type']))
+                    ? (string) ($row[$column['key']] ?? $column['missing'] ?? '')
                     : TableExporter::value($row[$column['key']] ?? $column['missing'] ?? null, $column['type'] ?? null))
                 ->all())
             ->all();

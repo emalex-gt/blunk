@@ -14,6 +14,7 @@ type Column = {
     type?: 'money' | 'number' | 'quantity' | 'link' | 'reservations';
     link_label?: string;
     decimals?: number;
+    exact?: boolean;
     missing?: string;
 };
 
@@ -78,6 +79,7 @@ type Props = {
     emptyMessage?: string;
     backUrl?: string | null;
     maxRangeLabel?: string;
+    dateLabel?: string;
     limitDateRange?: boolean;
 };
 
@@ -143,6 +145,7 @@ export default function GenericReport({
     emptyMessage = 'No hay datos para los filtros seleccionados.',
     backUrl = null,
     maxRangeLabel = 'Rango máximo: 3 meses',
+    dateLabel = 'Fecha',
     limitDateRange = false,
 }: Props) {
     const page = usePage();
@@ -265,7 +268,7 @@ export default function GenericReport({
 
                         <form onSubmit={submit} className="grid gap-3 md:grid-cols-4">
                             {filterKeys.includes('date') && (
-                                <DateField label="Fecha" value={form.date ?? ''} onChange={(value) => setField('date', value)} error={errors.date} />
+                                <DateField label={dateLabel} value={form.date ?? ''} onChange={(value) => setField('date', value)} error={errors.date} />
                             )}
                             {filterKeys.includes('date_from') && (
                                 <DateField label="Desde" value={form.date_from ?? ''} onChange={(value) => setField('date_from', value)} error={(dateValidationAttempted ? dateErrors.date_from : undefined) ?? errors.date_from} />
@@ -599,6 +602,7 @@ function formatCell(value: unknown, column: Column, country: string): string {
 
     if (column.type === 'number') {
         if (value === null || value === undefined || value === '') return column.missing ?? '-';
+        if (column.exact) return String(value);
         return Number(value).toLocaleString('en-US', { minimumFractionDigits: column.decimals ?? 0, maximumFractionDigits: column.decimals ?? 2 });
     }
 

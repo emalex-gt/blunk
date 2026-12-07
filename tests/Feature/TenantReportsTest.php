@@ -1099,6 +1099,148 @@ class TenantReportsTest extends TestCase
             ->where('rows.data.0.accumulated', null)->where('chart', null));
     }
 
+    public function test_customer_new_report_uses_first_valid_chronological_purchase_in_branch(): void
+    {
+        [$business, $user, $main, $other] = $this->tenant('owner');
+        $product = $this->product($business, $main);
+        $new = Customer::create(['business_id' => $business->id, 'name' => 'Primera registrada']);
+        $returning = Customer::create(['business_id' => $business->id, 'name' => 'Compra anterior']);
+        $this->sale($business, $main, $user, $product, total: 99, status: 'cancelled', customer: $new, createdAt: '2025-01-01 15:00:00');
+        $this->sale($business, $main, $user, $product, total: 40, customer: $new, createdAt: '2026-06-11 15:00:00');
+        $earliest = $this->sale($business, $main, $user, $product, total: 20, customer: $new, createdAt: '2026-06-01 06:00:00');
+        $this->sale($business, $main, $user, $product, total: 10, customer: $new, createdAt: '2026-06-01 06:00:00');
+        $this->sale($business, $other, $user, $this->product($business, $other), total: 11, customer: $new, createdAt: '2024-01-01 15:00:00');
+        $this->sale($business, $main, $user, $product, total: 15, customer: $returning, createdAt: '2025-01-01 15:00:00');
+        $this->sale($business, $main, $user, $product, total: 30, customer: $returning, createdAt: '2026-06-05 15:00:00');
+        $this->sale($business, $main, $user, $product, total: 400, createdAt: '2026-06-06 15:00:00');
+        $this->sale($business, $main, $user, $product, total: 500, customer: Customer::getOrCreateGenericFinalConsumer($business),
+            createdAt: '2026-06-06 15:00:00');
+        $filters = ['date_from' => '2026-06-01', 'date_to' => '2026-06-30'];
+        $this->actingAs($user)->get(route('reports.customers-new', $filters))->assertOk()
+            ->assertInertia(fn (Assert $page) => $page->where('rows.total', 1)
+                ->where('rows.data.0.customer', 'Primera registrada')->where('rows.data.0.first_purchase', '2026-06-01')
+                ->where('rows.data.0.first_sale_id', $earliest->id)->where('rows.data.0.purchases', 3)
+                ->where('rows.data.0.total', 70)->where('rows.data.0.coverage', 'Primera compra registrada')
+                ->where('summary.1.value', null)->where('summary.2.value', 50)->where('summary.3.value', 70));
+        $this->travelTo(\Illuminate\Support\Carbon::parse('2026-06-30 04:00:00', 'UTC'));
+        $this->get(route('reports.customers-new'))->assertOk()
+            ->assertInertia(fn (Assert $page) => $page->where('filters.date_from', '2026-06-01')->where('filters.date_to', '2026-06-29'));
+        $this->travelBack();
+        $this->getJson(route('reports.export', ['report' => 'customers-new', 'format' => 'csv', 'date_from' => '2026-01-31', 'date_to' => '2026-05-01']))
+            ->assertUnprocessable()->assertJsonValidationErrors(['date_from', 'date_to']);
+    }
+
+    public function test_customer_departures_uses_strict_local_cutoff_and_unbounded_purchase_history(): void
+    {
+        [$business, $user, $main] = $this->tenant('owner');
+        $product = $this->product($business, $main);
+        foreach ([
+            ['Cinco compras', 5, '2026-05-01 05:45:00'],
+            ['Sesenta días', 6, '2026-05-01 06:00:00'],
+            ['Sesenta y un días', 6, '2026-05-01 05:45:00'],
+        ] as [$name, $purchases, $at]) {
+            $customer = Customer::create(['business_id' => $business->id, 'name' => $name]);
+            for ($i = 1; $i < $purchases; $i++) {
+                $this->sale($business, $main, $user, $product, total: 10, customer: $customer, createdAt: '2024-01-01 15:00:00');
+            }
+            $this->sale($business, $main, $user, $product, total: 10, customer: $customer, createdAt: $at);
+            $this->sale($business, $main, $user, $product, total: 500, customer: $customer, createdAt: '2026-07-01 06:00:00');
+        }
+        $this->actingAs($user)->get(route('reports.customers-departures', ['date' => '2026-06-30']))->assertOk()
+            ->assertInertia(fn (Assert $page) => $page->where('rows.total', 1)
+                ->where('rows.data.0.customer', 'Sesenta y un días')->where('rows.data.0.last_purchase', '2026-04-30')
+                ->where('rows.data.0.purchases', 6)->where('rows.data.0.days', 61)->where('rows.data.0.total', '60.00 GTQ'));
+        $this->get(route('reports.customers-departures', ['date' => '2026-06-30', 'min_purchases' => 4, 'min_days' => 59]))->assertOk()
+            ->assertInertia(fn (Assert $page) => $page->where('rows.total', 3));
+        $this->getJson(route('reports.customers-departures', ['date' => '2026-06-31', 'min_purchases' => -1]))
+            ->assertUnprocessable()->assertJsonValidationErrors('min_purchases');
+    }
+
+    public function test_customer_consistency_index_is_stable_and_uses_five_decimals_in_exports(): void
+    {
+        [$business, $user, $main] = $this->tenant('owner');
+        $product = $this->product($business, $main);
+        $customer = Customer::create(['business_id' => $business->id, 'name' => 'Cliente histórico']);
+        $sameDay = Customer::create(['business_id' => $business->id, 'name' => 'Compra del corte']);
+        $this->sale($business, $main, $user, $product, total: 1, customer: $customer, createdAt: '2024-01-01 15:00:00');
+        foreach ([['2026-05-01 05:45:00', 82.50, $customer], ['2026-05-02 15:00:00', 120, $customer],
+            ['2026-05-03 15:00:00', 25, $sameDay], ['2026-05-04 15:00:00', 500, $customer]] as [$at, $total, $buyer]) {
+            $this->sale($business, $main, $user, $product, total: $total, customer: $buyer, createdAt: $at);
+        }
+        $filters = ['date_from' => '2026-04-30', 'date_to' => '2026-05-03'];
+        $this->actingAs($user);
+        foreach (['2026-06-20', '2027-01-20'] as $today) {
+            $this->travelTo(\Illuminate\Support\Carbon::parse($today, 'UTC'));
+            $this->get(route('reports.customer-consistency', $filters))->assertOk()
+                ->assertInertia(fn (Assert $page) => $page->where('rows.total', 2)
+                    ->where('rows.data.0.last_purchase', '2026-05-02')->where('rows.data.0.days', 3)
+                    ->where('rows.data.0.index', '45.00000')->where('rows.data.0.average', 101.25)
+                    ->where('rows.data.1.days', 0)->where('rows.data.1.index', null));
+        }
+        $this->travelBack();
+        $csv = $this->get(route('reports.export', ['report' => 'customer-consistency', 'format' => 'csv', 'page' => 2] + $filters))
+            ->assertOk()->streamedContent();
+        $this->assertStringContainsString('45.00000', $csv);
+        $this->assertStringContainsString('No determinado', $csv);
+    }
+
+    public function test_customer_activity_respects_corrections_currency_and_expedient_permissions(): void
+    {
+        [$business, $user, $main, $other] = $this->tenant('owner');
+        [$foreignBusiness, $foreignUser, $foreign] = $this->tenant('owner');
+        $customer = Customer::create(['business_id' => $business->id, 'name' => 'Cliente corregido']);
+        $product = $this->product($business, $main);
+        $original = $this->sale($business, $main, $user, $product, total: 99, status: 'cancelled',
+            customer: $customer, createdAt: '2026-03-02 16:00:00');
+        $replacement = $this->sale($business, $main, $user, $product, total: 60,
+            customer: $customer, createdAt: '2026-06-02 16:00:00');
+        $preSale = PreSale::create([
+            'business_id' => $business->id, 'branch_id' => $main->id, 'customer_id' => $customer->id,
+            'seller_id' => $user->id, 'status' => 'draft', 'subtotal' => 99, 'discount_total' => 0, 'total' => 99,
+        ]);
+        RouteCommercialCorrection::create([
+            'business_id' => $business->id, 'branch_id' => $main->id, 'pre_sale_id' => $preSale->id,
+            'superseded_sale_id' => $original->id, 'replacement_sale_id' => $replacement->id, 'created_by' => $user->id,
+            'reason' => 'Ajuste', 'stock_changes' => [],
+        ]);
+        $sale = $this->sale($business, $main, $user, $product, total: 18,
+            customer: $customer, createdAt: '2026-06-05 16:00:00');
+        $certificate = ElectronicDocument::create([
+            'business_id' => $business->id, 'sale_id' => $sale->id, 'provider' => 'digifact',
+            'environment' => 'testing', 'document_type' => 'FACT', 'status' => 'certified',
+            'request_payload' => ['Header' => ['Currency' => 'USD']],
+        ]);
+        $sale->update(['electronic_document_id' => $certificate->id]);
+        $account = CustomerCreditAccount::create(['business_id' => $business->id, 'customer_id' => $customer->id]);
+        CustomerCreditPayment::create(['business_id' => $business->id, 'branch_id' => $main->id, 'customer_id' => $customer->id,
+            'customer_credit_account_id' => $account->id, 'payment_method' => 'transfer', 'amount' => 100, 'status' => 'completed'])
+            ->forceFill(['created_at' => '2026-06-04 16:00:00'])->save();
+        $foreignCustomer = Customer::create(['business_id' => $foreignBusiness->id, 'name' => 'Comprador ajeno']);
+        $this->sale($foreignBusiness, $foreign, $foreignUser, $this->product($foreignBusiness, $foreign), total: 900,
+            customer: $foreignCustomer, createdAt: '2026-06-04 16:00:00');
+        TenantModule::create(['business_id' => $business->id, 'module' => 'customers', 'is_enabled' => true, 'enabled_at' => now()]);
+        $viewer = User::factory()->create(['business_id' => $business->id, 'current_branch_id' => $main->id, 'role' => 'cashier']);
+        app(BranchAccessService::class)->replaceAccess($viewer, false, [$main->id], $main->id);
+        $filters = ['date_from' => '2026-06-01', 'date_to' => '2026-06-30', 'currency' => 'USD'];
+        $this->actingAs($viewer)->get(route('reports.customers-new', $filters))->assertForbidden();
+        Permissions::assignDirectPermissions($viewer, [Permissions::REPORTS_SALES_BY_CUSTOMER_VIEW]);
+        $this->actingAs($viewer->refresh())->get(route('reports.customer-consistency', $filters))->assertOk()
+            ->assertInertia(fn (Assert $page) => $page->where('rows.total', 1)->where('rows.data.0.customer_url', null)
+                ->where('rows.data.0.purchases', 1)->where('rows.data.0.total', 18)->where('rows.data.0.observed_age', 120));
+        $this->get(route('reports.customers-new', ['branch_id' => $other->id] + $filters))->assertForbidden();
+        $this->get(route('reports.export', ['report' => 'customers-new', 'format' => 'csv'] + $filters))->assertForbidden();
+        $this->actingAs($user)->get(route('reports.customers-new', $filters))->assertOk()
+            ->assertInertia(fn (Assert $page) => $page->where('rows.total', 0)->where('summary.4.value', 1));
+        $cutoff = ['date' => '2026-06-30', 'min_purchases' => 0, 'min_days' => 0];
+        $this->get(route('reports.customers-departures', $cutoff))->assertOk()
+            ->assertInertia(fn (Assert $page) => $page->where('rows.total', 1)->where('rows.data.0.customer_url', route('customers.edit', $customer))
+                ->where('rows.data.0.purchases', 2)->where('rows.data.0.total', '60.00 GTQ · 18.00 USD'));
+        foreach (['excel', 'pdf', 'csv'] as $format) {
+            $this->get(route('reports.export', ['report' => 'customers-departures', 'format' => $format] + $cutoff))
+                ->assertOk()->assertDownload();
+        }
+    }
+
     public function test_product_analysis_ranks_only_verified_homogeneous_quantities(): void
     {
         [$business, $user, $main] = $this->tenant('owner');

@@ -2,6 +2,7 @@
 
 namespace App\Support\Reports;
 
+use App\Models\Customer;
 use App\Models\RouteCommercialCorrection;
 use Illuminate\Database\Query\Builder;
 use Illuminate\Support\Facades\DB;
@@ -9,6 +10,16 @@ use Illuminate\Support\Facades\DB;
 final class CommercialReportSales
 {
     public static function inPeriod(BranchReportScope $scope, ReportDateRange $range): Builder
+    {
+        return self::recognized($scope, $range, includeEarlier: false);
+    }
+
+    public static function through(BranchReportScope $scope, ReportDateRange $range): Builder
+    {
+        return self::recognized($scope, $range, includeEarlier: true);
+    }
+
+    private static function recognized(BranchReportScope $scope, ReportDateRange $range, bool $includeEarlier): Builder
     {
         $origins = DB::table('route_commercial_corrections as first')
             ->join('sales as original', 'original.id', '=', 'first.superseded_sale_id')
@@ -29,7 +40,8 @@ final class CommercialReportSales
             ->where(fn ($query) => $query->where('sales.status', 'completed')->orWhereNull('sales.status'))
             ->whereNotExists(fn ($prior) => $prior->selectRaw('1')->from('route_commercial_corrections as prior')
                 ->whereColumn('prior.superseded_sale_id', 'sales.id'))
-            ->whereRaw("$recognized >= ? and $recognized < ?", [$range->start, $range->endExclusive()])
+            ->whereRaw("$recognized < ?", [$range->endExclusive()])
+            ->when(! $includeEarlier, fn ($query) => $query->whereRaw("$recognized >= ?", [$range->start]))
             ->select('sales.id', 'sales.business_number', 'sales.customer_id', 'sales.customer_name',
                 'sales.customer_doc_number', 'sales.electronic_document_id', 'sales.total', 'sales.is_credit_sale')
             ->selectRaw("$recognized as recognized_at");
@@ -43,6 +55,21 @@ final class CommercialReportSales
             ->selectRaw('count(*) as sales_count, sum(total) as total');
     }
 
+    public static function customerCohorts(Builder $sales, int $businessId): Builder
+    {
+        $generic = Customer::query()->where('business_id', $businessId)->genericFinalConsumer()->select('id');
+        $classified = (clone $sales)
+            ->leftJoin('customers as identity', fn ($join) => $join->on('identity.id', '=', 'commercial_sales.customer_id')
+                ->where('identity.business_id', $businessId))
+            ->leftJoinSub($generic, 'generic', 'generic.id', '=', 'identity.id')
+            ->selectRaw("identity.id as customer_id, identity.name as customer, commercial_sales.id as sale_id,
+                commercial_sales.total, commercial_sales.recognized_at,
+                case when generic.id is not null or upper(regexp_replace(btrim(commercial_sales.customer_name), '\s+', ' ', 'g')) = 'CONSUMIDOR FINAL'
+                    then 'final' when identity.id is null or nullif(btrim(identity.name), '') is null
+                    then 'unidentified' else 'identified' end as cohort");
+        return $classified;
+    }
+
     public static function withDocument(Builder $sales, int $businessId): Builder
     {
         return $sales->leftJoin('electronic_documents as fiscal', fn ($join) => $join
@@ -53,8 +80,12 @@ final class CommercialReportSales
 
     public static function filterCurrency(Builder $sales, string $currency, string $businessCurrency): Builder
     {
-        return $sales->whereRaw("coalesce(nullif(upper(btrim(fiscal.request_payload#>>'{Header,Currency}')), ''), ?) = ?",
-            [$businessCurrency, $currency]);
+        return $sales->whereRaw(self::currencyExpression().' = ?', [$businessCurrency, $currency]);
+    }
+
+    public static function currencyExpression(): string
+    {
+        return "coalesce(nullif(upper(btrim(fiscal.request_payload#>>'{Header,Currency}')), ''), ?)";
     }
 
     public static function paymentComponents(BranchReportScope $scope, Builder $sales): Builder
