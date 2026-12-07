@@ -58,6 +58,7 @@ type Props = {
     rows: Paginator<Record<string, unknown>>;
     summary?: SummaryItem[];
     filters?: Record<string, string | number | null>;
+    reportFields?: Record<string, { label: string; type?: 'number'; options?: Record<string, string> }> | null;
     categories?: Option[];
     customers?: Option[];
     sellers?: Option[];
@@ -121,6 +122,7 @@ export default function GenericReport({
     rows,
     summary = [],
     filters = {},
+    reportFields = null,
     categories = [],
     customers = [],
     sellers = [],
@@ -140,6 +142,7 @@ export default function GenericReport({
     const business = page.props.business as { country?: string | null } | null;
     const errors = page.props.errors as Record<string, string | undefined>;
     const country = business?.country ?? 'GT';
+    const auth = page.props.auth as { permissions?: string[] } | null;
     const fixedFilterValues = useMemo(() => stringifyFilters(fixedFilters), [fixedFilters]);
     const [form, setForm] = useState<Record<string, string>>(() => ({ ...stringifyFilters(filters), ...fixedFilterValues }));
     const [dateValidationAttempted, setDateValidationAttempted] = useState(false);
@@ -149,7 +152,7 @@ export default function GenericReport({
     const visibleSummary = summary.filter((item) => !item.hidden);
     const data = rows?.data ?? [];
 
-    const filterKeys = useMemo(() => Object.keys(filters), [filters]);
+    const filterKeys = useMemo(() => Object.keys(filters).filter((key) => !reportFields?.[key]), [filters, reportFields]);
     const dateErrors = limitDateRange ? reportDateErrors(form.date_from ?? '', form.date_to ?? '') : {};
     const exportFilters = requestFilters(limitDateRange || filterKeys.includes('date') ? stringifyFilters(filters) : form, fixedFilterValues);
 
@@ -231,7 +234,7 @@ export default function GenericReport({
                                     {maxRangeLabel}
                                 </p>
                             </div>
-                            <div className="flex flex-wrap gap-2">
+                            {(!reportFields || auth?.permissions?.includes('reports.export')) && <div className="flex flex-wrap gap-2">
                                 <a
                                     href={exportUrl(routeName, 'excel', exportFilters)}
                                     className="rounded-lg border border-slate-200 px-3 py-2 text-xs font-semibold text-slate-700 transition hover:bg-slate-50"
@@ -250,7 +253,7 @@ export default function GenericReport({
                                         Exportar CSV
                                     </a>
                                 )}
-                            </div>
+                            </div>}
                         </div>
 
                         <form onSubmit={submit} className="grid gap-3 md:grid-cols-4">
@@ -263,6 +266,21 @@ export default function GenericReport({
                             {filterKeys.includes('date_to') && (
                                 <DateField label="Hasta" value={form.date_to ?? ''} onChange={(value) => setField('date_to', value)} error={(dateValidationAttempted ? dateErrors.date_to : undefined) ?? errors.date_to} />
                             )}
+                            {Object.entries(reportFields ?? {}).map(([key, field]) => (
+                                <div key={key}>
+                                    {field.options ? (
+                                        <SelectField label={field.label} value={form[key] ?? ''} onChange={(value) => setField(key, value)}>
+                                            <option value="">Sin filtro</option>
+                                            {Object.entries(field.options).map(([value, label]) => (
+                                                <option key={value} value={value}>{label}</option>
+                                            ))}
+                                        </SelectField>
+                                    ) : (
+                                        <TextField label={field.label} value={form[key] ?? ''} onChange={(value) => setField(key, value)} type={field.type} />
+                                    )}
+                                    {errors[key] && <p className="mt-1 text-xs text-red-600">{errors[key]}</p>}
+                                </div>
+                            ))}
                             {filterKeys.includes('payment_method') && (
                                 <SelectField label="Forma de pago" value={form.payment_method ?? 'all'} onChange={(value) => setField('payment_method', value)}>
                                     {paymentMethods.filter((method) => routeName === 'reports.sales' || method.value !== 'deposit').map((method) => (
@@ -436,7 +454,7 @@ export default function GenericReport({
                                 <thead>
                                     <tr className="bg-slate-50 text-left text-xs font-semibold uppercase text-slate-500">
                                         {columns.map((column) => (
-                                            <th key={column.key} className="px-4 py-3">
+                                            <th key={column.key} className={reportFields && column.type === 'number' ? 'px-4 py-3 text-right' : 'px-4 py-3'}>
                                                 {column.label}
                                             </th>
                                         ))}
@@ -453,7 +471,7 @@ export default function GenericReport({
                                         data.map((row, index) => (
                                             <tr key={index} className="hover:bg-slate-50/70">
                                                 {columns.map((column) => (
-                                                    <td key={column.key} className="whitespace-nowrap px-4 py-3 text-slate-700">
+                                                    <td key={column.key} className={`whitespace-nowrap px-4 py-3 text-slate-700${reportFields && column.type === 'number' ? ' text-right tabular-nums' : ''}`}>
                                                         {renderCell(row, column, country, openReservationExplanation)}
                                                     </td>
                                                 ))}
@@ -572,7 +590,7 @@ function formatCell(value: unknown, column: Column, country: string): string {
     }
 
     if (column.type === 'number') {
-        return Number(value ?? 0).toLocaleString('en-US', { maximumFractionDigits: 2 });
+        return Number(value ?? 0).toLocaleString('en-US', { minimumFractionDigits: column.decimals ?? 0, maximumFractionDigits: column.decimals ?? 2 });
     }
 
     if (column.type === 'quantity') {
@@ -633,12 +651,12 @@ function DateField({ label, value, onChange, error }: { label: string; value: st
     );
 }
 
-function TextField({ label, value, onChange }: { label: string; value: string; onChange: (value: string) => void }) {
+function TextField({ label, value, onChange, type = 'text' }: { label: string; value: string; onChange: (value: string) => void; type?: 'text' | 'number' }) {
     return (
         <label className="block">
             <span className="text-xs font-semibold text-slate-500">{label}</span>
             <input
-                type="text"
+                type={type}
                 value={value}
                 onChange={(event) => onChange(event.target.value)}
                 className="mt-1 h-10 w-full rounded-lg border-slate-200 text-sm shadow-sm focus:border-orange-400 focus:ring-orange-100"

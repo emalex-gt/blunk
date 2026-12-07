@@ -131,6 +131,8 @@ export default function Authenticated({
         hasModule('reports') && can('reports.anomalous_prices.view') ? { label: 'Precios anómalos', href: route('reports.anomalous-prices'), active: route().current('reports.anomalous-prices') } : null,
         hasModule('reports') && can('reports.low_stock.view') ? { label: 'Stock bajo', href: route('reports.low-stock'), active: route().current('reports.low-stock') } : null,
         hasModule('reports') && can('reports.daily.view') ? { label: 'Diario', href: route('reports.daily'), active: route().current('reports.daily') } : null,
+        hasModule('reports') && can('reports.expenses.view') ? { label: 'Gastos', href: route('reports.expenses'), active: route().current('reports.expenses') } : null,
+        hasModule('reports') && can('reports.confirmations.view') ? { label: 'Reporte de confirmaciones', href: route('reports.confirmations'), active: route().current('reports.confirmations') } : null,
         hasModule('reports') && can('reports.profit.view') ? { label: 'Utilidades', href: route('reports.profit'), active: route().current('reports.profit') } : null,
         hasModule('reports') && can('reports.warehouse_money.view') ? { label: 'Dinero en bodega', href: route('reports.warehouse-money'), active: route().current('reports.warehouse-money') } : null,
         hasModule('reports') && can('reports.top_products.view') ? { label: 'Productos más vendidos', href: route('reports.top-products'), active: route().current('reports.top-products') } : null,

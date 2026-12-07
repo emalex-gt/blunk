@@ -5,11 +5,13 @@ namespace App\Http\Controllers;
 use App\Exports\ArrayTableExport;
 use App\Models\Business;
 use App\Models\CashExpense;
+use App\Models\CashExpenseCategory;
 use App\Models\CashRegisterSession;
 use App\Models\Category;
 use App\Models\Customer;
 use App\Models\Product;
 use App\Models\PriceType;
+use App\Models\PaymentConfirmation;
 use App\Models\Purchase;
 use App\Models\Sale;
 use App\Models\RouteCommercialCorrection;
@@ -18,6 +20,7 @@ use App\Models\User;
 use App\Support\CashRegister;
 use App\Support\BranchInventory;
 use App\Services\BranchAccessService;
+use App\Services\PaymentConfirmationService;
 use App\Support\Credits;
 use App\Support\Inventory\DraftReservationLease;
 use App\Support\Inventory\ProductQuantityPolicy;
@@ -27,6 +30,7 @@ use App\Support\PriceLists;
 use App\Support\ProductPurchaseCostHistory;
 use App\Support\Reports\BranchReportScope;
 use App\Support\Reports\ReportDateRange;
+use App\Support\Reports\PaymentConfirmationReport;
 use App\Support\CsvSpreadsheet;
 use App\Support\StockAvailability;
 use App\Services\Dashboard\DashboardContext;
@@ -57,6 +61,8 @@ class ReportController extends Controller
         'inventory-adjustments-detail' => ['method' => 'inventoryAdjustmentsDetail', 'permission' => Permissions::REPORTS_INVENTORY_ADJUSTMENTS_VIEW, 'title' => 'Detalle de ajustes de inventario'],
         'daily' => ['method' => 'daily', 'permission' => Permissions::REPORTS_DAILY_VIEW, 'title' => 'Diario'],
         'profit' => ['method' => 'profit', 'permission' => Permissions::REPORTS_PROFIT_VIEW, 'title' => 'Utilidades'],
+        'expenses' => ['method' => 'expenses', 'permission' => Permissions::REPORTS_EXPENSES_VIEW, 'title' => 'Gastos'],
+        'confirmations' => ['method' => 'confirmations', 'permission' => Permissions::REPORTS_CONFIRMATIONS_VIEW, 'title' => 'Confirmaciones'],
         'warehouse-money' => ['method' => 'warehouseMoney', 'permission' => Permissions::REPORTS_WAREHOUSE_MONEY_VIEW, 'title' => 'Dinero en bodega'],
         'sales-by-seller' => ['method' => 'salesBySeller', 'permission' => Permissions::REPORTS_SALES_BY_SELLER_VIEW, 'title' => 'Ventas por vendedor'],
         'sales-by-date' => ['method' => 'salesByDate', 'permission' => Permissions::REPORTS_SALES_BY_DATE_VIEW, 'title' => 'Ventas por fecha'],
@@ -1300,6 +1306,192 @@ class ReportController extends Controller
         ]);
     }
 
+    public function expenses(Request $request): Response
+    {
+        $business = Business::query()->findOrFail(currentBusinessId());
+        $range = ReportDateRange::forReport($request, $business);
+        $filters = $request->validate([
+            'branch_id' => ['nullable', 'integer'],
+            'category_id' => ['nullable', 'integer'],
+            'session_id' => ['nullable', 'integer'],
+            'operator_id' => ['nullable', 'integer'],
+            'operator' => ['nullable', 'string', 'max:120'],
+            'status' => ['nullable', 'in:active,cancelled'],
+        ]);
+        $activeScope = BranchReportScope::current($business->id);
+        $branches = BranchInventory::branchesEnabled($business->id)
+            ? app(BranchAccessService::class)->authorizedBranches($request->user(), $business->id)
+            : collect([$activeScope->branch]);
+        $branchId = (int) ($filters['branch_id'] ?? $activeScope->branch->id);
+        $branch = $branches->firstWhere('id', $branchId);
+        abort_unless($branch, 403);
+        $scope = new BranchReportScope($business->id, $branch);
+        $statuses = ['active' => 'Activo', 'cancelled' => 'Anulado'];
+        $zone = tenantTimezone($business);
+        $currency = $business->currency;
+        $categories = CashExpenseCategory::query()->where('business_id', $business->id)->orderBy('name')->get(['id', 'name']);
+        $expenses = CashExpense::query()->where('cash_expenses.business_id', $business->id)
+            ->where('cash_expenses.created_at', '>=', $range->start)
+            ->where('cash_expenses.created_at', '<', $range->end->copy()->addSecond()->startOfSecond())
+            ->leftJoin('cash_expense_categories as category', fn ($join) => $join
+                ->on('category.id', '=', 'cash_expenses.cash_expense_category_id')
+                ->on('category.business_id', '=', 'cash_expenses.business_id'))
+            ->leftJoin('users as operator', fn ($join) => $join
+                ->on('operator.id', '=', 'cash_expenses.created_by')
+                ->on('operator.business_id', '=', 'cash_expenses.business_id'));
+        $scope->apply($expenses, 'cash_expenses.branch_id');
+        foreach (['category_id' => 'cash_expense_category_id', 'session_id' => 'cash_register_session_id',
+            'operator_id' => 'created_by', 'status' => 'status'] as $filter => $column) {
+            if (isset($filters[$filter])) {
+                $expenses->where('cash_expenses.'.$column, $filters[$filter]);
+            }
+        }
+        if (filled($filters['operator'] ?? null)) {
+            $expenses->where('operator.name', 'ilike', '%'.$filters['operator'].'%');
+        }
+
+        $categoryLabel = "coalesce(nullif(cash_expenses.category, ''), category.name, 'Sin categoría')";
+        $groups = (clone $expenses)->toBase()->groupByRaw($categoryLabel)->orderBy('label')
+            ->selectRaw("$categoryLabel as label, coalesce(sum(cash_expenses.amount) filter (where cash_expenses.status = ?), 0) as active_amount,
+                coalesce(sum(cash_expenses.amount) filter (where cash_expenses.status = ?), 0) as cancelled_amount",
+                [CashExpense::STATUS_ACTIVE, CashExpense::STATUS_CANCELLED])->get();
+        $activeTotal = $groups->reduce(fn (string $sum, $row) => bcadd($sum, $row->active_amount, 2), '0.00');
+        $cancelledOnly = ($filters['status'] ?? null) === CashExpense::STATUS_CANCELLED;
+        $groupAmount = $cancelledOnly ? 'cancelled_amount' : 'active_amount';
+        $summary = [
+            ['label' => 'Gastos activos · '.$currency, 'value' => $activeTotal.' '.$currency],
+            ...$groups->map(fn ($row) => [
+                'label' => $row->label.($cancelledOnly ? ' (anulados)' : '').' · '.$currency,
+                'value' => bcadd($row->{$groupAmount}, '0', 2).' '.$currency,
+            ]),
+        ];
+        if ($cancelledOnly) {
+            $summary[] = ['label' => 'Gastos anulados · '.$currency, 'value' => $groups->reduce(
+                fn (string $sum, $row) => bcadd($sum, $row->cancelled_amount, 2), '0.00'
+            ).' '.$currency];
+        }
+
+        $rows = $expenses->select('cash_expenses.*', 'operator.name as operator_name')
+            ->selectRaw("$categoryLabel as category_label")
+            ->latest('cash_expenses.created_at')->orderByDesc('cash_expenses.id')
+            ->paginate($this->administrativeReportPerPage($request), page: $request->attributes->get('administrative_report_export') ? 1 : null)->withQueryString()
+            ->through(fn (CashExpense $expense) => [
+                'date' => $expense->created_at->copy()->timezone($zone)->format('Y-m-d H:i'),
+                'description' => $expense->description, 'category' => $expense->category_label,
+                'amount' => $expense->amount, 'currency' => $currency,
+                'operator' => $expense->operator_name, 'branch' => $branch->name,
+                'session' => $expense->cash_register_session_id,
+                'status' => $statuses[$expense->status] ?? $expense->status,
+            ]);
+
+        return $this->report('Gastos', 'reports.expenses', [
+            ['key' => 'date', 'label' => 'Registro local'], ['key' => 'description', 'label' => 'Concepto'],
+            ['key' => 'category', 'label' => 'Categoría'], ['key' => 'amount', 'label' => 'Importe', 'type' => 'number', 'decimals' => 2],
+            ['key' => 'currency', 'label' => 'Moneda'], ['key' => 'operator', 'label' => 'Operador'],
+            ['key' => 'branch', 'label' => 'Sucursal'], ['key' => 'session', 'label' => 'Sesión de caja'],
+            ['key' => 'status', 'label' => 'Estado'],
+        ], $rows, [
+            'branch' => $scope->payload(),
+            'filters' => array_replace(['category_id' => null, 'session_id' => null, 'operator' => null,
+                'operator_id' => null, 'status' => null], $filters, [
+                'branch_id' => $branchId, 'date_from' => $range->dateFrom, 'date_to' => $range->dateTo,
+            ]),
+            'reportFields' => [
+                'branch_id' => ['label' => 'Sucursal', 'options' => $branches->pluck('name', 'id')],
+                'category_id' => ['label' => 'Categoría', 'options' => $categories->pluck('name', 'id')],
+                'session_id' => ['label' => 'Número de sesión', 'type' => 'number'],
+                'operator' => ['label' => 'Operador'],
+                'operator_id' => ['label' => 'Número de operador', 'type' => 'number'],
+                'status' => ['label' => 'Estado', 'options' => $statuses],
+            ],
+            'summary' => $summary,
+            'notice' => 'Importes de gastos registrados en la moneda de la empresa. Las salidas y compensaciones de caja se consultan en sus movimientos.',
+        ]);
+    }
+
+    public function confirmations(Request $request): Response
+    {
+        $business = Business::query()->findOrFail(currentBusinessId());
+        $range = ReportDateRange::forReport($request, $business);
+        [$records, $filters, $branches, $summary] = app(PaymentConfirmationReport::class)->query($request, $range);
+        $zone = tenantTimezone($business);
+        $party = fn ($query) => $query->where('business_id', $business->id)->select('id', 'name');
+        $methods = collect(PaymentConfirmationService::TYPES)->flatMap(
+            fn ($type) => PaymentConfirmationService::methods($business->country, $type)
+        )->pluck('label', 'id');
+        $branchNames = $branches->pluck('name', 'id');
+        $rows = $records->select('payment_confirmations.*', 'confirmation_events.latest_event_at', 'confirmation_events.latest_event_on')
+            ->with(['customer' => $party, 'supplier' => $party, 'registrar' => $party, 'confirmer' => $party,
+                'customerPayment' => fn ($query) => $query->where('business_id', $business->id)
+                    ->where('deferred_application', true)->where('payment_method', 'check')
+                    ->select('id', 'branch_id', 'payment_method', 'deferred_application', 'status', 'applied_at')])
+            ->orderByRaw('coalesce(registered_at, registered_on::timestamp at time zone ?) desc nulls last', [$zone])
+            ->orderByDesc('payment_confirmations.id')
+            ->paginate($this->administrativeReportPerPage($request), page: $request->attributes->get('administrative_report_export') ? 1 : null)->withQueryString()
+            ->through(function (PaymentConfirmation $record) use ($zone, $branchNames, $methods) {
+                $payment = $record->operation_type === 'customer_payment' && $record->payment_method === 'check'
+                    ? $record->customerPayment : null;
+                $financial = $payment && (int) $payment->branch_id === (int) $record->branch_id
+                    && $payment->payment_method === 'check' && $payment->deferred_application;
+                $lastEvent = $record->latest_event_at
+                    ? \Illuminate\Support\Carbon::parse($record->latest_event_at)->timezone($zone)->format('Y-m-d H:i') : null;
+
+                return [
+                    'type' => PaymentConfirmationReport::TYPES[$record->operation_type] ?? $record->operation_type,
+                    'document' => $record->document_number, 'counterparty' => $record->customer?->name ?? $record->supplier?->name,
+                    'reference' => $record->reference, 'amount' => $record->amount, 'currency' => $record->currency,
+                    'method' => $methods->get($record->payment_method, $record->payment_method),
+                    'branch' => $branchNames->get($record->branch_id),
+                    'status' => PaymentConfirmationReport::STATUSES[$record->status] ?? $record->status,
+                    'registered' => $record->registered_at?->timezone($zone)->format('Y-m-d H:i') ?? $record->registered_on,
+                    'confirmed' => $record->confirmed_at?->timezone($zone)->format('Y-m-d H:i') ?? $record->confirmed_on,
+                    'period_event' => max($lastEvent, $record->latest_event_on),
+                    'registrar' => $record->registrar?->name, 'confirmer' => $record->confirmer?->name,
+                    'financial_status' => $financial ? match ($payment->status) {
+                        'pending_application' => 'Pendiente de aplicación',
+                        'completed' => $payment->applied_at ? 'Aplicado' : null,
+                        'cancelled' => 'Anulado',
+                        default => null,
+                    } : null,
+                    'applied' => $financial ? $payment->applied_at?->timezone($zone)->format('Y-m-d H:i') : null,
+                ];
+            });
+        $columns = [
+            'type' => 'Tipo', 'document' => 'Documento', 'counterparty' => 'Contraparte', 'reference' => 'Referencia',
+            'amount' => 'Importe', 'currency' => 'Moneda', 'method' => 'Método', 'branch' => 'Sucursal',
+            'status' => 'Estado administrativo actual', 'registered' => 'Registro local', 'confirmed' => 'Confirmación registrada',
+            'period_event' => 'Último evento en el período', 'registrar' => 'Registró', 'confirmer' => 'Confirmó',
+            'financial_status' => 'Estado financiero actual', 'applied' => 'Aplicación local',
+        ];
+        $fields = [
+            'date_basis' => ['label' => 'Filtrar fecha de', 'options' => ['registered' => 'Registro', 'confirmed' => 'Confirmación']],
+            'branch_id' => ['label' => 'Sucursal', 'options' => $branchNames],
+            'status' => ['label' => 'Estado actual', 'options' => PaymentConfirmationReport::STATUSES],
+            'operation_type' => ['label' => 'Tipo', 'options' => PaymentConfirmationReport::TYPES],
+            'payment_method' => ['label' => 'Método', 'options' => $methods],
+            'document_number' => ['label' => 'Número de documento'], 'reference' => ['label' => 'Referencia'],
+            'customer_name' => ['label' => 'Cliente'], 'supplier_name' => ['label' => 'Proveedor'],
+            'registered_name' => ['label' => 'Registrado por'], 'confirmed_name' => ['label' => 'Confirmado por'],
+            'customer_id' => ['label' => 'Número de cliente', 'type' => 'number'],
+            'supplier_id' => ['label' => 'Número de proveedor', 'type' => 'number'],
+            'registered_by' => ['label' => 'ID de quien registró', 'type' => 'number'],
+            'confirmed_by' => ['label' => 'ID de quien confirmó', 'type' => 'number'],
+        ];
+
+        return $this->report('Confirmaciones', 'reports.confirmations', collect($columns)
+            ->map(fn ($label, $key) => $key === 'amount'
+                ? ['key' => $key, 'label' => $label, 'type' => 'number', 'decimals' => 5]
+                : ['key' => $key, 'label' => $label])->values()->all(), $rows, [
+            'filters' => array_replace(array_fill_keys(array_keys($fields), null), $filters, [
+                'date_from' => $range->dateFrom, 'date_to' => $range->dateTo,
+            ]),
+            'reportFields' => $fields,
+            'exportBranchName' => $branchNames->get($filters['branch_id'] ?? '', 'Sucursales autorizadas'),
+            'summary' => $summary,
+            'notice' => 'Los estados corresponden al momento de la consulta. Los importes resumen registros administrativos, incluidos cheques pendientes. Las reconfirmaciones solo incrementan el conteo de eventos.',
+        ]);
+    }
+
     public function warehouseMoney(Request $request): Response
     {
         $businessId = currentBusinessId();
@@ -1696,6 +1888,7 @@ class ReportController extends Controller
             'rows' => $rows,
             'summary' => $extra['summary'] ?? [],
             'filters' => $extra['filters'] ?? [],
+            'reportFields' => $extra['reportFields'] ?? null,
             'categories' => $extra['categories'] ?? [],
             'customers' => $extra['customers'] ?? [],
             'sellers' => $extra['sellers'] ?? [],
@@ -1846,10 +2039,18 @@ class ReportController extends Controller
         return $request->boolean('__export') ? self::EXPORT_LIMIT : 25;
     }
 
+    private function administrativeReportPerPage(Request $request): int
+    {
+        return $request->attributes->get('administrative_report_export') ? self::EXPORT_LIMIT : 25;
+    }
+
     private function reportExportPayload(Request $request, string $method): array
     {
         $exportRequest = clone $request;
         $exportRequest->query->set('__export', '1');
+        if (in_array($method, ['expenses', 'confirmations'], true)) {
+            $exportRequest->attributes->set('administrative_report_export', true);
+        }
         $exportRequest->headers->set('X-Inertia', 'true');
 
         /** @var Response $inertiaResponse */
@@ -1871,13 +2072,16 @@ class ReportController extends Controller
 
     private function normalizeTableExportPayload(array $props, array $data): array
     {
+        $literalStrings = in_array($props['routeName'] ?? null, ['reports.expenses', 'reports.confirmations'], true);
         $columns = collect($props['columns'] ?? [])
             ->reject(fn (array $column) => ($column['type'] ?? null) === 'link')
             ->values();
 
         $rows = collect($data)
             ->map(fn (array $row) => $columns
-                ->map(fn (array $column) => TableExporter::value($row[$column['key']] ?? null, $column['type'] ?? null))
+                ->map(fn (array $column) => $literalStrings && ! isset($column['type'])
+                    ? (string) ($row[$column['key']] ?? '')
+                    : TableExporter::value($row[$column['key']] ?? null, $column['type'] ?? null))
                 ->all())
             ->all();
 
@@ -1892,6 +2096,7 @@ class ReportController extends Controller
             'generatedAt' => now(tenantTimezone())->format('Y-m-d H:i'),
             'filters' => TableExporter::filters($props['filters'] ?? []),
             'columns' => $columns->pluck('label')->all(),
+            'literalStrings' => $literalStrings,
             'quantityColumnIndexes' => $columns->keys()
                 ->filter(fn (int $index) => ($columns[$index]['type'] ?? null) === 'quantity')
                 ->map(fn (int $index) => $index + 1)
@@ -1947,6 +2152,7 @@ class ReportController extends Controller
                 $sheet,
                 $payload['title'],
                 $payload['quantityColumnIndexes'] ?? [],
+                literalStrings: $payload['literalStrings'] ?? false,
             ), "{$filename}.xlsx");
         }
 

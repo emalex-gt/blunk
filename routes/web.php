@@ -727,6 +727,8 @@ Route::middleware('auth')->group(function () {
             Route::get('/reports/inventory-adjustments', [ReportController::class, 'inventoryAdjustments'])->middleware('permission:reports.inventory_adjustments.view')->name('reports.inventory-adjustments');
             Route::get('/reports/inventory-adjustments/detail', [ReportController::class, 'inventoryAdjustmentsDetail'])->middleware('permission:reports.inventory_adjustments.view')->name('reports.inventory-adjustments-detail');
             Route::get('/reports/daily', [ReportController::class, 'daily'])->middleware('permission:reports.daily.view')->name('reports.daily');
+            Route::get('/reports/expenses', [ReportController::class, 'expenses'])->middleware('permission:reports.expenses.view')->name('reports.expenses');
+            Route::get('/reports/confirmations', [ReportController::class, 'confirmations'])->middleware('permission:reports.confirmations.view')->name('reports.confirmations');
             Route::get('/reports/profit', [ReportController::class, 'profit'])->middleware('permission:reports.profit.view')->name('reports.profit');
             Route::get('/reports/warehouse-money', [ReportController::class, 'warehouseMoney'])->middleware('permission:reports.warehouse_money.view')->name('reports.warehouse-money');
             Route::get('/reports/sales-by-seller', [ReportController::class, 'salesBySeller'])->middleware('permission:reports.sales_by_seller.view')->name('reports.sales-by-seller');

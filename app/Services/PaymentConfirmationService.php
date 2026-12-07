@@ -17,6 +17,8 @@ use App\Support\BranchInventory;
 use App\Support\CheckoutPaymentMethods;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Support\Collection;
+use Illuminate\Http\Request;
+use Illuminate\Validation\Rule;
 use Illuminate\Support\Facades\DB;
 
 class PaymentConfirmationService
@@ -52,6 +54,49 @@ class PaymentConfirmationService
     public function scopedRecords(int $businessId, Collection $branches): Builder
     {
         return PaymentConfirmation::query()->where('business_id', $businessId)->whereIn('branch_id', $branches->pluck('id'));
+    }
+
+    public function filterRecords(Request $request): array
+    {
+        $filters = $request->validate([
+            'date_from' => ['nullable', 'date_format:Y-m-d'],
+            'date_to' => ['nullable', 'date_format:Y-m-d'],
+            'branch_id' => ['nullable', 'integer'],
+            'operation_type' => ['nullable', Rule::in(PaymentConfirmationService::TYPES)],
+            'payment_method' => ['nullable', 'string', 'max:32'],
+            'status' => ['nullable', Rule::in(['pending', 'confirmed', 'observed', 'cancelled'])],
+            'customer_id' => ['nullable', 'integer'],
+            'supplier_id' => ['nullable', 'integer'],
+            'registered_by' => ['nullable', 'integer'],
+            'confirmed_by' => ['nullable', 'integer'],
+            'document_number' => ['nullable', 'string', 'max:255'],
+            'reference' => ['nullable', 'string', 'max:255'],
+            'customer_name' => ['nullable', 'string', 'max:120'],
+            'supplier_name' => ['nullable', 'string', 'max:120'],
+            'registered_name' => ['nullable', 'string', 'max:120'],
+            'confirmed_name' => ['nullable', 'string', 'max:120'],
+        ]);
+        $branches = $this->branchesFor($request->user(), currentBusinessId());
+        $query = $this->scopedRecords(currentBusinessId(), $branches);
+        foreach (['branch_id', 'operation_type', 'payment_method', 'customer_id', 'supplier_id', 'registered_by', 'confirmed_by', 'document_number', 'reference'] as $key) {
+            if (isset($filters[$key])) {
+                $value = $filters[$key];
+                $query->where($key, $key === 'payment_method' ? PaymentConfirmationService::canonicalMethod($value) : $value);
+            }
+        }
+        foreach (['customer_name' => 'customer', 'supplier_name' => 'supplier', 'registered_name' => 'registrar', 'confirmed_name' => 'confirmer'] as $key => $relation) {
+            if (filled($filters[$key] ?? null)) {
+                $search = '%'.$filters[$key].'%';
+                $query->whereHas($relation, fn (Builder $party) => $party
+                    ->where('business_id', currentBusinessId())
+                    ->where(fn (Builder $identity) => $identity->where('name', 'ilike', $search)
+                        ->when($relation === 'customer', fn (Builder $customer) => $customer->orWhere('doc_number', 'ilike', $search))));
+            }
+        }
+        if (isset($filters['date_from'], $filters['date_to']) && $filters['date_from'] > $filters['date_to']) {
+            throw \Illuminate\Validation\ValidationException::withMessages(['date_to' => 'La fecha final debe ser posterior o igual a la inicial.']);
+        }
+        return [$query, $filters, $branches->map->only(['id', 'name'])->values()];
     }
 
     public function availableForMenu(User $user, int $businessId, string $country, ?TenantSetting $settings, array $modules): bool

@@ -6,11 +6,15 @@ use App\Models\Business;
 use App\Models\Branch;
 use App\Models\BranchProductPrice;
 use App\Models\CashExpense;
+use App\Models\CashExpenseCategory;
 use App\Models\CashRegisterSession;
 use App\Models\HistoricalProductPurchaseCost;
 use App\Models\CreditReceipt;
 use App\Models\CreditReceiptLine;
 use App\Models\Customer;
+use App\Models\CustomerCreditAccount;
+use App\Models\CustomerCreditPayment;
+use App\Models\PaymentConfirmation;
 use App\Models\PreSale;
 use App\Models\PreSaleItem;
 use App\Models\PriceType;
@@ -22,12 +26,15 @@ use App\Models\StockMovement;
 use App\Models\Supplier;
 use App\Models\Purchase;
 use App\Models\PurchaseItem;
+use App\Models\RouteCommercialCorrection;
 use App\Models\Sale;
 use App\Models\SaleItem;
 use App\Models\SalePayment;
 use App\Models\TenantModule;
 use App\Models\TenantSetting;
 use App\Models\User;
+use App\Services\BranchAccessService;
+use App\Services\PaymentConfirmationService;
 use App\Support\BranchInventory;
 use App\Support\Permissions;
 use Illuminate\Foundation\Testing\RefreshDatabase;
@@ -46,6 +53,160 @@ class TenantReportsTest extends TestCase
         $this->assertSame('pgsql', DB::connection()->getDriverName());
         $this->withoutVite();
         Permissions::syncDefaults();
+    }
+
+    public function test_expense_report_uses_local_dates_and_totals_only_active_expenses(): void
+    {
+        [$business, $user, $main, $other] = $this->tenant('owner');
+        $category = CashExpenseCategory::create(['business_id' => $business->id, 'name' => 'Transporte']);
+        $session = CashRegisterSession::create([
+            'business_id' => $business->id, 'branch_id' => $main->id, 'opened_by' => $user->id,
+            'status' => 'open', 'opening_amount' => 0, 'expected_cash' => 0, 'opened_at' => now(),
+        ]);
+        foreach ([
+            [$main->id, 'active', '=Gasto', '16.25', '2026-06-01 06:00:00'],
+            [$main->id, 'cancelled', 'Anulado', '18.50', '2026-06-01 08:00:00'],
+            [$main->id, 'active', 'Fuera del día', '99', '2026-06-01 05:59:59'],
+        ] as [$branch, $status, $description, $amount, $at]) {
+            $expense = CashExpense::create([
+                'business_id' => $business->id, 'branch_id' => $branch, 'description' => $description,
+                'cash_expense_category_id' => $category->id, 'category' => $category->name,
+                'cash_register_session_id' => $session->id, 'created_by' => $user->id, 'status' => $status, 'amount' => $amount,
+            ]);
+            $expense->forceFill(['created_at' => $at])->save();
+            DB::table('cash_movements')->insert([
+                'business_id' => $business->id, 'branch_id' => $branch, 'cash_register_session_id' => $session->id,
+                'reference_type' => 'cash_expense', 'reference_id' => $expense->id,
+                'type' => 'expense', 'amount' => '-'.$amount, 'created_at' => $at,
+            ]);
+        }
+        $filters = ['date_from' => '2026-06-01', 'date_to' => '2026-06-01', 'branch_id' => $main->id,
+            'category_id' => $category->id, 'session_id' => $session->id, 'operator' => $user->name];
+        $this->actingAs($user)->get(route('reports.expenses', $filters))->assertOk()
+            ->assertInertia(fn (Assert $page) => $page->where('rows.total', 2)
+                ->where('rows.data.0.status', 'Anulado')->where('rows.data.1.date', '2026-06-01 00:00')
+                ->where('summary.0.value', '16.25 GTQ')->where('summary.1.label', 'Transporte · GTQ'));
+        $export = $this->get(route('reports.export', ['report' => 'expenses', 'format' => 'csv', 'page' => 2] + $filters));
+        $export->assertOk();
+        $csv = $export->streamedContent();
+        $this->assertStringContainsString("'=Gasto", $csv);
+        $this->assertStringContainsString('16.25 GTQ', $csv);
+        $this->assertStringNotContainsString('Fuera del día', $csv);
+        $this->get(route('reports.expenses', $filters + ['status' => 'cancelled']))
+            ->assertInertia(fn (Assert $page) => $page->where('rows.total', 1)
+                ->where('summary.0.value', '0.00 GTQ')->where('summary.2.value', '18.50 GTQ'));
+    }
+
+    public function test_confirmation_report_separates_unique_documents_and_reconfirmation_events(): void
+    {
+        [$business, $user, $main, $other] = $this->tenant('owner');
+        foreach ([[10, 'GTQ', $main], [11, 'GTQ', $main], [12, 'USD', $main], [13, 'GTQ', $other]] as [$component, $currency, $branch]) {
+            $confirmation = PaymentConfirmation::create([
+                'business_id' => $business->id, 'branch_id' => $branch->id, 'operation_type' => 'sale',
+                'operation_id' => 77, 'component_id' => $component, 'document_number' => '00077',
+                'payment_method' => 'check', 'currency' => $currency, 'amount' => '10.50',
+                'registered_at' => '2026-06-01 15:00:00', 'status' => 'confirmed',
+            ]);
+            foreach ([1 => 'confirmed', 2 => 'pending', 3 => 'confirmed'] as $version => $status) {
+                $confirmation->history()->create(['version' => $version, 'to_status' => $status, 'occurred_on' => '2026-06-02']);
+            }
+        }
+        $filters = ['date_from' => '2026-06-01', 'date_to' => '2026-06-30', 'branch_id' => $main->id];
+        $this->actingAs($user)->get(route('reports.confirmations', $filters))->assertOk()
+            ->assertInertia(fn (Assert $page) => $page->where('rows.total', 3)
+                ->where('summary.0.value', 1)->where('summary.1.value', 6)
+                ->where('summary.2.value', '21.00000 GTQ')->where('summary.3.value', '10.50000 USD'));
+        $eventFilters = ['date_from' => '2026-06-02', 'date_to' => '2026-06-02', 'date_basis' => 'confirmed'] + $filters;
+        $this->get(route('reports.confirmations', $eventFilters))->assertOk()
+            ->assertInertia(fn (Assert $page) => $page->where('rows.total', 3)
+                ->where('rows.data.0.period_event', '2026-06-02')->where('summary.0.value', 1)->where('summary.1.value', 6));
+        $csv = $this->get(route('reports.export', ['report' => 'confirmations', 'format' => 'csv'] + $eventFilters))
+            ->assertOk()->streamedContent();
+        $this->assertSame(3, substr_count($csv, ',00077,'));
+        $this->getJson(route('reports.export', ['report' => 'confirmations', 'format' => 'csv',
+            'date_from' => '2026-01-31', 'date_to' => '2026-05-01']))->assertUnprocessable()
+            ->assertJsonValidationErrors(['date_from', 'date_to']);
+    }
+
+    public function test_confirmation_report_keeps_the_original_payment_and_identifies_an_unapplied_check(): void
+    {
+        [$business, $user, $main] = $this->tenant('owner');
+        $this->travelTo(now(tenantTimezone($business))->setDate(2026, 6, 15)->setTime(12, 0));
+        TenantSetting::query()->where('business_id', $business->id)->firstOrFail()->update([
+            'payment_confirmations_enabled' => true, 'payment_confirmation_methods' => ['sale' => ['transfer']],
+        ]);
+        $customer = $this->customer($business);
+        $product = $this->product($business, $main);
+        $sale = $this->sale($business, $main, $user, $product, total: 40, method: 'transfer', customer: $customer);
+        $salePayment = $sale->payments()->sole();
+        $control = app(PaymentConfirmationService::class);
+        $control->salePayment($salePayment);
+        $sale->update(['status' => 'cancelled']);
+        $replacement = $sale->replicate(['business_number']);
+        $replacement->fill(['business_number' => 1024, 'status' => 'completed'])->save();
+        $preSale = PreSale::create([
+            'business_id' => $business->id, 'branch_id' => $main->id, 'customer_id' => $customer->id,
+            'seller_id' => $user->id, 'status' => 'draft', 'subtotal' => 40, 'discount_total' => 0, 'total' => 40,
+        ]);
+        RouteCommercialCorrection::create([
+            'business_id' => $business->id, 'branch_id' => $main->id, 'pre_sale_id' => $preSale->id,
+            'superseded_sale_id' => $sale->id, 'replacement_sale_id' => $replacement->id, 'created_by' => $user->id,
+            'reason' => 'Ajuste', 'stock_changes' => [], 'financial_snapshot' => ['payment_ids' => [$salePayment->id]],
+        ]);
+        $account = CustomerCreditAccount::create([
+            'business_id' => $business->id, 'branch_id' => $main->id, 'customer_id' => $customer->id,
+        ]);
+        $check = CustomerCreditPayment::create([
+            'business_id' => $business->id, 'branch_id' => $main->id, 'customer_id' => $customer->id,
+            'customer_credit_account_id' => $account->id, 'payment_number' => 80, 'payment_method' => 'check',
+            'amount' => 50, 'deferred_application' => true, 'status' => CustomerCreditPayment::PENDING_APPLICATION,
+        ]);
+        $control->creditPayment($check);
+        $this->actingAs($user)->get(route('reports.confirmations'))->assertOk()
+            ->assertInertia(fn (Assert $page) => $page->where('filters.date_from', '2026-06-01')->where('filters.date_to', '2026-06-15')
+                ->where('rows.total', 2)->where('rows.data.0.financial_status', 'Pendiente de aplicación')
+                ->where('rows.data.0.status', 'Pendiente')->where('rows.data.1.document', (string) $sale->business_number)
+                ->where('summary.2.value', '90.00000 GTQ'));
+        foreach (['csv', 'excel', 'pdf'] as $format) {
+            $export = $this->get(route('reports.export', ['report' => 'confirmations', 'format' => $format]));
+            $export->assertOk()->assertDownload();
+            if ($format === 'csv') {
+                $csv = $export->streamedContent();
+                $this->assertStringContainsString('Pendiente de aplicación', $csv);
+                $this->assertStringContainsString('90.00000 GTQ', $csv);
+                $this->assertStringNotContainsString('1024', $csv);
+            }
+        }
+    }
+
+    public function test_administrative_reports_require_permissions_and_limit_branches_and_tenants(): void
+    {
+        [$business, $owner, $main, $other] = $this->tenant('owner');
+        [$foreignBusiness, , $foreignBranch] = $this->tenant('owner');
+        $user = User::factory()->create(['business_id' => $business->id, 'current_branch_id' => $main->id, 'role' => 'cashier']);
+        app(BranchAccessService::class)->replaceAccess($user, false, [$main->id], $main->id);
+        $this->actingAs($user->refresh());
+        foreach (['expenses', 'confirmations'] as $report) {
+            $this->get(route('reports.'.$report))->assertForbidden();
+        }
+        Permissions::assignDirectPermissions($user, [Permissions::REPORTS_EXPENSES_VIEW, Permissions::REPORTS_CONFIRMATIONS_VIEW]);
+        $this->actingAs($user->refresh());
+        $date = now(tenantTimezone($business))->startOfDay()->addHours(12)->utc();
+        foreach ([[$business, $main], [$business, $other], [$foreignBusiness, $foreignBranch]] as $i => [$tenant, $branch]) {
+            PaymentConfirmation::create([
+                'business_id' => $tenant->id, 'branch_id' => $branch->id, 'operation_type' => 'purchase',
+                'operation_id' => $i + 1, 'payment_method' => 'check', 'currency' => 'GTQ', 'amount' => 20,
+                'registered_at' => $date,
+            ]);
+            CashExpense::create(['business_id' => $tenant->id, 'branch_id' => $branch->id,
+                'description' => 'Gasto '.$i, 'amount' => 10])->forceFill(['created_at' => $date])->save();
+        }
+        foreach (['expenses', 'confirmations'] as $report) {
+            $this->get(route('reports.'.$report))->assertOk()->assertInertia(fn (Assert $page) => $page->where('rows.total', 1));
+            $this->get(route('reports.'.$report, ['branch_id' => $other->id]))->assertForbidden();
+            $this->get(route('reports.'.$report, ['branch_id' => $foreignBranch->id]))->assertForbidden();
+            $this->get(route('reports.export', ['report' => $report, 'format' => 'csv']))->assertForbidden();
+        }
     }
 
     public function test_report_date_range_over_three_months_is_rejected(): void

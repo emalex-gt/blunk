@@ -18,6 +18,7 @@ class ArrayTableExport extends DefaultValueBinder implements Export, FromArray, 
         private readonly array $rows,
         private readonly string $title = 'Reporte',
         private readonly array $quantityColumnIndexes = [],
+        private readonly bool $literalStrings = false,
     ) {
     }
 
@@ -33,9 +34,8 @@ class ArrayTableExport extends DefaultValueBinder implements Export, FromArray, 
 
     public function bindValue(Cell $cell, mixed $value): bool
     {
-        if ($cell->getRow() >= 8
-            && in_array(Coordinate::columnIndexFromString($cell->getColumn()), $this->quantityColumnIndexes, true)
-            && is_string($value)) {
+        if (is_string($value) && ($this->literalStrings || ($cell->getRow() >= 8
+            && in_array(Coordinate::columnIndexFromString($cell->getColumn()), $this->quantityColumnIndexes, true)))) {
             $cell->setValueExplicit($value, DataType::TYPE_STRING);
 
             return true;

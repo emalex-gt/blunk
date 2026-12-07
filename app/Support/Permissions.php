@@ -81,6 +81,8 @@ class Permissions
     public const REPORTS_INVENTORY_ADJUSTMENTS_VIEW = 'reports.inventory_adjustments.view';
     public const REPORTS_PRODUCTS_WITHOUT_SALES_VIEW = 'reports.products_without_sales.view';
     public const REPORTS_DAILY_VIEW = 'reports.daily.view';
+    public const REPORTS_EXPENSES_VIEW = 'reports.expenses.view';
+    public const REPORTS_CONFIRMATIONS_VIEW = 'reports.confirmations.view';
     public const REPORTS_PROFIT_VIEW = 'reports.profit.view';
     public const REPORTS_PRODUCTS_WITHOUT_COST_VIEW = 'reports.products_without_cost.view';
     public const REPORTS_ANOMALOUS_PRICES_VIEW = 'reports.anomalous_prices.view';
@@ -249,6 +251,8 @@ class Permissions
             self::REPORTS_INVENTORY_ADJUSTMENTS_VIEW => ['name' => 'Ver reporte de ajustes de inventario', 'group' => 'Reportes'],
             self::REPORTS_PRODUCTS_WITHOUT_SALES_VIEW => ['name' => 'Ver productos sin ventas', 'group' => 'Reportes', 'description' => 'Permite identificar productos con existencias y sin ventas en el período seleccionado.'],
             self::REPORTS_DAILY_VIEW => ['name' => 'Ver reporte diario', 'group' => 'Reportes'],
+            self::REPORTS_EXPENSES_VIEW => ['name' => 'Ver reporte de gastos', 'group' => 'Reportes'],
+            self::REPORTS_CONFIRMATIONS_VIEW => ['name' => 'Ver reporte de confirmaciones', 'group' => 'Reportes'],
             self::REPORTS_PROFIT_VIEW => [
                 'name' => 'Ver márgenes y rentabilidad',
                 'group' => 'Reportes',
@@ -474,6 +478,8 @@ class Permissions
                 self::REPORTS_INVENTORY_ADJUSTMENTS_VIEW,
                 self::REPORTS_PRODUCTS_WITHOUT_SALES_VIEW,
                 self::REPORTS_DAILY_VIEW,
+                self::REPORTS_EXPENSES_VIEW,
+                self::REPORTS_CONFIRMATIONS_VIEW,
                 self::REPORTS_PROFIT_VIEW,
                 self::REPORTS_PRODUCTS_WITHOUT_COST_VIEW,
                 self::REPORTS_ANOMALOUS_PRICES_VIEW,
