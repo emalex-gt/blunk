@@ -412,6 +412,8 @@ class SystemIntegrityAuditor
             ->leftJoinSub($cashRefunds, 'refunds', fn ($join) => $join->on('refunds.sale_id', '=', 's.id'))
             ->leftJoinSub($cashPayments, 'payments', fn ($join) => $join->on('payments.sale_id', '=', 's.id'))
             ->leftJoinSub($routeCashMovements, 'route_cash', fn ($join) => $join->on('route_cash.sale_id', '=', 's.id'))
+            ->leftJoin('route_commercial_corrections as outgoing', 'outgoing.superseded_sale_id', '=', 's.id')
+            ->leftJoin('route_commercial_corrections as incoming', 'incoming.replacement_sale_id', '=', 's.id')
             ->leftJoin('customers as c', 'c.id', '=', 's.customer_id')
             ->leftJoin('branches as b', 'b.id', '=', 's.branch_id')
             ->where('s.business_id', $businessId)
@@ -424,6 +426,7 @@ class SystemIntegrityAuditor
             ->when($context['branch_id'], fn (Builder $q, $branch) => $q->where('s.branch_id', $branch))
             ->tap(fn (Builder $q) => $this->applyDates($q, 's.created_at', $context))
             ->select('s.*', DB::raw('COALESCE(items.item_count, 0) as item_count'), DB::raw('COALESCE(items.expected_total, 0) as expected_total'), DB::raw('COALESCE(cash.cash_in, 0) as cash_in'), DB::raw('COALESCE(cash.cash_cancel, 0) as cash_cancel'), DB::raw('COALESCE(refunds.refunded_cash, 0) as refunded_cash'), DB::raw('COALESCE(payments.cash_paid, 0) as cash_paid'), DB::raw('COALESCE(payments.held_route_cash, 0) as held_route_cash'), DB::raw('COALESCE(route_cash.cash_in, 0) as route_cash_in'), 'c.business_id as customer_business_id', 'b.business_id as branch_business_id')
+            ->selectRaw("outgoing.financial_snapshot->>'payment_id' as carried_out_payment, incoming.financial_snapshot->>'payment_id' as carried_in_payment, incoming.financial_snapshot->>'pending_after' as replacement_initial_balance")
             ->orderBy('s.id')
             ->cursor();
 
@@ -455,16 +458,18 @@ class SystemIntegrityAuditor
 
             $cashExpected = (float) $sale->cash_paid > 0
                 ? max(0, (float) $sale->cash_paid - (float) $sale->held_route_cash)
-                : ($sale->payment_method === 'cash' && ! $sale->is_credit_sale ? (float) $sale->total : 0);
+                : ($sale->payment_method === 'cash' && ! $sale->is_credit_sale && ! $sale->carried_in_payment ? (float) $sale->total : 0);
             $cashNet = round((float) $sale->cash_in + (float) $sale->route_cash_in + (float) $sale->cash_cancel - (float) $sale->refunded_cash, 2);
 
-            if (($sale->status ?? 'completed') === 'cancelled' && $cashExpected > 0 && $cashNet > 0.001) {
+            $financiallyCancelled = $sale->status === 'cancelled' && ! $sale->carried_out_payment;
+            if ($financiallyCancelled && $cashExpected > 0 && $cashNet > 0.001) {
                 $issues[] = $this->issue($base, 'critical', 'cancelled_sale_cash_not_reversed', 'Venta anulada conserva efectivo activo en caja.', 'Revisar la reversa de caja asociada a la anulación.');
-            } elseif (($sale->status ?? 'completed') !== 'cancelled' && $cashExpected > 0 && $cashNet + 0.001 < $cashExpected) {
+            } elseif (! $financiallyCancelled && $cashExpected > 0 && $cashNet + 0.001 < $cashExpected) {
                 $issues[] = $this->issue($base, 'critical', 'cash_sale_without_cash_movement', 'Venta de contado sin movimiento de caja suficiente.', 'Revisar el cobro y su sesión de caja.');
             }
 
-            if ($sale->is_credit_sale && ($sale->status ?? 'completed') !== 'cancelled' && ! DB::table('customer_account_movements')->where('business_id', $businessId)->where('sale_id', $sale->id)->where('type', 'charge')->exists()) {
+            if ($sale->is_credit_sale && ($sale->status ?? 'completed') !== 'cancelled' && $sale->replacement_initial_balance !== '0.00'
+                && ! DB::table('customer_account_movements')->where('business_id', $businessId)->where('sale_id', $sale->id)->where('type', 'charge')->exists()) {
                 $issues[] = $this->issue($base, 'critical', 'credit_sale_without_ar_charge', 'Venta a crédito sin cargo inicial en cuentas por cobrar.', 'Revisar la transacción de venta y el ledger antes de generar un cargo manual.');
             }
         }

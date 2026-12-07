@@ -66,7 +66,7 @@ class RoutePostConversionCollectionReader
                 'batch.workDay:id,seller_id,work_date',
                 'preSale.customer:id,name,commercial_name',
                 'sale:id,business_id,branch_id,total,payment_status,amount_paid,credit_balance,is_credit_sale,payment_method,status',
-                'sale.routePostConversionCollections' => fn ($query) => $query
+                'postConversionCollections' => fn ($query) => $query
                     ->with(['collectedBy:id,name', 'recordedBy:id,name', 'reversal.reversedBy:id,name', 'cashSession:id,status'])
                     ->orderByDesc('id'),
             ])
@@ -76,7 +76,7 @@ class RoutePostConversionCollectionReader
             return null;
         }
 
-        $collections = $entry->sale->routePostConversionCollections;
+        $collections = $entry->postConversionCollections;
         if ($entry->sale->payment_status === 'paid' && $collections->isEmpty()) {
             return null;
         }
@@ -108,7 +108,7 @@ class RoutePostConversionCollectionReader
             'payment_policy' => $policy,
             'active_collection' => $active ? $this->activePayload($active) : null,
             'history' => $history,
-            'reversal_context' => $active ? $this->reversalContext($active) : null,
+            'reversal_context' => $active ? $this->reversalContext($active, (int) $entry->sale_id) : null,
         ];
     }
 
@@ -159,8 +159,11 @@ class RoutePostConversionCollectionReader
     }
 
     /** @return array{state:string,available:bool,message:string,requires_cash_adjustment_confirmation:bool} */
-    private function reversalContext(RoutePostConversionCollection $collection): array
+    private function reversalContext(RoutePostConversionCollection $collection, int $currentSaleId): array
     {
+        if ((int) $collection->sale_id !== $currentSaleId) {
+            return ['state' => 'superseded_sale', 'available' => false, 'message' => 'Cobro histórico de una venta sustituida. Su reversa requiere un procedimiento comercial específico.', 'requires_cash_adjustment_confirmation' => false];
+        }
         $blockedBySettlement = RouteCashSettlementItem::query()
             ->where('route_post_conversion_collection_id', $collection->id)
             ->where('is_active', true)

@@ -65,6 +65,9 @@ class RouteDeliveryCollectionReversalService
 
             $source = $this->lockDeliveredSource($preview, $businessId, $branchId);
             $sale = Sale::query()->where('business_id', $businessId)->where('branch_id', $branchId)->whereKey($preview->sale_id)->lockForUpdate()->firstOrFail();
+            if ((int) $source->sale_id !== (int) $sale->id) {
+                throw ValidationException::withMessages(['sale' => 'El cobro pertenece a una venta sustituida y requiere una reversa comercial específica.']);
+            }
             $payments = SalePayment::query()->where('sale_id', $sale->id)->orderBy('id')->lockForUpdate()->get();
             $case = RoutePendingCollectionCase::query()->where('sale_id', $sale->id)->lockForUpdate()->first();
             $settlementIds = RouteCashSettlementItem::query()

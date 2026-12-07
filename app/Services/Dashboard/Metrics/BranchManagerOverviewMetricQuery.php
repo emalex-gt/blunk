@@ -4,6 +4,7 @@ namespace App\Services\Dashboard\Metrics;
 
 use App\Models\Purchase;
 use App\Models\Sale;
+use App\Models\RouteCommercialCorrection;
 use App\Services\Dashboard\DashboardContext;
 use App\Services\Dashboard\DashboardMetricQuery;
 use App\Services\Dashboard\DashboardPeriod;
@@ -194,7 +195,8 @@ final class BranchManagerOverviewMetricQuery implements DashboardMetricQuery
             ->where('sales.business_id', $context->business->id)
             ->when($context->branchIdForScopedMetric(), fn ($query, int $branchId) => $query->where('sales.branch_id', $branchId))
             ->where('sale_payments.status', 'captured')
-            ->where(fn ($query) => $query->where('sales.status', 'completed')->orWhereNull('sales.status'))
+            ->where(fn ($query) => $query->where('sales.status', 'completed')->orWhereNull('sales.status')
+                ->orWhereExists(RouteCommercialCorrection::recognizedPayment()))
             ->whereRaw('COALESCE(sale_payments.collected_at, sale_payments.created_at) BETWEEN ? AND ?', [$period->start, $period->end]);
     }
 

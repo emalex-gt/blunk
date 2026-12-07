@@ -623,8 +623,81 @@ class RoutePreSaleInvoiceTest extends TestCase
 
         AccountsReceivable::recordPayment($preSale->customer, $branch->id, 10, 'transfer', null, null, $admin);
         $this->postJson($url, [...$payload, 'sale_id' => $current->id, 'idempotency_key' => 'credit-correction-after-payment'])
-            ->assertUnprocessable()->assertJsonValidationErrors('sale_id');
+            ->assertUnprocessable()->assertJsonValidationErrors('confirm_financial');
         $this->assertSame('140.00', $account->refresh()->current_balance);
+    }
+
+    public function test_commercial_correction_preserves_partial_allocations_and_replaces_only_the_open_receivable(): void
+    {
+        [$business, $admin, $branch] = $this->tenant(enableCreditSales: true);
+        $product = $this->product($business, $branch, stock: 10, price: 75);
+        $preSale = $this->pickedPreSale($business, $branch, $admin, $product, quantity: 2, pickedQuantity: 2);
+        $this->openCashRegister($business, $branch, $admin);
+        $this->actingAs($admin)->post(route('routes.pre-sales.invoice', $preSale), $this->invoicePayload('receipt', 'credit'))
+            ->assertSessionHasNoErrors();
+        $original = $preSale->refresh()->convertedSale;
+        $payment = AccountsReceivable::recordPayment($preSale->customer, $branch->id, 60, 'transfer', null, null, $admin);
+        $allocation = $payment->allocations()->sole()->getAttributes();
+        $url = route('routes.pre-sales.commercial-corrections.store', $preSale);
+        $payload = [
+            'sale_id' => $original->id, 'reason' => 'Recepción física de una unidad',
+            'idempotency_key' => 'paid-credit-route-correction', 'confirm_financial' => true,
+            'items' => [['product_id' => $product->id, 'quantity' => 1, 'returned_quantity' => 1]],
+        ];
+        $account = AccountsReceivable::accountFor($preSale->customer);
+        $account->update(['credit_limit' => 10]);
+        $this->postJson($url, [...$payload, 'idempotency_key' => 'paid-credit-route-limit-rollback'])
+            ->assertUnprocessable()->assertJsonValidationErrors('payment_condition');
+        $this->assertSame('90.00', $account->refresh()->current_balance);
+        $this->assertSame('completed', $original->refresh()->status);
+        $this->assertSame($allocation, $payment->allocations()->sole()->getAttributes());
+        $account->update(['credit_limit' => null]);
+        $result = $this->postJson($url, $payload)->assertOk()->assertJsonPath('financial.pending_after', '15.00');
+        $replacement = Sale::findOrFail($result->json('sale_id'));
+        $this->assertSame('60.00', $replacement->amount_paid);
+        $this->assertSame('15.00', $replacement->credit_balance);
+        $this->assertSame($allocation, $payment->allocations()->sole()->getAttributes());
+        $this->postJson($url, $payload)->assertOk()->assertJsonPath('sale_id', $replacement->id);
+        $this->assertSame('15.00', AccountsReceivable::accountFor($preSale->customer)->current_balance);
+        $this->assertDatabaseCount('cash_movements', 0);
+
+        AccountsReceivable::cancelPayment($payment, $admin);
+        $this->assertSame('75.00', $replacement->refresh()->credit_balance);
+        $this->assertSame('0.00', $replacement->amount_paid);
+        $this->assertSame($allocation, $payment->allocations()->sole()->getAttributes());
+        $this->assertSame('cancelled', $original->refresh()->status);
+    }
+
+    public function test_paid_credit_route_can_increase_but_an_unresolved_overpayment_is_rejected(): void
+    {
+        [$business, $admin, $branch] = $this->tenant(enableCreditSales: true);
+        $product = $this->product($business, $branch, stock: 10, price: 75);
+        $preSale = $this->pickedPreSale($business, $branch, $admin, $product, quantity: 2, pickedQuantity: 2);
+        $this->openCashRegister($business, $branch, $admin);
+        $this->actingAs($admin)->post(route('routes.pre-sales.invoice', $preSale), $this->invoicePayload('receipt', 'credit'))
+            ->assertSessionHasNoErrors();
+        $original = $preSale->refresh()->convertedSale;
+        $payment = AccountsReceivable::recordPayment($preSale->customer, $branch->id, 150, 'transfer', null, null, $admin);
+        $url = route('routes.pre-sales.commercial-corrections.store', $preSale);
+        $payload = [
+            'sale_id' => $original->id, 'reason' => 'Corrección de cantidades',
+            'idempotency_key' => 'closed-credit-decrease', 'confirm_financial' => true,
+            'items' => [['product_id' => $product->id, 'quantity' => 1, 'returned_quantity' => 1]],
+        ];
+        $this->postJson($url, $payload)->assertUnprocessable()->assertJsonValidationErrors('financial');
+        $this->assertSame('completed', $original->refresh()->status);
+        $this->assertDatabaseCount('route_commercial_corrections', 0);
+        $this->assertDatabaseCount('cash_movements', 0);
+
+        $result = $this->postJson($url, [
+            ...$payload, 'idempotency_key' => 'closed-credit-increase',
+            'items' => [['product_id' => $product->id, 'quantity' => 3, 'additional_origin' => 'branch_stock']],
+        ])->assertOk()->assertJsonPath('financial.paid', '150.00')->assertJsonPath('financial.pending_after', '75.00');
+        $this->assertDatabaseHas('customer_account_movements', ['sale_id' => $result->json('sale_id'), 'type' => 'charge', 'amount' => 75]);
+        $this->assertDatabaseHas('sales', ['id' => $result->json('sale_id'), 'payment_status' => 'partial', 'amount_paid' => 150, 'total' => 225]);
+        $this->assertSame('75.00', AccountsReceivable::accountFor($preSale->customer)->current_balance);
+        $this->assertSame($original->id, $payment->allocations()->sole()->sale_id);
+        $this->assertDatabaseCount('cash_movements', 0);
     }
 
     public function test_same_idempotency_key_replays_and_a_different_payload_conflicts_without_second_sale(): void

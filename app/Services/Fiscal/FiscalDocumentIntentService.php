@@ -191,6 +191,9 @@ class FiscalDocumentIntentService
     {
         return DB::transaction(function () use ($sale, $idempotencyKey, $userId, $operationType) {
             $sale = Sale::query()->with(['business', 'branch', 'customer', 'items.product'])->lockForUpdate()->findOrFail($sale->id);
+            if ($sale->commercialCorrection()->whereNotNull('financial_snapshot')->exists()) {
+                throw ValidationException::withMessages(['sale' => 'Una venta corregida con pagos históricos requiere el procedimiento fiscal específico.']);
+            }
             // The sale already serializes intent creation for this operation.
             $existing = FiscalDocumentIntent::query()
                 ->where('business_id', $sale->business_id)

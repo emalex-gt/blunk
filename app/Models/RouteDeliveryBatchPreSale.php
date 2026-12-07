@@ -13,6 +13,11 @@ class RouteDeliveryBatchPreSale extends Model
     public function preSale(): BelongsTo { return $this->belongsTo(PreSale::class); }
     public function sale(): BelongsTo { return $this->belongsTo(Sale::class); }
 
+    public function postConversionCollections(): \Illuminate\Database\Eloquent\Relations\HasMany
+    {
+        return $this->hasMany(RoutePostConversionCollection::class);
+    }
+
     public function matchesCurrentSale(PreSale $preSale): bool
     {
         return (int) $preSale->id === (int) $this->pre_sale_id && $this->sale_id !== null

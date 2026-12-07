@@ -50,6 +50,9 @@ class RoutePostConversionCollectionReversalService
             }
             $entry = RouteDeliveryBatchPreSale::query()->whereKey($locked->route_delivery_batch_pre_sale_id)->lockForUpdate()->firstOrFail();
             $sale = Sale::query()->whereKey($locked->sale_id)->where('business_id', $businessId)->where('branch_id', $branchId)->lockForUpdate()->firstOrFail();
+            if ((int) $entry->sale_id !== (int) $sale->id) {
+                throw ValidationException::withMessages(['sale' => 'El cobro pertenece a una venta sustituida y requiere una reversa comercial específica.']);
+            }
             $payment = SalePayment::query()->where('sale_id', $sale->id)->where('route_post_conversion_collection_id', $locked->id)->lockForUpdate()->firstOrFail();
             if (SaleRefund::query()->where('sale_payment_id', $payment->id)->where('status', 'confirmed')->exists()) {
                 throw ValidationException::withMessages(['payment' => 'Un pago ya reembolsado no puede convertirse después en una corrección de cobro.']);

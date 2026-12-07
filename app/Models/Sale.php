@@ -105,6 +105,16 @@ class Sale extends Model
         return $this->hasMany(SalePayment::class);
     }
 
+    public function commercialCorrection(): \Illuminate\Database\Eloquent\Relations\HasOne
+    {
+        return $this->hasOne(RouteCommercialCorrection::class, 'replacement_sale_id');
+    }
+
+    public function commercialSupersession(): \Illuminate\Database\Eloquent\Relations\HasOne
+    {
+        return $this->hasOne(RouteCommercialCorrection::class, 'superseded_sale_id');
+    }
+
     public function capturedPayments(): HasMany
     {
         return $this->hasMany(SalePayment::class)->captured();

@@ -12,6 +12,7 @@ use App\Models\Product;
 use App\Models\PriceType;
 use App\Models\Purchase;
 use App\Models\Sale;
+use App\Models\RouteCommercialCorrection;
 use App\Models\StockMovement;
 use App\Models\User;
 use App\Support\CashRegister;
@@ -182,7 +183,13 @@ class ReportController extends Controller
             $paymentTotals = DB::table('sale_payments')
                 ->where('sale_payments.business_id', $businessId)
                 ->where('sale_payments.status', 'captured')
-                ->whereIn('sale_payments.sale_id', (clone $summaryBase)->select('sales.id'))
+                ->where(function ($payments) use ($summaryBase, $status) {
+                    $saleIds = (clone $summaryBase)->select('sales.id');
+                    $payments->whereIn('sale_payments.sale_id', $saleIds);
+                    if ($status !== 'cancelled') {
+                        $payments->orWhereIn('sale_payments.sale_id', RouteCommercialCorrection::historicalSaleIdsFor($saleIds));
+                    }
+                })
                 ->when($paymentMethod !== 'all', fn ($query) => $query->where('sale_payments.method', $salePaymentMethod))
                 ->groupBy('sale_payments.method')
                 ->selectRaw('sale_payments.method, SUM(sale_payments.amount) as total')
@@ -1183,7 +1190,8 @@ class ReportController extends Controller
             ->where('sales.business_id', $businessId)
             ->where('sales.branch_id', $scope->branch->id)
             ->where('sale_payments.method', $salePaymentMethod === 'all' ? 'cash' : $salePaymentMethod)
-            ->where(fn ($query) => $query->where('sales.status', 'completed')->orWhereNull('sales.status'))
+            ->where(fn ($query) => $query->where('sales.status', 'completed')->orWhereNull('sales.status')
+                ->orWhereExists(RouteCommercialCorrection::recognizedPayment()))
             ->whereBetween('sales.created_at', [$range->start, $range->end])
             ->sum('sale_payments.amount');
         $selectedSales = $paymentMethod === 'all'

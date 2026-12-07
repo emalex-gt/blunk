@@ -31,10 +31,12 @@ use App\Services\Routes\RoutePostConversionCollectionReader;
 use App\Services\Routes\RoutePostConversionCollectionReversalService;
 use App\Services\Routes\RoutePostConversionCollectionService;
 use App\Support\BranchInventory;
+use App\Support\AccountsReceivable;
 use App\Support\Permissions;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Database\QueryException;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Http;
 use Illuminate\Validation\ValidationException;
 use Tests\TestCase;
 
@@ -85,7 +87,8 @@ class RoutePostConversionCollectionEndToEndTest extends TestCase
         $this->assertSame(1, CashMovement::query()->where('business_id', $business->id)->count());
         $this->postJson(route('routes.delivery-entries.commercial-corrections.store', $entry), [
             ...$payload, 'sale_id' => $replacement->id, 'idempotency_key' => 'correction-after-settlement',
-        ])->assertUnprocessable()->assertJsonValidationErrors('sale_id');
+            'items' => [['product_id' => $line->product_id, 'quantity' => 2, 'additional_origin' => 'branch_stock']],
+        ])->assertUnprocessable()->assertJsonValidationErrors('financial');
     }
 
     public function test_commercial_correction_rejects_foreign_scope_missing_permission_and_fiscal_intent(): void
@@ -162,7 +165,7 @@ class RoutePostConversionCollectionEndToEndTest extends TestCase
             ->where('editor.sale.id', $saved->json('sale_id'))->where('editor.history.0.id', $entry->sale_id));
         $collection = app(RoutePostConversionCollectionService::class)->collect($entry, ['payment_method' => 'cash'], $seller, 'commercial-editor-collection');
         $this->assertDatabaseHas('route_post_conversion_collections', ['id' => $collection->resultId, 'sale_id' => $saved->json('sale_id')]);
-        $this->get($edit)->assertInertia(fn ($page) => $page->where('editor.block_reason', 'La operación conserva cobros, abonos o movimientos de caja vinculados.'));
+        $this->get($edit)->assertInertia(fn ($page) => $page->where('editor.block_reason', null)->where('editor.sale.amount_paid', '123.47'));
     }
 
     private function correctionPayload(RouteDeliveryBatchPreSale $entry, string $key): array
@@ -238,6 +241,176 @@ class RoutePostConversionCollectionEndToEndTest extends TestCase
             DB::purge('correction_primary');
             DB::connection('correction_admin')->statement('DROP SCHEMA "'.$schema.'" CASCADE');
             DB::purge('correction_admin');
+        }
+    }
+
+    public function test_paid_route_correction_preserves_the_original_payment_and_closed_settlement(): void
+    {
+        [$business, $branch, $admin, $seller, $preSale, $entry] = $this->correctionEntry();
+        $this->withoutVite();
+        Http::fake();
+        $original = $entry->sale;
+        $product = $original->items()->sole()->product;
+        $substitute = $product->replicate()->fill(['code' => 'EXCHANGE-'.uniqid(), 'stock' => 10]);
+        $substitute->save();
+        ProductBranchStock::query()->create(['business_id' => $business->id, 'branch_id' => $branch->id, 'product_id' => $substitute->id, 'stock' => 10]);
+        $result = app(RoutePostConversionCollectionService::class)->collect($entry, ['payment_method' => 'cash'], $seller, 'paid-correction-original-cash');
+        $collection = RoutePostConversionCollection::query()->findOrFail($result->resultId);
+        $payment = $original->payments()->sole();
+        $paymentBefore = $payment->getAttributes();
+        $payload = [
+            'sale_id' => $original->id, 'reason' => 'Intercambio físico al mismo precio',
+            'idempotency_key' => 'paid-cash-correction-held',
+            'items' => [
+                ['product_id' => $product->id, 'quantity' => 0, 'returned_quantity' => 2],
+                ['product_id' => $substitute->id, 'quantity' => 2, 'additional_origin' => 'branch_stock'],
+            ],
+        ];
+        $store = route('routes.delivery-entries.commercial-corrections.store', $entry);
+        $preview = route('routes.delivery-entries.commercial-corrections.preview', $entry);
+        $this->actingAs($seller)->postJson($store, [...$payload, 'confirm_financial' => true])->assertForbidden();
+        $this->actingAs($admin)->postJson($store, $payload)->assertUnprocessable()->assertJsonValidationErrors('confirm_financial');
+        $quote = $this->postJson($preview, $payload)->assertOk()
+            ->assertJsonPath('financial.paid', '246.94')->assertJsonPath('financial.custody_status', 'held_by_collector');
+        $payload['idempotency_key'] = 'paid-cash-correction-held-confirmed';
+        $payload['confirm_financial'] = true;
+        $payload['quote'] = $quote->json('quote');
+        $held = $this->postJson($store, $payload)->assertOk()->assertJsonPath('financial.pending_after', '0.00');
+        $this->assertSame('held_by_collector', $collection->refresh()->custody_status);
+        $this->assertSame($paymentBefore, $payment->refresh()->getAttributes());
+        $this->assertDatabaseCount('cash_movements', 0);
+
+        $draft = app(RouteCashSettlementDraftService::class)->create($admin, $seller->id, [
+            ['origin' => 'post_conversion_collection', 'collection_id' => $collection->id],
+        ], 'paid-correction-settlement-draft');
+        $settlement = RouteCashSettlement::query()->findOrFail($draft->resultId);
+        app(RouteCashSettlementService::class)->confirm($settlement, $admin, $admin->id, $original->total, null, 'paid-correction-settlement-confirm');
+        $session = CashRegisterSession::query()->findOrFail($settlement->refresh()->cash_register_session_id);
+        $session->update(['status' => 'closed', 'closed_at' => now()]);
+        $settlementBefore = $settlement->getAttributes();
+        $sessionBefore = $session->refresh()->getAttributes();
+
+        $second = [
+            ...$payload, 'sale_id' => $held->json('sale_id'), 'idempotency_key' => 'paid-cash-correction-settled',
+            'items' => [
+                ['product_id' => $substitute->id, 'quantity' => 0, 'returned_quantity' => 2],
+                ['product_id' => $product->id, 'quantity' => 2, 'additional_origin' => 'branch_stock'],
+            ],
+        ];
+        $second['quote'] = $this->postJson($preview, $second)->assertOk()->assertJsonPath('financial.settled', true)->json('quote');
+        $settled = $this->postJson($store, $second)->assertOk();
+        $this->postJson($store, $second)->assertOk()->assertJsonPath('sale_id', $settled->json('sale_id'));
+        $this->assertSame($settlementBefore, $settlement->refresh()->getAttributes());
+        $this->assertSame($sessionBefore, $session->refresh()->getAttributes());
+        $this->assertSame($paymentBefore, $payment->refresh()->getAttributes());
+        $this->assertSame($original->id, $collection->refresh()->sale_id);
+        $this->assertSame($settled->json('sale_id'), $preSale->currentCommercialSaleId());
+        $this->assertDatabaseCount('sale_payments', 1);
+        $this->assertDatabaseCount('cash_movements', 1);
+
+        $extraDue = [
+            ...$payload, 'sale_id' => $entry->refresh()->sale_id, 'idempotency_key' => 'paid-correction-complement-blocked',
+            'items' => [['product_id' => $product->id, 'quantity' => 3, 'additional_origin' => 'branch_stock']],
+        ];
+        $this->postJson($preview, $extraDue)->assertOk()->assertJsonPath('financial.pending_after', '123.47')
+            ->assertJsonPath('financial.blocked_reason', 'Esta entrega ya tiene un cobro completo. Cobrar una diferencia requiere un procedimiento de cobro complementario.');
+        unset($extraDue['quote']);
+        $this->postJson($store, $extraDue)->assertUnprocessable()->assertJsonValidationErrors('financial');
+        try {
+            app(\App\Services\Fiscal\FiscalDocumentIntentService::class)
+                ->createForExistingSale($entry->sale, 'paid-correction-no-fel', $admin->id);
+            $this->fail('Una venta con cobro heredado no puede entrar al flujo FEL ordinario.');
+        } catch (ValidationException $exception) {
+            $this->assertArrayHasKey('sale', $exception->errors());
+        }
+
+        TenantModule::query()->updateOrCreate(['business_id' => $business->id, 'module' => 'reports'], ['is_enabled' => true, 'enabled_at' => now()]);
+        $this->get(route('reports.sales'))->assertInertia(fn ($page) => $page->where('summary.0.value', 1)->where('summary.2.value', 246.94));
+        $issues = app(\App\Support\SystemIntegrityAuditor::class)->audit(['business' => $business->id, 'section' => 'sales'])['results']['sales'];
+        $this->assertEmpty($issues, json_encode(array_column($issues, 'issue_type')) ?: '');
+        $entry->refresh()->sale()->update(['certification_status' => 'pending']);
+        $this->postJson($store, [...$payload, 'sale_id' => $entry->sale_id, 'idempotency_key' => 'paid-correction-fel-blocked'])
+            ->assertUnprocessable()->assertJsonValidationErrors('sale_id');
+        Http::assertNothingSent();
+    }
+
+    public function test_paid_route_corrections_serialize_with_receivables_and_preserve_concurrent_settlement(): void
+    {
+        $this->assertSame('testing', app()->environment());
+        $this->assertSame('blunk_test', DB::connection()->getDatabaseName());
+        $this->assertSame('pgsql', DB::connection()->getDriverName());
+        $schema = 'paid_route_race_'.bin2hex(random_bytes(6));
+        $original = config('database.connections.'.DB::getDefaultConnection());
+        $config = array_replace($original, ['search_path' => $schema]);
+        config([
+            'database.connections.paid_route_admin' => $original,
+            'database.connections.paid_route_primary' => $config,
+            'database.connections.paid_route_contender' => $config,
+        ]);
+        DB::connection('paid_route_admin')->statement('CREATE SCHEMA "'.$schema.'"');
+
+        try {
+            DB::usingConnection('paid_route_primary', function (): void {
+                $this->artisan('migrate', ['--database' => 'paid_route_primary'])->assertExitCode(0);
+                Permissions::syncDefaults();
+                $contender = DB::connection('paid_route_contender');
+                $contender->statement("SET lock_timeout = '350ms'");
+                $this->assertNotSame(DB::scalar('SELECT pg_backend_pid()'), $contender->scalar('SELECT pg_backend_pid()'));
+                $this->withoutExceptionHandling([ValidationException::class]);
+
+                [, $branch, $admin, , $preSale, $entry] = $this->correctionEntry();
+                $sale = $entry->sale;
+                $sale->update(['payment_method' => 'credit', 'is_credit_sale' => true, 'credit_balance' => $sale->total]);
+                AccountsReceivable::createCharge($sale, $admin->id);
+                $payload = [...$this->correctionPayload($entry, 'paid-route-race-credit'), 'confirm_financial' => true];
+                $correct = fn () => $this->actingAs($admin)->postJson(route('routes.delivery-entries.commercial-corrections.store', $entry), $payload);
+                DB::transaction(function () use ($branch, $admin, $preSale, $correct): void {
+                    AccountsReceivable::recordPayment($preSale->customer, $branch->id, 60, 'transfer', null, null, $admin);
+                    try {
+                        DB::usingConnection('paid_route_contender', $correct);
+                        $this->fail('La corrección debe esperar la cuenta de cartera.');
+                    } catch (QueryException $exception) {
+                        $this->assertSame('55P03', $exception->errorInfo[0]);
+                        $this->assertStringContainsString('from "customer_credit_accounts"', strtolower($exception->getSql()));
+                    }
+                });
+                DB::usingConnection('paid_route_contender', $correct)->assertOk()->assertJsonPath('financial.pending_after', '63.47');
+                $this->assertSame('63.47', AccountsReceivable::accountFor($preSale->customer)->current_balance);
+
+                [$business, $branch, $admin, $seller, , $entry] = $this->correctionEntry();
+                $sale = $entry->sale;
+                $product = $sale->items()->sole()->product;
+                $other = $product->replicate()->fill(['code' => 'RACE-EXCHANGE-'.uniqid(), 'stock' => 10]);
+                $other->save();
+                ProductBranchStock::query()->create(['business_id' => $business->id, 'branch_id' => $branch->id, 'product_id' => $other->id, 'stock' => 10]);
+                $capture = app(RoutePostConversionCollectionService::class)->collect($entry, ['payment_method' => 'cash'], $seller, 'paid-route-race-cash');
+                $draft = app(RouteCashSettlementDraftService::class)->create($admin, $seller->id, [
+                    ['origin' => 'post_conversion_collection', 'collection_id' => $capture->resultId],
+                ], 'paid-route-race-draft');
+                $settlement = RouteCashSettlement::query()->findOrFail($draft->resultId);
+                $payload = [
+                    'sale_id' => $sale->id, 'reason' => 'Sustitución equivalente', 'idempotency_key' => 'paid-route-race-correction',
+                    'confirm_financial' => true, 'items' => [
+                        ['product_id' => $product->id, 'quantity' => 0, 'returned_quantity' => 2],
+                        ['product_id' => $other->id, 'quantity' => 2, 'additional_origin' => 'branch_stock'],
+                    ],
+                ];
+                DB::transaction(function () use ($settlement, $admin, $seller, $sale, $entry, $payload): void {
+                    app(RouteCashSettlementService::class)->confirm($settlement, $admin, $seller->id, $sale->total, null, 'paid-route-race-settle');
+                    DB::usingConnection('paid_route_contender', fn () => $this->actingAs($admin)
+                        ->postJson(route('routes.delivery-entries.commercial-corrections.store', $entry), $payload))
+                        ->assertOk()->assertJsonPath('financial.pending_after', '0.00');
+                });
+                $this->assertSame('confirmed', $settlement->refresh()->status);
+                $this->assertNotSame($sale->id, $entry->refresh()->sale_id);
+                $this->assertDatabaseCount('sale_payments', 1);
+                $this->assertDatabaseCount('cash_movements', 1);
+            });
+        } finally {
+            DB::purge('paid_route_contender');
+            DB::purge('paid_route_primary');
+            DB::connection('paid_route_admin')->statement('DROP SCHEMA "'.$schema.'" CASCADE');
+            DB::purge('paid_route_admin');
         }
     }
 

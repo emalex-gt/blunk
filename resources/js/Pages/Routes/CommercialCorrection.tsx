@@ -7,7 +7,7 @@ import axios from 'axios';
 import { FormEvent, useRef, useState } from 'react';
 
 type Line = { product_id: number; name: string; code: string | null; decimal: boolean; quantity: string; total: string };
-type Sale = { id: number; number: string; total: string; is_credit: boolean; items: Line[] };
+type Sale = { id: number; number: string; total: string; amount_paid: string; is_credit: boolean; items: Line[] };
 type Editor = {
     entry_id: number;
     actor_id: number;
@@ -29,11 +29,12 @@ type Quote = {
     discount: string;
     pending_before: string;
     pending_after: string;
+    financial: { paid: string; excess: string; blocked_reason: string | null; requires_confirmation: boolean; custody_status: string | null; settled: boolean };
     changes: Change[];
     lines: { product_id: number; total: string }[];
 };
 type Item = { product_id: number; quantity: string; returned_quantity?: string; additional_origin?: 'branch_stock' };
-type Submission = { sale_id: number; items: Item[]; quote: string; reason: string; idempotency_key: string };
+type Submission = { sale_id: number; items: Item[]; quote: string; reason: string; idempotency_key: string; confirm_financial?: boolean };
 
 const primary = 'rounded-lg bg-orange-600 px-4 py-2 text-sm font-semibold text-white hover:bg-orange-700 disabled:opacity-50';
 const secondary = 'rounded-lg border border-slate-300 px-3 py-2 text-sm font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50';
@@ -79,6 +80,7 @@ function CorrectionForm({ editor }: { editor: Editor }) {
     const [added, setAdded] = useState<Line[]>([]);
     const [quantities, setQuantities] = useState<Record<number, string>>(() => Object.fromEntries([...current].map(([id, line]) => [id, line.quantity])));
     const [confirmed, setConfirmed] = useState<Record<number, boolean>>({});
+    const [financialConfirmed, setFinancialConfirmed] = useState(false);
     const [reason, setReason] = useState('');
     const [query, setQuery] = useState('');
     const [products, setProducts] = useState<Product[]>([]);
@@ -99,6 +101,7 @@ function CorrectionForm({ editor }: { editor: Editor }) {
         setQuantities(next);
         setQuote(null);
         setConfirmed({});
+        setFinancialConfirmed(false);
         setError('');
     };
 
@@ -148,6 +151,7 @@ function CorrectionForm({ editor }: { editor: Editor }) {
                 const { data } = await axios.post<Quote>(endpoint('preview'), { sale_id: saleId, items: itemsFor(false) });
                 setQuote(data);
                 setConfirmed({});
+                setFinancialConfirmed(false);
             } catch (error) {
                 setError(failure(error, 'No se pudo calcular la liquidación.'));
             }
@@ -208,7 +212,13 @@ function CorrectionForm({ editor }: { editor: Editor }) {
                 {quote && <div className="mt-3 flex flex-wrap gap-x-6 gap-y-1 border-t pt-3 text-sm text-slate-700">
                     <p>{editor.sale.is_credit ? 'Saldo de esta venta en cartera' : 'Pendiente de cobro de esta entrega'}: {money(quote.pending_before)} → {money(quote.pending_after)}</p>
                     {isPositive(quote.discount) && <p>Descuento definitivo: {money(quote.discount)}</p>}
+                    {isPositive(quote.financial.excess) && <p>Excedente sin aplicar: {money(quote.financial.excess)}</p>}
                 </div>}
+                {isPositive(editor.sale.amount_paid) && <p className="mt-2 text-sm text-slate-700">Pagos registrados: <strong>{money(editor.sale.amount_paid)}</strong>
+                    {quote?.financial.custody_status === 'held_by_collector' && ' · Pendiente de liquidación de cobros'}
+                    {quote?.financial.settled && ' · Cobro liquidado'}
+                </p>}
+                {quote?.financial.blocked_reason && <p role="alert" className="mt-3 rounded-lg bg-amber-50 p-3 text-sm text-amber-900">{quote.financial.blocked_reason}</p>}
             </section>}
             {editable && <form onSubmit={search} className="rounded-lg border bg-white p-4">
                 <label key="search" className="text-sm font-semibold" htmlFor="commercial-product">Agregar producto</label>
@@ -262,6 +272,10 @@ function CorrectionForm({ editor }: { editor: Editor }) {
                     </table>
                 </div>
                 {editable && <div className="space-y-3">
+                    {quote?.financial.requires_confirmation && !quote.financial.blocked_reason && <label className="flex items-start gap-2 text-sm text-slate-700">
+                        <input type="checkbox" checked={financialConfirmed} onChange={event => setFinancialConfirmed(event.target.checked)} />
+                        Confirmo que se conservarán {money(quote.financial.paid)} en pagos y que el saldo de la venta quedará en {money(quote.pending_after)}.
+                    </label>}
                     <label className="block text-sm font-semibold">Motivo de modificación
                         <textarea className={`${input} mt-1 block w-full`} rows={2} maxLength={2000} value={reason} onChange={event => setReason(event.target.value)} />
                     </label>
@@ -269,7 +283,8 @@ function CorrectionForm({ editor }: { editor: Editor }) {
                         <button className={secondary} type="button" disabled={busy} onClick={() => updateQuantities(Object.fromEntries([...original].map(([id, row]) => [id, row.quantity])))}>Restaurar cantidades originales</button>
                         <button className={secondary} type="button" disabled={busy} onClick={() => updateQuantities(Object.fromEntries([...current].map(([id, row]) => [id, row.quantity])))}>Restablecer venta vigente</button>
                         <button className={quote ? secondary : primary} disabled={busy}>Calcular ajuste</button>
-                        {quote && <button className={primary} type="button" disabled={busy || !reason.trim() || !quote.changes.every(change => confirmed[change.product_id])}
+                        {quote && <button className={primary} type="button" disabled={busy || !reason.trim() || Boolean(quote.financial.blocked_reason)
+                            || (quote.financial.requires_confirmation && !financialConfirmed) || !quote.changes.every(change => confirmed[change.product_id])}
                             onClick={() => setDialog(true)}>Confirmar liquidación comercial</button>}
                     </div>
                 </div>}
@@ -285,7 +300,8 @@ function CorrectionForm({ editor }: { editor: Editor }) {
             </section>}
             {quote && <ConfirmDialog open={dialog} title="Confirmar liquidación comercial" message={`Se sustituirá la venta vigente por una de ${money(quote.total)}.`}
                 confirmLabel="Confirmar liquidación" processing={busy} onCancel={() => setDialog(false)} onConfirm={() => {
-                    if (editor.sale && editable) submit({ sale_id: editor.sale.id, quote: quote.quote, reason: reason.trim(), idempotency_key: makeOperationKey('route-commercial'), items: itemsFor(true) });
+                    if (editor.sale && editable) submit({ sale_id: editor.sale.id, quote: quote.quote, reason: reason.trim(), idempotency_key: makeOperationKey('route-commercial'),
+                        items: itemsFor(true), confirm_financial: financialConfirmed });
                 }} />}
         </main>
     </AuthenticatedLayout>;

@@ -6,6 +6,7 @@ use App\Models\CashMovement;
 use App\Models\OperationDraft;
 use App\Models\Sale;
 use App\Models\SalePayment;
+use App\Models\RouteCommercialCorrection;
 use App\Services\Dashboard\DashboardContext;
 use App\Services\Dashboard\DashboardMetricQuery;
 use App\Services\Dashboard\DashboardPeriod;
@@ -87,7 +88,8 @@ final class CashierWorkspaceMetricQuery implements DashboardMetricQuery
             ->where('sale_payments.collected_by', $context->user->id)
             ->when($branchId, fn (Builder $query, int $id) => $query->where('sales.branch_id', $id))
             ->where('sale_payments.status', 'captured')
-            ->where(fn (Builder $query) => $query->where('sales.status', 'completed')->orWhereNull('sales.status'))
+            ->where(fn (Builder $query) => $query->where('sales.status', 'completed')->orWhereNull('sales.status')
+                ->orWhereExists(RouteCommercialCorrection::recognizedPayment()))
             ->whereBetween('sale_payments.collected_at', [$period->start, $period->end]);
     }
 

@@ -1935,6 +1935,10 @@ class SaleController extends Controller
 
             $this->assertGuatemalaFelCancellationIsSafe($sale);
 
+            if ($sale->commercialCorrection()->whereNotNull('financial_snapshot->payment_id')->exists()) {
+                throw ValidationException::withMessages(['sale' => 'La venta conserva un cobro histórico de ruta y requiere una reversa comercial específica.']);
+            }
+
             if ($sale->is_credit_sale && (float) $sale->amount_paid > 0) {
                 throw ValidationException::withMessages([
                     'reason' => 'No se puede anular una venta al crédito con abonos registrados.',

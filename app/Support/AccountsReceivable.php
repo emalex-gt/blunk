@@ -70,13 +70,13 @@ class AccountsReceivable
         return $account;
     }
 
-    public static function createCharge(Sale $sale, ?int $userId = null): ?CustomerAccountMovement
+    public static function createCharge(Sale $sale, ?int $userId = null, bool $outstandingOnly = false): ?CustomerAccountMovement
     {
         if (! $sale->is_credit_sale || ! $sale->customer_id || ($sale->status ?? 'completed') === 'cancelled') {
             return null;
         }
 
-        return DB::transaction(function () use ($sale, $userId) {
+        return DB::transaction(function () use ($sale, $userId, $outstandingOnly) {
             $sale = Sale::query()
                 ->where('business_id', $sale->business_id)
                 ->lockForUpdate()
@@ -91,13 +91,17 @@ class AccountsReceivable
             if ($existing) {
                 return $existing;
             }
+            $amount = $outstandingOnly ? $sale->credit_balance : $sale->total;
+            if ($outstandingOnly && bccomp($amount, '0', 2) <= 0) {
+                return null;
+            }
 
             $customer = Customer::query()
                 ->where('business_id', $sale->business_id)
                 ->lockForUpdate()
                 ->findOrFail($sale->customer_id);
             $account = self::accountFor($customer, $sale->branch_id, true);
-            $nextBalance = round((float) $account->current_balance + (float) $sale->total, 2);
+            $nextBalance = round((float) $account->current_balance + (float) $amount, 2);
 
             if ($account->is_blocked || ($account->credit_limit !== null && $nextBalance > (float) $account->credit_limit)) {
                 throw ValidationException::withMessages([
@@ -119,7 +123,7 @@ class AccountsReceivable
                 'type' => 'charge',
                 'direction' => 'debit',
                 'description' => 'Venta al crédito '.format_sale_number($sale),
-                'amount' => $sale->total,
+                'amount' => $amount,
                 'balance_after' => $nextBalance,
                 'created_by' => $userId,
             ]);
@@ -284,6 +288,16 @@ class AccountsReceivable
                 if (! $sale) {
                     continue;
                 }
+                $correction = $sale->commercialSupersession()->with('preSale')->first();
+                if ($correction) {
+                    $currentSaleId = $correction->preSale->currentCommercialSaleId();
+                    $sale = Sale::query()->where('business_id', $payment->business_id)->where('customer_id', $payment->customer_id)
+                        ->where('branch_id', $correction->branch_id)->lockForUpdate()->findOrFail($currentSaleId);
+                    if ($sale->status !== 'completed' || ! $sale->is_credit_sale
+                        || bccomp($sale->amount_paid, $allocation->amount, 2) < 0) {
+                        throw ValidationException::withMessages(['payment' => 'El abono aplicado a una venta corregida requiere conciliación.']);
+                    }
+                }
 
                 $amountPaid = max(0, round((float) $sale->amount_paid - (float) $allocation->amount, 2));
                 $creditBalance = round((float) $sale->total - $amountPaid, 2);
@@ -383,6 +397,7 @@ class AccountsReceivable
             ->where('business_id', $payment->business_id)
             ->where('customer_id', $payment->customer_id)
             ->where('is_credit_sale', true)
+            ->where(fn ($query) => $query->where('status', '<>', 'cancelled')->orWhereNull('status'))
             ->whereIn('payment_status', ['unpaid', 'partial'])
             ->where('credit_balance', '>', 0)
             ->orderBy('created_at')

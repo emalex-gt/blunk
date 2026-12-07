@@ -102,6 +102,7 @@ class RouteCommercialCorrectionController extends Controller
                 'reason' => ['required', 'string', 'max:2000'],
                 'idempotency_key' => ['required', 'string', 'min:8', 'max:120'],
                 'quote' => ['sometimes', 'string', 'regex:/^[a-f0-9]{64}$/'],
+                'confirm_financial' => ['sometimes', 'boolean'],
             ]),
             'items' => ['required', 'array', 'min:1', 'max:500'],
             'items.*' => ['required', 'array:product_id,quantity,returned_quantity,additional_origin'],
@@ -131,7 +132,7 @@ class RouteCommercialCorrectionController extends Controller
 
         return [
             'id' => $sale->id, 'number' => format_sale_number($sale), 'total' => $sale->total,
-            'is_credit' => $sale->is_credit_sale,
+            'is_credit' => $sale->is_credit_sale, 'amount_paid' => $sale->amount_paid ?? '0.00',
             'items' => $sale->items->groupBy('product_id')->map(fn ($lines, $productId) => [
                 'product_id' => (int) $productId, 'name' => $lines->first()->product_name,
                 'code' => $lines->first()->product?->code,
