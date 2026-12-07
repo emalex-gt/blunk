@@ -5,6 +5,7 @@ namespace App\Services\Fel;
 use App\Models\ElectronicDocument;
 use App\Models\FelCancellationEvent;
 use App\Models\FelCancellationRequest;
+use App\Models\RouteFelCorrectionPlan;
 use App\Models\User;
 use App\Services\Fel\Providers\Digifact\DigifactCancellationResponse;
 use App\Services\Fel\Providers\Digifact\DigifactInvoiceService;
@@ -37,7 +38,28 @@ class FelCancellationRequestService
 
     public function request(ElectronicDocument $document, string $reason, ?int $requestedBy = null): FelCancellationRequest
     {
-        [$request, $attempt] = $this->createOrFind($document, $reason, $requestedBy);
+        return $this->requestWithPurpose($document, $reason, $requestedBy, null);
+    }
+
+    public function requestForRouteCorrection(RouteFelCorrectionPlan $plan, User $actor): FelCancellationRequest
+    {
+        if (DB::connection()->transactionLevel() !== 0) {
+            throw new \LogicException('Guarda el plan fiscal antes de iniciar la comunicación con Digifact.');
+        }
+        $document = ElectronicDocument::query()->where('business_id', $plan->business_id)->findOrFail($plan->electronic_document_id);
+
+        return $this->requestWithPurpose($document, $plan->reason, $actor->id, $plan->id);
+    }
+
+    public function validateRouteCorrectionOrigin(ElectronicDocument $document, User $actor, string $reason): array
+    {
+        $this->assertCanSend($document, $actor);
+        return FelCancellationDiagnostics::sanitize($this->invoiceService->buildCancellationPayload($document, $reason));
+    }
+
+    private function requestWithPurpose(ElectronicDocument $document, string $reason, ?int $requestedBy, ?int $planId): FelCancellationRequest
+    {
+        [$request, $attempt] = $this->createOrFind($document, $reason, $requestedBy, $planId);
 
         // Unknown outcomes are intentionally never retried automatically.
         // Replays of every other state are likewise reads of the same durable
@@ -69,10 +91,10 @@ class FelCancellationRequestService
     }
 
     /** @return array{FelCancellationRequest, ?FelCancellationEvent} */
-    private function createOrFind(ElectronicDocument $document, string $reason, ?int $requestedBy): array
+    private function createOrFind(ElectronicDocument $document, string $reason, ?int $requestedBy, ?int $planId): array
     {
         try {
-            return DB::transaction(function () use ($document, $reason, $requestedBy) {
+            return DB::transaction(function () use ($document, $reason, $requestedBy, $planId) {
                 $lockedDocument = ElectronicDocument::query()
                     ->with(['business', 'sale'])
                     ->lockForUpdate()
@@ -83,7 +105,16 @@ class FelCancellationRequestService
                     ->first();
 
                 if ($existing) {
+                    if ($planId !== null && (int) $existing->route_fel_correction_plan_id !== $planId) {
+                        throw new FelException('La anulación existente corresponde a otro propósito.');
+                    }
                     return [$existing, null];
+                }
+
+                $plan = RouteFelCorrectionPlan::query()->where('electronic_document_id', $lockedDocument->id)->first();
+                if ($plan?->id !== $planId || ($plan && ((int) $plan->sale_id !== (int) $lockedDocument->sale_id
+                    || (int) $plan->business_id !== (int) $lockedDocument->business_id || $plan->reason !== $reason))) {
+                    throw new FelException('La anulación debe continuar desde el plan de corrección de rutas.');
                 }
 
                 if (! $lockedDocument->sale_id || ! $lockedDocument->business_id || ! filled($lockedDocument->uuid)) {
@@ -94,11 +125,15 @@ class FelCancellationRequestService
                 abort_unless($actor && Permissions::userHas($actor, Permissions::SALES_CANCEL), 403);
                 $this->assertCanSend($lockedDocument, $actor);
                 $payload = $this->invoiceService->buildCancellationPayload($lockedDocument, $reason);
+                if ($plan && $plan->commercial_snapshot['cancellation_payload'] != FelCancellationDiagnostics::sanitize($payload)) {
+                    throw new FelException('La identidad fiscal original cambió desde que se guardó el plan.');
+                }
                 $request = FelCancellationRequest::query()->create([
                     'business_id' => $lockedDocument->business_id,
                     'sale_id' => $lockedDocument->sale_id,
                     'electronic_document_id' => $lockedDocument->id,
                     'requested_by' => $requestedBy,
+                    'route_fel_correction_plan_id' => $planId,
                     'provider' => $lockedDocument->provider,
                     'environment' => $lockedDocument->environment,
                     'uuid' => $lockedDocument->uuid,

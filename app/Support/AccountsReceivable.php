@@ -2,6 +2,8 @@
 
 namespace App\Support;
 
+use App\Models\RouteFelCorrectionPlan;
+
 use App\Models\Customer;
 use App\Models\CustomerAccountMovement;
 use App\Models\CustomerCreditAccount;
@@ -404,6 +406,9 @@ class AccountsReceivable
                 break;
             }
 
+            if ($sale->document_type === 'invoice') {
+                RouteFelCorrectionPlan::assertCanApplyPayment($sale);
+            }
             $allocated = round(min($remaining, (float) $sale->credit_balance), 2);
             $amountPaid = round((float) $sale->amount_paid + $allocated, 2);
             $creditBalance = max(0, round((float) $sale->credit_balance - $allocated, 2));

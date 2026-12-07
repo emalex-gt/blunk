@@ -8,6 +8,9 @@ use App\Models\Customer;
 use App\Models\CustomerAccountMovement;
 use App\Models\CustomerCreditAccount;
 use App\Models\CustomerCreditPaymentAllocation;
+use App\Models\CreditReceiptLineInvoice;
+use App\Models\ElectronicDocument;
+use App\Models\FelCancellationRequest;
 use App\Models\FiscalDocumentIntent;
 use App\Models\ManualBillingControl;
 use App\Models\PreSale;
@@ -19,6 +22,7 @@ use App\Models\RouteDeliveryBatchPreSale;
 use App\Models\RouteDeliveryCollection;
 use App\Models\RouteDeliveryStop;
 use App\Models\RouteExternalDeliveryReconciliationItem;
+use App\Models\RouteFelCorrectionPlan;
 use App\Models\RoutePendingCollectionCase;
 use App\Models\RoutePostConversionCollection;
 use App\Models\RoutePreSaleCollection;
@@ -26,9 +30,15 @@ use App\Models\Sale;
 use App\Models\SaleItem;
 use App\Models\SalePayment;
 use App\Models\StockMovement;
+use App\Models\StockReservation;
 use App\Models\TenantSetting;
 use App\Models\User;
 use App\Services\ManualBillingControlService;
+use App\Services\Fel\FelCancellationRequestService;
+use App\Services\Fel\FelException;
+use App\Services\Fel\Providers\Digifact\DigifactInvoiceService;
+use App\Services\Fel\Providers\Digifact\DigifactNit;
+use App\Services\Fiscal\FiscalDocumentIntentService;
 use App\Support\AccountsReceivable;
 use App\Support\BranchInventory;
 use App\Support\BusinessCounter;
@@ -42,10 +52,18 @@ use App\Support\PriceLists;
 use App\Support\StockAvailability;
 use Illuminate\Support\Arr;
 use Illuminate\Support\Collection;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Str;
 use Illuminate\Validation\ValidationException;
 
 class RouteCommercialCorrectionService
 {
+    private const FISCAL_FIELDS = [
+        'electronic_document_id', 'certification_status', 'fel_status', 'fel_internal_reference', 'fel_uuid',
+        'fel_series', 'fel_number', 'fel_certified_at', 'fel_issued_at', 'fel_raw_response',
+        'fel_xml_path', 'fel_html_path', 'fel_pdf_url', 'fel_pdf_path',
+    ];
+
     public function __construct(
         private readonly StockReservationService $reservations,
         private readonly ManualBillingControlService $manualBilling,
@@ -108,6 +126,56 @@ class RouteCommercialCorrectionService
             && (int) BranchInventory::activeBranch((int) $operation->business_id)->id === (int) $operation->branch_id, 403);
     }
 
+    public function prepareFiscal(RouteDeliveryBatchPreSale $entry, array $data, User $actor): RouteFelCorrectionPlan
+    {
+        $batch = $entry->batch()->firstOrFail();
+        $this->authorize($batch, $actor);
+        abort_unless(Permissions::userHas($actor, Permissions::SALES_CANCEL), 403);
+        $saleId = (int) $data['sale_id'];
+        $reason = trim($data['reason']);
+        if ($reason === '' || ! isset($data['quote']) || ($data['finance_difference'] ?? false)) {
+            throw ValidationException::withMessages(['quote' => 'Calcula la corrección fiscal, verifica los importes e indica el motivo.']);
+        }
+        $items = collect($data['items'])->keyBy('product_id')->sortKeys();
+        $fingerprint = IdempotencyService::requestHash(['items' => $items->all(), 'quote' => $data['quote'], 'reason' => $reason]);
+
+        return DB::transaction(function () use ($batch, $entry, $actor, $saleId, $reason, $items, $fingerprint, $data) {
+            Credits::lockInventoryConfiguration((int) $batch->business_id);
+            $document = ElectronicDocument::query()->where('business_id', $batch->business_id)->where('sale_id', $saleId)
+                ->lockForUpdate()->firstOrFail();
+            $plan = RouteFelCorrectionPlan::query()->where('electronic_document_id', $document->id)->first();
+            if ($plan) {
+                if ((int) $plan->entry_id !== (int) $entry->id || $plan->fingerprint !== $fingerprint
+                    || $plan->idempotency_key !== $data['idempotency_key']) {
+                    throw ValidationException::withMessages(['sale_id' => 'La venta ya tiene una corrección fiscal registrada.']);
+                }
+                return $plan;
+            }
+            if (FelCancellationRequest::query()->where('electronic_document_id', $document->id)->exists()) {
+                throw ValidationException::withMessages(['sale_id' => 'El DTE ya tiene una anulación con otro propósito.']);
+            }
+
+            return $this->apply($entry, $batch, (int) $entry->pre_sale_id, $saleId, $items, $reason,
+                $actor, $data['quote'], false, false, planning: $document, planIdentity: [
+                    'fingerprint' => $fingerprint, 'idempotency_key' => $data['idempotency_key'],
+                ]);
+        });
+    }
+
+    public function applyFiscal(RouteFelCorrectionPlan $plan, FelCancellationRequest $request, User $actor): void
+    {
+        if (! $request->canFinalizeLocally() || (int) $request->route_fel_correction_plan_id !== (int) $plan->id
+            || (int) $request->sale_id !== (int) $plan->sale_id || (int) $request->electronic_document_id !== (int) $plan->electronic_document_id
+            || (int) $request->business_id !== (int) $plan->business_id) {
+            throw ValidationException::withMessages(['fel' => 'Falta una confirmación fiscal válida para este plan.']);
+        }
+        $entry = RouteDeliveryBatchPreSale::query()->findOrFail($plan->entry_id);
+        $batch = $entry->batch()->where('business_id', $plan->business_id)->where('branch_id', $plan->branch_id)->firstOrFail();
+        abort_unless($actor->is_super_admin || $this->canAccess($batch, $actor), 403);
+        $this->apply($entry, $batch, (int) $entry->pre_sale_id, (int) $plan->sale_id, collect(), $plan->reason,
+            $actor, null, false, false, fiscalPlan: $plan);
+    }
+
     public function assertReviewable(RouteDeliveryBatchPreSale $entry, PreSale $preSale, ?Sale $sale): array
     {
         if (! $sale || ! $entry->matchesCurrentSale($preSale)
@@ -121,7 +189,9 @@ class RouteCommercialCorrectionService
 
     public function preview(RouteDeliveryBatchPreSale $entry, PreSale $preSale, ?Sale $sale, array $data, User $actor): array
     {
-        $payment = $this->assertReviewable($entry, $preSale, $sale);
+        $payment = $sale?->document_type === 'invoice'
+            ? $this->reviewFiscal($entry, $preSale, $sale, $actor)
+            : $this->assertReviewable($entry, $preSale, $sale);
         if ($sale->id !== (int) $data['sale_id']) {
             throw ValidationException::withMessages(['sale_id' => 'La venta vigente cambió. Actualiza la página.']);
         }
@@ -143,10 +213,10 @@ class RouteCommercialCorrectionService
         ];
     }
 
-    private function apply(?RouteDeliveryBatchPreSale $entry, ?RouteDeliveryBatch $batch, int $preSaleId, int $expectedSaleId, Collection $requested, string $reason, User $actor, ?string $quote, bool $financialConfirmed, bool $financeDifference): array
+    private function apply(?RouteDeliveryBatchPreSale $entry, ?RouteDeliveryBatch $batch, int $preSaleId, int $expectedSaleId, Collection $requested, string $reason, User $actor, ?string $quote, bool $financialConfirmed, bool $financeDifference, ?ElectronicDocument $planning = null, ?RouteFelCorrectionPlan $fiscalPlan = null, array $planIdentity = []): array|RouteFelCorrectionPlan
     {
-        $businessId = (int) $actor->business_id;
-        $branchId = (int) $actor->current_branch_id;
+        $businessId = (int) ($fiscalPlan?->business_id ?? $actor->business_id);
+        $branchId = (int) ($fiscalPlan?->branch_id ?? $actor->current_branch_id);
         $source = null;
         if ($entry) {
             RouteDeliveryBatch::query()->where('business_id', $businessId)->where('branch_id', $branchId)
@@ -182,9 +252,15 @@ class RouteCommercialCorrectionService
         if ((int) $sale->customer_id !== (int) $preSale->customer_id || $sale->is_credit_sale !== $identity->is_credit_sale) {
             throw ValidationException::withMessages(['sale_id' => 'La identidad comercial de la venta es inconsistente.']);
         }
-        $payment = $this->assertEligible($preSale, $sale, $account);
+        $fiscal = $planning || $fiscalPlan;
+        $payment = $fiscal ? $this->assertFiscalEligible($preSale, $sale, $account) : $this->assertEligible($preSale, $sale, $account);
 
-        [$lines, $changes] = $this->replacementLines($sale, $requested);
+        if ($fiscalPlan) {
+            $fiscalPlan = RouteFelCorrectionPlan::query()->lockForUpdate()->findOrFail($fiscalPlan->id);
+            [$lines, $changes] = $this->consumeFiscalHold($fiscalPlan, $sale);
+        } else {
+            [$lines, $changes] = $this->replacementLines($sale, $requested);
+        }
         $subtotal = $this->sumMoney($lines, 'total_before_discount');
         $total = $this->validatedTotal($lines, $changes);
         $financial = $this->financialResult($sale, $total, $payment, $actor, $financeDifference);
@@ -194,6 +270,9 @@ class RouteCommercialCorrectionService
         }
         if ($financial['blocked_reason']) {
             throw ValidationException::withMessages(['financial' => $financial['blocked_reason']]);
+        }
+        if ($planning) {
+            return $this->storeFiscalPlan($entry, $sale, $planning, $actor, $reason, $planIdentity, $lines, $changes, $total);
         }
         if ($financial['requires_confirmation'] && ! $financialConfirmed) {
             throw ValidationException::withMessages(['confirm_financial' => 'Confirma que los pagos se conservarán con el nuevo saldo indicado.']);
@@ -215,7 +294,8 @@ class RouteCommercialCorrectionService
         ]);
         $this->manualBilling->cancel($sale);
 
-        $replacement = $sale->replicate(['business_number', 'cancelled_at', 'cancelled_by', 'cancellation_reason']);
+        $replacement = $sale->replicate(['business_number', 'cancelled_at', 'cancelled_by', 'cancellation_reason',
+            ...($fiscal ? self::FISCAL_FIELDS : [])]);
         $replacement->fill([
             'business_number' => BusinessCounter::next((int) $sale->business_id, 'sales'),
             'status' => 'completed',
@@ -231,6 +311,7 @@ class RouteCommercialCorrectionService
             'payment_method' => $isCreditSale ? 'credit' : $sale->payment_method,
             'is_credit_sale' => $isCreditSale,
             'credit_balance' => $isCreditSale ? $financial['pending_after'] : 0, 'fel_status' => null,
+            ...($fiscal ? ['certification_status' => 'pending'] : []),
         ])->save();
         $replacement->items()->createMany($lines);
         AccountsReceivable::createCharge($replacement, $actor->id, outstandingOnly: true);
@@ -258,6 +339,10 @@ class RouteCommercialCorrectionService
             RoutePendingCollectionCase::query()->where('route_delivery_batch_pre_sale_id', $entry->id)
                 ->where('sale_id', $sale->id)->whereIn('status', ['open', 'not_applicable'])->update(['sale_id' => $replacement->id]);
         }
+        if ($fiscalPlan) {
+            $intent = app(FiscalDocumentIntentService::class)->createForExistingSale($replacement, 'route-fel-correction-'.$fiscalPlan->id, $actor->id);
+            $fiscalPlan->update(['replacement_sale_id' => $replacement->id, 'fiscal_document_intent_id' => $intent->id]);
+        }
 
         return ['result_id' => $correction->id, 'response_payload' => [
             'correction_id' => $correction->id, 'superseded_sale_id' => $sale->id,
@@ -277,12 +362,116 @@ class RouteCommercialCorrectionService
         return $stop ?? $external;
     }
 
-    private function assertEligible(PreSale $preSale, Sale $sale, ?CustomerCreditAccount $account): array
+    public function reviewFiscal(RouteDeliveryBatchPreSale $entry, PreSale $preSale, Sale $sale, User $actor): array
+    {
+        abort_unless(Permissions::userHas($actor, Permissions::SALES_CANCEL), 403);
+        if (! $entry->matchesCurrentSale($preSale) || (int) $preSale->customer_id !== (int) $sale->customer_id
+            || RouteFelCorrectionPlan::query()->where('sale_id', $sale->id)->exists()) {
+            throw ValidationException::withMessages(['sale_id' => 'Consulta el estado de la corrección fiscal existente.']);
+        }
+        $account = $sale->is_credit_sale ? CustomerCreditAccount::query()->where('business_id', $sale->business_id)
+            ->where('customer_id', $sale->customer_id)->first() : null;
+
+        return $this->assertFiscalEligible($preSale, $sale, $account);
+    }
+
+    private function assertFiscalEligible(PreSale $preSale, Sale $sale, ?CustomerCreditAccount $account): array
+    {
+        $document = $sale->electronicDocument;
+        if ($sale->document_type !== 'invoice' || $sale->certification_status !== 'certified'
+            || ! $document || $document->status !== 'certified' || $document->document_type !== 'invoice'
+            || data_get($document->request_payload, 'Header.DocType') !== 'FACT'
+            || (int) $document->business_id !== (int) $sale->business_id
+            || bccomp($sale->amount_paid ?? '0', '0', 2) !== 0
+            || CustomerCreditPaymentAllocation::query()->where('sale_id', $sale->id)->exists()
+            || CreditReceiptLineInvoice::query()->where('sale_id', $sale->id)->exists()
+            || ManualBillingControl::query()->where('sale_id', $sale->id)->where('status', 'confirmed')->exists()
+            || FiscalDocumentIntent::query()->where('finalized_sale_id', $sale->id)->where('status', '<>', FiscalDocumentIntent::FINALIZED)->exists()) {
+            throw ValidationException::withMessages(['sale_id' => 'La corrección fiscal requiere una factura certificada, sin pagos, reservas de crédito aplicadas ni trámites pendientes.']);
+        }
+        $payment = $this->assertEligible($preSale, $sale, $account, fiscal: true);
+        if (! in_array($payment['source'], ['none', 'credit'], true)) {
+            throw ValidationException::withMessages(['sale_id' => 'El origen financiero requiere conciliación fuera de la corrección fiscal.']);
+        }
+
+        return $payment;
+    }
+
+    private function storeFiscalPlan(RouteDeliveryBatchPreSale $entry, Sale $sale, ElectronicDocument $document, User $actor,
+        string $reason, array $identity, array $lines, array $changes, string $total): RouteFelCorrectionPlan
+    {
+        if ((int) $sale->electronicDocument?->id !== (int) $document->id) {
+            throw ValidationException::withMessages(['sale_id' => 'El DTE certificado de la venta cambió.']);
+        }
+        if ($sale->is_credit_sale && bccomp($total, $sale->total, 2) > 0) {
+            AccountsReceivable::assertCanCharge($sale->customer, (float) bcsub($total, $sale->total, 2), $sale->branch_id);
+        }
+        $candidate = $sale->replicate(self::FISCAL_FIELDS);
+        $candidate->setRelation('items', collect($lines)->map(fn ($line) => new SaleItem($line)));
+        $candidate->total = $total;
+        if (! module_enabled('fel_gt', $sale->business_id)
+            || ! TenantSetting::query()->where('business_id', $sale->business_id)->value('allow_invoices')
+            || (strtoupper((string) $candidate->customer_doc_type) === 'CF' && bccomp($total, '2500.00', 2) >= 0)) {
+            throw ValidationException::withMessages(['fel' => 'El reemplazo no cumple las condiciones FEL vigentes.']);
+        }
+        try {
+            $cancellationPayload = app(FelCancellationRequestService::class)->validateRouteCorrectionOrigin(
+                $document->setRelation('sale', $sale), $actor, $reason);
+            foreach (['Taxid' => 'Seller.TaxID', 'IdReceptor' => 'Buyer.TaxID'] as $field => $path) {
+                $originalId = data_get($document->request_payload, $path);
+                if ($originalId && DigifactNit::normalizeIssuerTaxId((string) $originalId)
+                    !== DigifactNit::normalizeIssuerTaxId($cancellationPayload[$field] ?? null)) {
+                    throw new FelException('La identidad del emisor o receptor original requiere revisión.');
+                }
+            }
+            app(DigifactInvoiceService::class)->buildIntentPayload($candidate, Str::uuid()->toString());
+        } catch (FelException $exception) {
+            throw ValidationException::withMessages(['fel' => $exception->getMessage()]);
+        }
+
+        $plan = RouteFelCorrectionPlan::query()->create([
+            ...$identity, 'business_id' => $sale->business_id, 'branch_id' => $sale->branch_id,
+            'entry_id' => $entry->id, 'sale_id' => $sale->id, 'electronic_document_id' => $document->id,
+            'created_by' => $actor->id, 'reason' => $reason,
+            'commercial_snapshot' => ['lines' => $lines, 'changes' => $changes, 'cancellation_payload' => $cancellationPayload],
+        ]);
+        foreach ($changes as $change) {
+            if (bccomp($change['added'], '0', 4) > 0) {
+                StockReservation::query()->create([
+                    'business_id' => $plan->business_id, 'branch_id' => $plan->branch_id,
+                    'source_type' => RouteFelCorrectionPlan::STOCK_SOURCE, 'source_id' => $plan->id,
+                    'product_id' => $change['product_id'], 'quantity' => $change['added'], 'status' => 'active', 'created_by' => $actor->id,
+                ]);
+            }
+        }
+
+        return $plan;
+    }
+
+    private function consumeFiscalHold(RouteFelCorrectionPlan $plan, Sale $sale): array
+    {
+        $snapshot = $plan->commercial_snapshot;
+        $changes = collect($snapshot['changes'])->keyBy('product_id');
+        $this->reservations->lockStockRowsForReservation($sale->business_id, $sale->branch_id, $changes->keys()->sort()->all());
+        $holds = StockReservation::query()->where('business_id', $sale->business_id)->where('branch_id', $sale->branch_id)
+            ->where('source_type', RouteFelCorrectionPlan::STOCK_SOURCE)->where('source_id', $plan->id)
+            ->where('status', 'active')->lockForUpdate()->get()->keyBy('product_id');
+        foreach ($changes as $id => $change) {
+            if (bccomp($holds->get($id)?->quantity ?? '0', $change['added'], 4) !== 0) {
+                throw ValidationException::withMessages(['items' => 'La reserva de stock del plan requiere revisión.']);
+            }
+        }
+        StockReservation::query()->whereKey($holds->pluck('id'))->update(['status' => 'consumed', 'consumed_at' => now()]);
+
+        return [$snapshot['lines'], $snapshot['changes']];
+    }
+
+    private function assertEligible(PreSale $preSale, Sale $sale, ?CustomerCreditAccount $account, bool $fiscal = false): array
     {
         if ($preSale->status !== PreSale::STATUS_CONVERTED || $sale->status !== 'completed') {
             throw ValidationException::withMessages(['sale_id' => 'La operación no tiene una venta de ruta vigente.']);
         }
-        if ($sale->document_type !== 'receipt' || $sale->electronic_document_id || $sale->electronicDocument()->exists()
+        if (! $fiscal && ($sale->document_type !== 'receipt' || $sale->electronic_document_id || $sale->electronicDocument()->exists()
             || $sale->fel_uuid || $sale->fel_number || $sale->fel_series || $sale->fel_certified_at || $sale->fel_internal_reference
             // Legacy receipts can have the database default CERTIFIED in fel_status without a fiscal operation.
             || $sale->certification_status || ($sale->fel_status && $sale->fel_status !== 'CERTIFIED')
@@ -290,7 +479,7 @@ class RouteCommercialCorrectionService
                 ->where('sale_id', $sale->id)->where('status', 'confirmed')->exists()
             || FiscalDocumentIntent::query()->where('business_id', $sale->business_id)
                 ->where(fn ($query) => $query->where('finalized_sale_id', $sale->id)
-                    ->orWhere('operation_payload->route_pre_sale->pre_sale_id', $preSale->id))->exists()) {
+                    ->orWhere('operation_payload->route_pre_sale->pre_sale_id', $preSale->id))->exists())) {
             throw ValidationException::withMessages(['sale_id' => 'La venta tiene documentación o trámite fiscal y no admite liquidación comercial.']);
         }
         $ancestors = RouteCommercialCorrection::query()->where('business_id', $sale->business_id)->where('branch_id', $sale->branch_id)

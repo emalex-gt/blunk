@@ -37,6 +37,7 @@ class FelCancellationRequest extends Model
         'attempted_at',
         'confirmed_at',
         'finalized_at',
+        'route_fel_correction_plan_id',
         'resolved_at',
         'commercial_reversed_at',
         'commercial_reversed_by',

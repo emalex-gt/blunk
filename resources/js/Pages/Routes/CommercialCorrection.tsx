@@ -8,6 +8,16 @@ import { FormEvent, useRef, useState } from 'react';
 
 type Line = { product_id: number; name: string; code: string | null; decimal: boolean; quantity: string; total: string };
 type Sale = { id: number; number: string; total: string; amount_paid: string; is_credit: boolean; items: Line[] };
+type FiscalPlan = {
+    plan_id: number; cancellation_id: number | null; cancellation_status: string | null;
+    commercial_applied: boolean; certification_status: string | null; complete: boolean;
+    can_resume: boolean; error: string | null;
+};
+const fiscalStatus: Record<string, string> = {
+    pending: 'Pendiente', rejected: 'Rechazada', unknown: 'En verificación',
+    confirmed: 'Confirmada', certified: 'Certificada', finalized: 'Finalizada',
+    manual_resolution_required: 'Revisión manual', retryable: 'Revisión fiscal',
+};
 type Editor = {
     entry_id: number;
     actor_id: number;
@@ -20,6 +30,9 @@ type Editor = {
     back_url: string;
     statement_url: string | null;
     can_view_sales: boolean;
+    fiscal: boolean;
+    fiscal_plan: FiscalPlan | null;
+    can_resume_fiscal: boolean;
     finance: { complement: string | null; can_collect: boolean; delivery_cash: boolean; payment_methods: string[]; refund_due: string; refund_options: { id: number; source: 'custody' | 'branch_cash'; available: string }[] };
 };
 type Product = { id: number; name: string; code: string | null; allow_decimal_quantity: boolean };
@@ -106,7 +119,7 @@ function CorrectionForm({ editor }: { editor: Editor }) {
     const changes = new Map((quote?.changes ?? []).map(change => [change.product_id, change]));
     const totals = new Map((quote?.lines ?? []).map(line => [line.product_id, line.total]));
     const blockedReason = financeDifference && quote?.financial.can_finance_difference ? null : quote?.financial.blocked_reason;
-    const endpoint = (action: 'preview' | 'store' | 'products') => route(`routes.delivery-entries.commercial-corrections.${action}`, editor.entry_id);
+    const endpoint = (action: 'preview' | 'store' | 'products' | 'fiscal-resume') => route(`routes.delivery-entries.commercial-corrections.${action}`, editor.entry_id);
 
     const updateQuantities = (next: Record<number, string>) => {
         setQuantities(next);
@@ -222,12 +235,13 @@ function CorrectionForm({ editor }: { editor: Editor }) {
             setPending(submission);
             storeSubmission(storageKey, submission);
             try {
-                const { data } = await axios.post<{ sale_id: number }>(endpoint('store'), submission);
+                const { data } = await axios.post<{ sale_id: number; complete?: boolean; error?: string | null }>(endpoint('store'), submission);
                 if (!data?.sale_id) throw new Error('Respuesta incompleta');
                 storeSubmission(storageKey, null);
                 setPending(null);
-                setApplied(true);
-                router.reload({ only: ['editor'] });
+                setApplied(data.complete ?? true);
+                if (data.error) setError(data.error);
+                await new Promise<void>(resolve => router.reload({ only: ['editor'], onFinish: () => resolve() }));
             } catch (error) {
                 if (axios.isAxiosError(error) && error.response?.status === 422) {
                     storeSubmission(storageKey, null);
@@ -240,6 +254,16 @@ function CorrectionForm({ editor }: { editor: Editor }) {
             }
         });
     };
+
+    const resumeFiscal = () => request(async () => {
+        try {
+            const { data } = await axios.post<FiscalPlan>(endpoint('fiscal-resume'));
+            if (data.error) setError(data.error);
+        } catch (error) {
+            setError(failure(error, 'La corrección queda disponible para recuperación.'));
+        }
+        await new Promise<void>(resolve => router.reload({ only: ['editor'], onFinish: () => resolve() }));
+    });
 
     const saleRef = (sale: Sale) => editor.can_view_sales
         ? <Link className="font-semibold text-orange-700 hover:underline" href={route('sales.show', sale.id)}>{sale.number}</Link>
@@ -255,6 +279,18 @@ function CorrectionForm({ editor }: { editor: Editor }) {
                 <p className="mt-1 text-sm text-slate-600">Ajusta los productos entregados y consulta el resultado financiero de la venta vigente.</p>
             </header>
             {editor.block_reason && <p className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900">{editor.block_reason}</p>}
+            {editor.fiscal && !editor.fiscal_plan && !editor.block_reason && <p className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900">
+                Al confirmar, se guardará el plan y se solicitará la anulación del DTE original. La sustitución comercial se aplicará cuando FEL confirme la anulación.
+            </p>}
+            {editor.fiscal_plan && <section className="space-y-2 rounded-lg border bg-white p-4 text-sm">
+                <h2 className="font-semibold">{editor.fiscal_plan.complete ? 'Corrección fiscal completada' : 'Corrección fiscal pendiente'}</h2>
+                <p>Anulación del original · {fiscalStatus[editor.fiscal_plan.cancellation_status ?? ''] ?? 'Por iniciar'}{editor.fiscal_plan.cancellation_id && ` · Solicitud #${editor.fiscal_plan.cancellation_id}`}</p>
+                <p>{editor.fiscal_plan.commercial_applied ? 'Sustitución comercial aplicada' : 'Sustitución comercial pendiente'}</p>
+                <p>Certificación del reemplazo · {fiscalStatus[editor.fiscal_plan.certification_status ?? ''] ?? 'Por iniciar'}</p>
+                {editor.fiscal_plan.error && <p role="alert" className="text-amber-900">{editor.fiscal_plan.error}</p>}
+                {editor.can_resume_fiscal && editor.fiscal_plan.can_resume && <button className={secondary} disabled={busy} onClick={() => void resumeFiscal()}>Continuar corrección fiscal</button>}
+                {!editor.fiscal_plan.can_resume && !editor.fiscal_plan.complete && <p>La incidencia requiere revisión fiscal con la referencia original.</p>}
+            </section>}
             {pending && <section className="flex flex-wrap items-center gap-3 rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm">
                 Hay una confirmación por verificar. El reintento conserva la solicitud original.
                 <button className={secondary} disabled={busy} onClick={() => submit(pending)}>Reintentar confirmación</button>

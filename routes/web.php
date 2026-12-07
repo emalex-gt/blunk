@@ -446,6 +446,8 @@ Route::middleware('auth')->group(function () {
                 ->name('external-delivery-reconciliation-items.correct');
             Route::post('/delivery-entries/{entry}/commercial-corrections', [RouteCommercialCorrectionController::class, 'store'])
                 ->name('delivery-entries.commercial-corrections.store');
+            Route::post('/delivery-entries/{entry}/commercial-corrections/fiscal-resume', [RouteCommercialCorrectionController::class, 'resumeFiscal'])
+                ->name('delivery-entries.commercial-corrections.fiscal-resume');
             Route::post('/delivery-entries/{entry}/commercial-corrections/refunds', [RouteCommercialCorrectionController::class, 'refund'])
                 ->name('delivery-entries.commercial-corrections.refunds.store');
             Route::post('/delivery-entries/{entry}/commercial-corrections/collections', [RouteCommercialCorrectionController::class, 'collectComplement'])

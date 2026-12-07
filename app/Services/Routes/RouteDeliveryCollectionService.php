@@ -3,6 +3,7 @@
 namespace App\Services\Routes;
 
 use App\Models\RouteDeliveryBatchPreSale;
+use App\Models\RouteFelCorrectionPlan;
 
 use App\Models\RouteDeliveryCollection;
 use App\Models\RouteExternalDeliveryReconciliationItem;
@@ -53,6 +54,7 @@ class RouteDeliveryCollectionService
             }
 
             $sale = Sale::query()->where('business_id', $businessId)->where('branch_id', $branchId)->whereKey($lockedItem->sale_id)->lockForUpdate()->firstOrFail();
+            RouteFelCorrectionPlan::assertCanApplyPayment($sale);
             if ($sale->status !== 'completed') {
                 throw ValidationException::withMessages(['sale' => 'Una venta anulada o devuelta no puede cobrarse.']);
             }

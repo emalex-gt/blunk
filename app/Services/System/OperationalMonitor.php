@@ -268,7 +268,10 @@ class OperationalMonitor
                             'local_closure_pending' => $requests->whereNotNull('confirmed_at')->count(),
                             'abandoned_dispatches' => $abandonedCount,
                             'incidents_missing' => $requests->filter(fn ($row) => ! $row->incident_exists || $row->incident_sync_error !== null)->count(),
-                            'operations' => $requests->take(10)->map(fn ($row) => ['cancellation_id' => $row->id, 'sale_id' => $row->sale_id])->values()->all(),
+                            'operations' => $requests->take(10)->map(fn ($row) => [
+                                'cancellation_id' => $row->id, 'sale_id' => $row->sale_id,
+                                ...($row->route_fel_correction_plan_id ? ['route_fel_correction_plan_id' => $row->route_fel_correction_plan_id] : []),
+                            ])->values()->all(),
                         ], (int) $first->business_id);
             }
             Cache::forever('operational-monitor:fel-cancellations:'.$severity, $cursor);
@@ -285,7 +288,7 @@ class OperationalMonitor
             ->where('fel_cancellation_requests.status', FelCancellationRequest::PENDING);
 
         return FelCancellationRequest::query()->select(['id', 'business_id', 'sale_id', 'environment', 'status', 'created_at',
-            'confirmed_at', 'commercial_reversed_at', 'commercial_reversal_source', 'incident_sync_error'])->whereNull('finalized_at')
+            'confirmed_at', 'commercial_reversed_at', 'commercial_reversal_source', 'incident_sync_error', 'route_fel_correction_plan_id'])->whereNull('finalized_at')
             ->where(fn ($query) => $query->whereIn('status', [FelCancellationRequest::REJECTED, FelCancellationRequest::UNKNOWN])
                 ->orWhereNotNull('confirmed_at')->orWhereNotNull('commercial_reversed_at')
                 ->orWhereNotNull('incident_sync_error')->orWhereHas('incident', fn ($incident) => $incident->whereNull('resolved_at'))

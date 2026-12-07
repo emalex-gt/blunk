@@ -6,12 +6,14 @@ use App\Models\ElectronicDocument;
 use App\Models\CashRegisterSession;
 use App\Models\CustomerCreditAccount;
 use App\Models\FelCancellationRequest;
+use App\Models\RouteFelCorrectionPlan;
 use App\Models\Sale;
 use App\Models\TenantFelSetting;
 use App\Models\User;
 use App\Services\Credits\CreditReservationInvoiceAllocationService;
 use App\Services\Fel\Providers\Digifact\DigifactCancellationResponse;
 use App\Services\SaleStockCancellationService;
+use App\Services\Routes\RouteCommercialCorrectionService;
 use App\Support\AccountsReceivable;
 use App\Support\CashRegister;
 use App\Support\CashRegisterClosingCorrections;
@@ -71,6 +73,24 @@ class FelCancellationFinalizer
                     ->where('business_id', $businessId)
                     ->lockForUpdate()
                     ->findOrFail($lockedRequest->electronic_document_id);
+
+                if ($lockedRequest->route_fel_correction_plan_id) {
+                    $plan = RouteFelCorrectionPlan::query()->where('business_id', $businessId)->findOrFail($lockedRequest->route_fel_correction_plan_id);
+                    $original = Sale::query()->where('business_id', $businessId)->where('branch_id', $plan->branch_id)
+                        ->findOrFail($lockedRequest->sale_id);
+                    $this->assertFiscalIdentity($lockedRequest, $document, $original);
+                    $this->branches->authorize($actor, $original, $this->branches->resolve($original));
+                    if ($lockedRequest->finalized_at && $plan->replacement_sale_id) {
+                        return $original;
+                    }
+                    if ($lockedRequest->commercial_reversed_at || $plan->replacement_sale_id) {
+                        throw new FelException('El plan de rutas tiene una finalización comercial incompatible.');
+                    }
+                    app(RouteCommercialCorrectionService::class)->applyFiscal($plan, $lockedRequest, $actor);
+                    $this->complete($lockedRequest, $document, $original->refresh(), $actor);
+
+                    return $original->refresh();
+                }
 
                 $saleQuery = Sale::query()->where('business_id', $businessId)->whereKey($lockedRequest->sale_id)
                     ->with(['business', 'items', 'payments', 'electronicDocument']);
@@ -189,6 +209,9 @@ class FelCancellationFinalizer
             fn () => DB::transaction(function () use ($sale, $request, $actor, $reason, $businessId) {
                 Credits::lockSaleInventoryConfiguration($businessId, (int) $sale->id);
                 $locked = FelCancellationRequest::query()->lockForUpdate()->findOrFail($request->id);
+                if ($locked->route_fel_correction_plan_id) {
+                    throw new FelException('La contingencia no está disponible para una corrección fiscal de rutas.');
+                }
                 $document = $locked->electronicDocument()->lockForUpdate()->firstOrFail();
                 $saleQuery = Sale::query()->where('business_id', $businessId)->whereKey($sale->id)->with(['items', 'payments']);
                 $hasReceivableAccount = false;
@@ -230,6 +253,7 @@ class FelCancellationFinalizer
     private function isEligible(FelCancellationRequest $request, Sale $sale): bool
     {
         return (int) $request->business_id === (int) $sale->business_id
+            && ! $request->route_fel_correction_plan_id
             && (int) $request->sale_id === (int) $sale->id
             && $sale->status === 'completed'
             && $sale->business?->country === 'GT'

@@ -9,6 +9,8 @@ use App\Models\RouteCommercialCorrection;
 use App\Models\RouteDeliveryBatch;
 use App\Models\RouteDeliveryBatchPreSale;
 use App\Models\RouteExternalDeliveryReconciliationItem;
+use App\Models\RouteFelCorrectionPlan;
+use App\Models\FiscalDocumentIntent;
 use App\Models\Sale;
 use App\Models\SaleItem;
 use App\Models\SalePayment;
@@ -18,6 +20,10 @@ use App\Services\Routes\RouteCommercialCashRefundService;
 use App\Services\Routes\RouteBranchCollectionSettingsService;
 use App\Services\Routes\RouteDeliveryCollectionService;
 use App\Services\Routes\RoutePostConversionCollectionService;
+use App\Services\Fel\FelCancellationFinalizer;
+use App\Services\Fel\FelCancellationRequestService;
+use App\Services\Fel\FelException;
+use App\Services\Fiscal\FiscalDocumentIntentService;
 use App\Support\BranchInventory;
 use App\Support\IdempotencyService;
 use App\Support\Permissions;
@@ -35,8 +41,17 @@ class RouteCommercialCorrectionController extends Controller
         [$batch, $preSale, $sale] = $this->context($request, $entry, $corrections);
         $blocked = null;
         $payment = [];
+        $actor = $request->user();
+        $plan = $this->fiscalPlan($entry, $batch);
+        $fiscal = $sale?->document_type === 'invoice';
         try {
-            $payment = $corrections->assertReviewable($entry, $preSale, $sale);
+            if ($plan && $plan->intent?->status !== FiscalDocumentIntent::FINALIZED) {
+                $blocked = 'Hay una corrección fiscal pendiente para esta entrega.';
+            } elseif ($fiscal && ! Permissions::userHas($actor, Permissions::SALES_CANCEL)) {
+                $blocked = 'La corrección fiscal requiere permiso de anulación de ventas.';
+            } else {
+                $payment = $fiscal ? $corrections->reviewFiscal($entry, $preSale, $sale, $actor) : $corrections->assertReviewable($entry, $preSale, $sale);
+            }
         } catch (ValidationException $exception) {
             $blocked = $exception->getMessage();
         }
@@ -46,7 +61,6 @@ class RouteCommercialCorrectionController extends Controller
         $previous = Sale::query()->where('business_id', $batch->business_id)->where('branch_id', $batch->branch_id)
             ->whereIn('id', $history->keys()->push($preSale->converted_sale_id)->filter()->unique())
             ->with('items.product:id,code,allow_decimal_quantity')->get()->keyBy('id');
-        $actor = $request->user();
         $stopId = $request->query('from') === 'stop' ? $entry->deliveryStop()->value('id') : null;
         $backUrl = $stopId && Permissions::userHas($actor, Permissions::ROUTES_DELIVERY_RUNS_VIEW)
             ? route('routes.delivery-stops.show', $stopId)
@@ -89,6 +103,9 @@ class RouteCommercialCorrectionController extends Controller
                 'reason' => $row->reason, 'date' => $row->created_at?->toIso8601String(),
             ])->values(),
             'block_reason' => $blocked,
+            'fiscal' => $fiscal,
+            'fiscal_plan' => $plan ? $this->fiscalPayload($plan) : null,
+            'can_resume_fiscal' => Permissions::userHas($actor, Permissions::SALES_CANCEL),
             'finance' => [
                 'complement' => $complement,
                 'can_collect' => $complement !== null && $this->canCollectComplement($entry, $request, $batch->collection_responsibility_snapshot),
@@ -114,7 +131,11 @@ class RouteCommercialCorrectionController extends Controller
     public function products(Request $request, RouteDeliveryBatchPreSale $entry, RouteCommercialCorrectionService $corrections): JsonResponse
     {
         [$batch, $preSale, $sale] = $this->context($request, $entry, $corrections);
-        $corrections->assertReviewable($entry, $preSale, $sale);
+        if ($sale?->document_type === 'invoice') {
+            $corrections->reviewFiscal($entry, $preSale, $sale, $request->user());
+        } else {
+            $corrections->assertReviewable($entry, $preSale, $sale);
+        }
         $data = $request->validate(['q' => ['required', 'string', 'min:2', 'max:80']]);
         $search = trim($data['q']);
         $products = Product::query()->where('business_id', $batch->business_id)->where('is_active', true)
@@ -130,7 +151,75 @@ class RouteCommercialCorrectionController extends Controller
 
     public function store(Request $request, RouteDeliveryBatchPreSale $entry, RouteCommercialCorrectionService $corrections): JsonResponse
     {
-        return response()->json($corrections->correct($entry, $this->validateCorrection($request), $request->user())->responsePayload);
+        $data = $this->validateCorrection($request);
+        [$batch] = $this->context($request, $entry, $corrections);
+        $original = Sale::query()->where('business_id', $batch->business_id)->where('branch_id', $batch->branch_id)->findOrFail($data['sale_id']);
+        if ($original->document_type === 'invoice') {
+            $plan = $corrections->prepareFiscal($entry, $data, $request->user());
+
+            return response()->json($this->advanceFiscal($plan, $request));
+        }
+
+        return response()->json($corrections->correct($entry, $data, $request->user())->responsePayload);
+    }
+
+    public function resumeFiscal(Request $request, RouteDeliveryBatchPreSale $entry, RouteCommercialCorrectionService $corrections): JsonResponse
+    {
+        [$batch] = $this->context($request, $entry, $corrections);
+        abort_unless(Permissions::userHas($request->user(), Permissions::SALES_CANCEL), 403);
+        $plan = $this->fiscalPlan($entry, $batch);
+        abort_unless($plan, 404);
+
+        return response()->json($this->advanceFiscal($plan, $request));
+    }
+
+    private function fiscalPlan(RouteDeliveryBatchPreSale $entry, \App\Models\RouteDeliveryBatch $batch): ?RouteFelCorrectionPlan
+    {
+        return RouteFelCorrectionPlan::query()->where('entry_id', $entry->id)->where('business_id', $batch->business_id)
+            ->where('branch_id', $batch->branch_id)->with(['cancellation', 'intent'])->latest('id')->first();
+    }
+
+    private function fiscalPayload(RouteFelCorrectionPlan $plan): array
+    {
+        $cancellation = $plan->cancellation;
+        $intent = $plan->intent;
+
+        return [
+            'plan_id' => $plan->id, 'sale_id' => $plan->replacement_sale_id ?? $plan->sale_id,
+            'cancellation_id' => $cancellation?->id, 'cancellation_status' => $cancellation?->status,
+            'commercial_applied' => $plan->replacement_sale_id !== null,
+            'intent_id' => $intent?->id, 'certification_status' => $intent?->status,
+            'complete' => $intent?->status === FiscalDocumentIntent::FINALIZED,
+            'can_resume' => ! $cancellation || ($cancellation->canFinalizeLocally()
+                && ! in_array($intent?->status, [FiscalDocumentIntent::FINALIZED, FiscalDocumentIntent::REJECTED], true)),
+            'error' => $cancellation?->finalization_error ?? $cancellation?->last_error
+                ?? $intent?->last_finalization_error ?? $intent?->last_reconciliation_error,
+        ];
+    }
+
+    private function advanceFiscal(RouteFelCorrectionPlan $plan, Request $request): array
+    {
+        $actor = $request->user();
+        try {
+            $cancellation = $plan->cancellation ?? app(FelCancellationRequestService::class)->requestForRouteCorrection($plan, $actor);
+            if ($cancellation->canFinalizeLocally() && ! $cancellation->finalized_at) {
+                app(FelCancellationFinalizer::class)->finalize($cancellation, $actor, (int) $plan->business_id);
+            }
+
+            if ($intent = $plan->refresh()->intent) {
+                $service = app(FiscalDocumentIntentService::class);
+                match ($intent->status) {
+                    FiscalDocumentIntent::PENDING => $service->certify($intent),
+                    FiscalDocumentIntent::UNKNOWN, FiscalDocumentIntent::RETRYABLE => $service->reconcile($intent),
+                    FiscalDocumentIntent::CERTIFIED => $service->retryFinalization($intent),
+                    default => null,
+                };
+            }
+        } catch (FelException|ValidationException $exception) {
+            return [...$this->fiscalPayload($plan->refresh()), 'error' => $exception->getMessage()];
+        }
+
+        return $this->fiscalPayload($plan->refresh());
     }
 
     public function refund(Request $request, RouteDeliveryBatchPreSale $entry, RouteCommercialCashRefundService $refunds): JsonResponse

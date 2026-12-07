@@ -2,6 +2,8 @@
 
 namespace App\Services\Routes;
 
+use App\Models\RouteFelCorrectionPlan;
+
 use App\Models\OperationIdempotencyKey;
 use App\Models\PreSale;
 use App\Models\RouteDeliveryBatch;
@@ -62,6 +64,7 @@ class RoutePostConversionCollectionService
 
                     $preSale = PreSale::query()->whereKey($lockedEntry->pre_sale_id)->where('business_id', $businessId)->where('branch_id', $branchId)->lockForUpdate()->firstOrFail();
                     $sale = Sale::query()->whereKey($lockedEntry->sale_id)->where('business_id', $businessId)->where('branch_id', $branchId)->lockForUpdate()->firstOrFail();
+                    RouteFelCorrectionPlan::assertCanApplyPayment($sale);
                     if (! $lockedEntry->matchesCurrentSale($preSale)) {
                         throw ValidationException::withMessages(['collection' => 'La trazabilidad entre preventa y venta es inconsistente.']);
                     }
