@@ -11,7 +11,6 @@ use App\Models\FiscalDocumentIntent;
 use App\Models\Sale;
 use App\Models\TenantSetting;
 use App\Models\User;
-use Illuminate\Database\QueryException;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\ValidationException;
 
@@ -30,15 +29,10 @@ class AccountsReceivable
         $account = $query->first();
 
         if (! $account) {
-            try {
-                $account = CustomerCreditAccount::query()->create([
-                    'business_id' => $customer->business_id,
-                    'branch_id' => $branchId,
-                    'customer_id' => $customer->id,
-                ]);
-            } catch (QueryException) {
-                $account = $query->firstOrFail();
-            }
+            $account = CustomerCreditAccount::query()->createOrFirst(
+                ['business_id' => $customer->business_id, 'customer_id' => $customer->id],
+                ['branch_id' => $branchId],
+            );
         }
 
         return $lock

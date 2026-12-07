@@ -114,9 +114,12 @@ class RoutePostConversionCollectionEndToEndTest extends TestCase
         $this->assertDatabaseCount('route_commercial_corrections', 0);
     }
 
-    private function correctionEntry(): array
+    private function correctionEntry(bool $identifiedCustomer = false): array
     {
         [$business, $branch, $admin, $seller, $preSale] = $this->submittedRoutePreSale(2);
+        if ($identifiedCustomer) {
+            $preSale->customer->update(['doc_type' => 'NIT', 'doc_number' => '57289085']);
+        }
         app(RouteBranchCollectionSettingsService::class)->save($business->id, $branch, [
             'collection_workflow_mode' => 'per_order_collection',
             'allowed_payment_methods' => ['cash', 'transfer'], 'primary_payment_method' => 'cash',
@@ -332,6 +335,168 @@ class RoutePostConversionCollectionEndToEndTest extends TestCase
         $this->postJson($store, [...$payload, 'sale_id' => $entry->sale_id, 'idempotency_key' => 'paid-correction-fel-blocked'])
             ->assertUnprocessable()->assertJsonValidationErrors('sale_id');
         Http::assertNothingSent();
+    }
+
+    public function test_route_complement_is_collected_through_authorized_receivables_without_reposting_the_original_cash(): void
+    {
+        [$business, $branch, $admin, $seller, $preSale, $entry] = $this->correctionEntry(identifiedCustomer: true);
+        $this->withoutVite();
+        Http::fake();
+        $original = $entry->sale;
+        $product = $original->items()->sole()->product;
+        $captured = app(RoutePostConversionCollectionService::class)->collect($entry, ['payment_method' => 'cash'], $seller, 'route-complement-original');
+        $collection = RoutePostConversionCollection::query()->findOrFail($captured->resultId);
+        $payment = $original->payments()->sole();
+        $originalPayment = $payment->getAttributes();
+        $store = route('routes.delivery-entries.commercial-corrections.store', $entry);
+        $preview = route('routes.delivery-entries.commercial-corrections.preview', $entry);
+        $payload = [
+            'sale_id' => $original->id, 'reason' => 'Unidad adicional', 'idempotency_key' => 'route-complement-disabled',
+            'confirm_financial' => true, 'finance_difference' => true,
+            'items' => [['product_id' => $product->id, 'quantity' => 3, 'additional_origin' => 'branch_stock']],
+        ];
+        $this->actingAs($admin)->postJson($store, $payload)->assertUnprocessable();
+        $this->assertSame('completed', $original->refresh()->status);
+        TenantModule::query()->create(['business_id' => $business->id, 'module' => 'credits', 'is_enabled' => true, 'enabled_at' => now()]);
+        TenantSetting::query()->where('business_id', $business->id)->update(['enable_credit_sales' => true]);
+        $quote = $this->postJson($preview, $payload)->assertOk()
+            ->assertJsonPath('financial.can_finance_difference', true)->assertJsonPath('financial.pending_after', '123.47');
+        $account = AccountsReceivable::accountFor($preSale->customer, $branch->id);
+        $account->update(['credit_limit' => 100]);
+        $this->postJson($store, [...$payload, 'idempotency_key' => 'route-complement-over-limit', 'quote' => $quote->json('quote')])
+            ->assertUnprocessable()->assertJsonValidationErrors('payment_condition');
+        $this->assertSame('0.00', $account->refresh()->current_balance);
+        $this->assertSame($original->id, $entry->refresh()->sale_id);
+        $this->assertDatabaseCount('route_commercial_corrections', 0);
+        $account->update(['credit_limit' => null]);
+        $payload['idempotency_key'] = 'route-complement-authorized';
+        $payload['quote'] = $quote->json('quote');
+        $saved = $this->postJson($store, $payload)->assertOk()->assertJsonPath('financial.credit_difference', true);
+        $this->postJson($store, $payload)->assertOk()->assertJsonPath('sale_id', $saved->json('sale_id'));
+        $this->assertSame('123.47', AccountsReceivable::accountFor($preSale->customer)->current_balance);
+        $this->get(route('routes.delivery-entries.commercial-corrections.show', $entry))
+            ->assertInertia(fn ($page) => $page->where('editor.statement_url', route('credits.accounts.statement', $preSale->customer_id)));
+
+        $this->post(route('credits.payments.store'), [
+            'customer_id' => $preSale->customer_id, 'amount' => '50.00', 'payment_method' => 'transfer',
+            'idempotency_key' => 'route-complement-receivable-payment',
+        ])->assertSessionHasNoErrors();
+        $paymentOnDifference = \App\Models\CustomerCreditPayment::query()->where('customer_id', $preSale->customer_id)->sole();
+        $this->assertSame($saved->json('sale_id'), $paymentOnDifference->allocations()->sole()->sale_id);
+        $next = [
+            ...$payload, 'sale_id' => $saved->json('sale_id'), 'idempotency_key' => 'route-complement-successive',
+            'items' => [['product_id' => $product->id, 'quantity' => 4, 'additional_origin' => 'branch_stock']],
+        ];
+        unset($next['quote'], $next['finance_difference']);
+        $replacement = $this->postJson($store, $next)->assertOk()
+            ->assertJsonPath('financial.paid', '296.94')->assertJsonPath('financial.pending_after', '196.94')->json('sale_id');
+        $this->assertSame('196.94', AccountsReceivable::accountFor($preSale->customer)->current_balance);
+        AccountsReceivable::cancelPayment($paymentOnDifference, $admin);
+        $this->assertDatabaseHas('sales', ['id' => $replacement, 'credit_balance' => 246.94, 'amount_paid' => 246.94]);
+        $this->assertSame($originalPayment, $payment->refresh()->getAttributes());
+        $this->assertSame('held_by_collector', $collection->refresh()->custody_status);
+        $this->assertDatabaseCount('sale_payments', 1);
+        $this->assertDatabaseCount('cash_movements', 0);
+        $this->assertDatabaseHas('product_branch_stocks', ['business_id' => $business->id, 'product_id' => $product->id, 'stock' => 6]);
+
+        $decrease = [
+            ...$next, 'sale_id' => $replacement, 'idempotency_key' => 'route-excess-held-blocked',
+            'items' => [['product_id' => $product->id, 'quantity' => 1, 'returned_quantity' => 3]],
+        ];
+        $this->postJson($preview, $decrease)->assertOk()
+            ->assertJsonPath('financial.excess', '123.47')->assertJsonPath('financial.custody_status', 'held_by_collector');
+        $this->postJson($store, $decrease)->assertUnprocessable()->assertJsonValidationErrors('financial');
+        $this->postJson(route('routes.post-conversion-collections.reversals.store', $collection), [
+            'idempotency_key' => 'route-origin-reversal-blocked', 'reason_code' => 'other',
+            'explanation' => 'Cobro anterior a la sustitución', 'confirmed' => true,
+        ])->assertUnprocessable()->assertJsonValidationErrors('sale');
+
+        $draft = app(RouteCashSettlementDraftService::class)->create($admin, $seller->id, [
+            ['origin' => 'post_conversion_collection', 'collection_id' => $collection->id],
+        ], 'route-complement-cash-draft');
+        $settlement = RouteCashSettlement::query()->findOrFail($draft->resultId);
+        app(RouteCashSettlementService::class)->confirm($settlement, $admin, $admin->id, $original->total, null, 'route-complement-cash-settlement');
+        $this->postJson($preview, $decrease)->assertOk()
+            ->assertJsonPath('financial.excess', '123.47')->assertJsonPath('financial.settled', true);
+        $this->postJson($store, [...$decrease, 'idempotency_key' => 'route-excess-settled-blocked'])
+            ->assertUnprocessable()->assertJsonValidationErrors('financial');
+        $this->assertSame($replacement, $entry->refresh()->sale_id);
+        $this->assertSame('246.94', $account->refresh()->current_balance);
+        $this->assertDatabaseCount('cash_movements', 1);
+        Http::assertNothingSent();
+    }
+
+    public function test_route_complement_serializes_with_customer_payments_on_the_existing_account(): void
+    {
+        $this->assertSame('testing', app()->environment());
+        $this->assertSame('blunk_test', DB::connection()->getDatabaseName());
+        $this->assertSame('pgsql', DB::connection()->getDriverName());
+        $schema = 'route_complement_race_'.bin2hex(random_bytes(6));
+        $original = config('database.connections.'.DB::getDefaultConnection());
+        $config = array_replace($original, ['search_path' => $schema]);
+        config([
+            'database.connections.complement_admin' => $original,
+            'database.connections.complement_primary' => $config,
+            'database.connections.complement_contender' => $config,
+        ]);
+        DB::connection('complement_admin')->statement('CREATE SCHEMA "'.$schema.'"');
+
+        try {
+            DB::usingConnection('complement_primary', function (): void {
+                $this->artisan('migrate', ['--database' => 'complement_primary'])->assertExitCode(0);
+                Permissions::syncDefaults();
+                $contender = DB::connection('complement_contender');
+                $contender->statement("SET lock_timeout = '350ms'");
+                $this->assertNotSame(DB::scalar('SELECT pg_backend_pid()'), $contender->scalar('SELECT pg_backend_pid()'));
+                $this->withoutExceptionHandling([ValidationException::class]);
+
+                [$business, $branch, $admin, $seller, $preSale, $entry] = $this->correctionEntry(identifiedCustomer: true);
+                TenantModule::query()->create(['business_id' => $business->id, 'module' => 'credits', 'is_enabled' => true, 'enabled_at' => now()]);
+                TenantSetting::query()->where('business_id', $business->id)->update(['enable_credit_sales' => true]);
+                app(RoutePostConversionCollectionService::class)->collect($entry, ['payment_method' => 'cash'], $seller, 'route-race-original-cash');
+                $productId = $entry->sale->items()->sole()->product_id;
+                $customer = $preSale->customer;
+                $account = AccountsReceivable::accountFor($customer, $branch->id);
+                $correct = fn () => $this->actingAs($admin)->postJson(route('routes.delivery-entries.commercial-corrections.store', $entry), [
+                    'sale_id' => $entry->sale_id, 'reason' => 'Unidad entregada',
+                    'idempotency_key' => 'route-complement-race', 'confirm_financial' => true, 'finance_difference' => true,
+                    'items' => [['product_id' => $productId, 'quantity' => 3, 'additional_origin' => 'branch_stock']],
+                ]);
+                $pay = fn () => AccountsReceivable::recordPayment($customer, $branch->id, 25, 'transfer', null, null, $admin);
+                DB::transaction(function () use ($account, $correct): void {
+                    $account->newQuery()->lockForUpdate()->findOrFail($account->id);
+                    $this->assertComplementWaitsForAccount($correct);
+                });
+                $saleId = DB::transaction(function () use ($correct, $pay): int {
+                    $saleId = $correct()->assertOk()->json('sale_id');
+                    $this->assertComplementWaitsForAccount($pay);
+
+                    return $saleId;
+                });
+                $payment = DB::usingConnection('complement_contender', $pay);
+                $this->assertSame($saleId, $payment->allocations()->sole()->sale_id);
+                $this->assertSame('98.47', $account->refresh()->current_balance);
+                $this->assertDatabaseCount('route_commercial_corrections', 1);
+                $this->assertDatabaseCount('sale_payments', 1);
+                $this->assertDatabaseCount('cash_movements', 0);
+            });
+        } finally {
+            DB::purge('complement_contender');
+            DB::purge('complement_primary');
+            DB::connection('complement_admin')->statement('DROP SCHEMA "'.$schema.'" CASCADE');
+            DB::purge('complement_admin');
+        }
+    }
+
+    private function assertComplementWaitsForAccount(callable $operation): void
+    {
+        try {
+            DB::usingConnection('complement_contender', $operation);
+            $this->fail('La operación competidora debía esperar la cuenta de crédito.');
+        } catch (QueryException $exception) {
+            $this->assertSame('55P03', $exception->errorInfo[0]);
+            $this->assertStringContainsString('from "customer_credit_accounts"', strtolower($exception->getSql()));
+        }
     }
 
     public function test_paid_route_corrections_serialize_with_receivables_and_preserve_concurrent_settlement(): void

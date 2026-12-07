@@ -626,10 +626,7 @@ class RoutePreSaleInvoiceService
 
     private function assertCreditCustomer($customer): void
     {
-        $docType = strtoupper(trim((string) $customer?->doc_type));
-        $docNumber = $this->normalizedDocument($customer?->doc_number);
-
-        if (! $customer || $docType !== 'NIT' || $docNumber === '' || $docNumber === 'CF') {
+        if (! Credits::isEligibleRouteSaleCustomer($customer)) {
             throw ValidationException::withMessages([
                 'payment_condition' => 'Para una venta al crédito debes seleccionar un cliente con NIT válido.',
             ]);

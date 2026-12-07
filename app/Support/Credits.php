@@ -7,6 +7,7 @@ use App\Models\Business;
 use App\Models\CreditReceipt;
 use App\Models\CreditReceiptLine;
 use App\Models\CreditReceiptLineInvoice;
+use App\Models\Customer;
 use App\Models\FiscalDocumentIntent;
 use App\Models\Product;
 use App\Models\Sale;
@@ -36,6 +37,13 @@ class Credits
         return (bool) TenantSetting::query()
             ->where('business_id', $businessId)
             ->value('enable_credit_sales');
+    }
+
+    public static function isEligibleRouteSaleCustomer(?Customer $customer): bool
+    {
+        $number = strtoupper((string) preg_replace('/[\s-]+/', '', trim((string) $customer?->doc_number)));
+
+        return strtoupper(trim((string) $customer?->doc_type)) === 'NIT' && $number !== '' && $number !== 'CF';
     }
 
     public static function reservationsEnabled(?int $businessId = null): bool

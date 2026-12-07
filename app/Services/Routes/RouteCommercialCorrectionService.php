@@ -71,13 +71,15 @@ class RouteCommercialCorrectionService
         ])->sortBy('product_id')->values()->all();
         $quote = $data['quote'] ?? null;
         $financialConfirmed = (bool) ($data['confirm_financial'] ?? false);
+        $financeDifference = (bool) ($data['finance_difference'] ?? false);
 
         return app(IdempotencyService::class)->run(
             $businessId, $branchId, $actor->id, 'route_commercial_correction', $data['idempotency_key'],
             ['pre_sale_id' => $preSaleId, 'entry_id' => $entry?->id, 'sale_id' => (int) $data['sale_id'], 'reason' => $reason, 'items' => $items,
                 ...($quote === null ? [] : ['quote' => $quote]),
-                ...($financialConfirmed ? ['confirm_financial' => true] : [])],
-            fn () => $this->apply($entry, $batch, $preSaleId, (int) $data['sale_id'], collect($items)->keyBy('product_id'), $reason, $actor, $quote, $financialConfirmed),
+                ...($financialConfirmed ? ['confirm_financial' => true] : []),
+                ...($financeDifference ? ['finance_difference' => true] : [])],
+            fn () => $this->apply($entry, $batch, $preSaleId, (int) $data['sale_id'], collect($items)->keyBy('product_id'), $reason, $actor, $quote, $financialConfirmed, $financeDifference),
             'route_commercial_correction',
             beforeClaim: function () use ($businessId, $branchId): void {
                 Credits::lockInventoryConfiguration($businessId);
@@ -116,7 +118,7 @@ class RouteCommercialCorrectionService
         return $this->assertEligible($preSale, $sale, $account);
     }
 
-    public function preview(RouteDeliveryBatchPreSale $entry, PreSale $preSale, ?Sale $sale, array $data): array
+    public function preview(RouteDeliveryBatchPreSale $entry, PreSale $preSale, ?Sale $sale, array $data, User $actor): array
     {
         $payment = $this->assertReviewable($entry, $preSale, $sale);
         if ($sale->id !== (int) $data['sale_id']) {
@@ -124,7 +126,7 @@ class RouteCommercialCorrectionService
         }
         [$lines, $changes] = $this->replacementLines($sale, collect($data['items'])->keyBy('product_id'), preview: true);
         $total = $this->validatedTotal($lines, $changes);
-        $financial = $this->financialResult($sale, $total, $payment);
+        $financial = $this->financialResult($sale, $total, $payment, $actor);
         return [
             'quote' => $this->quote($sale, $lines),
             'total' => $total,
@@ -140,7 +142,7 @@ class RouteCommercialCorrectionService
         ];
     }
 
-    private function apply(?RouteDeliveryBatchPreSale $entry, ?RouteDeliveryBatch $batch, int $preSaleId, int $expectedSaleId, Collection $requested, string $reason, User $actor, ?string $quote, bool $financialConfirmed): array
+    private function apply(?RouteDeliveryBatchPreSale $entry, ?RouteDeliveryBatch $batch, int $preSaleId, int $expectedSaleId, Collection $requested, string $reason, User $actor, ?string $quote, bool $financialConfirmed, bool $financeDifference): array
     {
         $businessId = (int) $actor->business_id;
         $branchId = (int) $actor->current_branch_id;
@@ -169,6 +171,12 @@ class RouteCommercialCorrectionService
         // Cartera toma la cuenta antes de bloquear ventas para aplicar abonos.
         $account = $identity->is_credit_sale ? CustomerCreditAccount::query()->where('business_id', $businessId)
             ->where('customer_id', $identity->customer_id)->lockForUpdate()->first() : null;
+        if ($financeDifference && ! $identity->is_credit_sale) {
+            $customer = Customer::query()->where('business_id', $businessId)->find($identity->customer_id);
+            if ($this->canAuthorizeCredit($businessId, $customer, $actor)) {
+                $account = AccountsReceivable::accountFor($customer, $branchId, true);
+            }
+        }
         $sale = $saleQuery->lockForUpdate()->firstOrFail();
         if ((int) $sale->customer_id !== (int) $preSale->customer_id || $sale->is_credit_sale !== $identity->is_credit_sale) {
             throw ValidationException::withMessages(['sale_id' => 'La identidad comercial de la venta es inconsistente.']);
@@ -178,7 +186,7 @@ class RouteCommercialCorrectionService
         [$lines, $changes] = $this->replacementLines($sale, $requested);
         $subtotal = $this->sumMoney($lines, 'total_before_discount');
         $total = $this->validatedTotal($lines, $changes);
-        $financial = $this->financialResult($sale, $total, $payment);
+        $financial = $this->financialResult($sale, $total, $payment, $actor, $financeDifference);
         $discount = bcsub($subtotal, $total, 2);
         if ($quote !== null && ! hash_equals($this->quote($sale, $lines), $quote)) {
             throw ValidationException::withMessages(['quote' => 'Los importes del cálculo cambiaron. Vuelve a calcular antes de confirmar.']);
@@ -191,7 +199,11 @@ class RouteCommercialCorrectionService
         }
 
         AccountsReceivable::cancelSaleCharge($sale, $actor, $sale->branch_id);
-        if ($sale->is_credit_sale && bccomp($financial['pending_after'], '0', 2) > 0) {
+        $isCreditSale = $sale->is_credit_sale || $financial['credit_difference'];
+        if ($isCreditSale && bccomp($financial['pending_after'], '0', 2) > 0) {
+            if (! $account) {
+                throw ValidationException::withMessages(['financial' => 'No se pudo bloquear la cuenta de crédito. Vuelve a calcular.']);
+            }
             $customer = Customer::query()->where('business_id', $businessId)->findOrFail($sale->customer_id);
             AccountsReceivable::assertCanCharge($customer, (float) $financial['pending_after'], $branchId);
         }
@@ -214,7 +226,9 @@ class RouteCommercialCorrectionService
                 default => 'unpaid',
             },
             'amount_paid' => $financial['paid'],
-            'credit_balance' => $sale->is_credit_sale ? $financial['pending_after'] : 0, 'fel_status' => null,
+            'payment_method' => $isCreditSale ? 'credit' : $sale->payment_method,
+            'is_credit_sale' => $isCreditSale,
+            'credit_balance' => $isCreditSale ? $financial['pending_after'] : 0, 'fel_status' => null,
         ])->save();
         $replacement->items()->createMany($lines);
         AccountsReceivable::createCharge($replacement, $actor->id, outstandingOnly: true);
@@ -309,20 +323,25 @@ class RouteCommercialCorrectionService
         }
 
         $charge = $ledger->first();
-        $originalCharge = $sale->commercialCorrection()->first()?->financial_snapshot['pending_after'] ?? $sale->total;
+        $priorFinancial = $sale->commercialCorrection()->first()?->financial_snapshot;
+        $originalCharge = $priorFinancial['pending_after'] ?? $sale->total;
         $validCharge = bccomp($originalCharge, '0', 2) === 0
             ? $ledger->isEmpty()
             : $ledger->count() === 1 && $charge->type === 'charge' && $charge->direction === 'debit'
                 && (int) $charge->customer_credit_account_id === (int) $account?->id
                 && bccomp($charge->amount, $originalCharge, 2) === 0;
         $allocated = $allocations->reduce(fn ($sum, $allocation) => bcadd($sum, $allocation->amount, 2), '0');
-        $validCredit = $account && $validCharge && $payments->isEmpty() && bccomp($allocated, $paid, 2) === 0
+        $routePayment = ($priorFinancial['credit_difference'] ?? false)
+            ? $this->verifiedRoutePayment($sale, $preSale, $payments, bcsub($paid, $allocated, 2))
+            : null;
+        $paidMatches = $routePayment !== null || ($payments->isEmpty() && bccomp($allocated, $paid, 2) === 0);
+        $validCredit = $account && $validCharge && $paidMatches
             && bccomp($sale->credit_balance ?? '0', $due, 2) === 0
             && bccomp($account->current_balance, $sale->credit_balance ?? '0', 2) >= 0;
         if (! $validCredit) {
             throw ValidationException::withMessages(['sale_id' => 'El saldo de cartera de la venta requiere conciliación.']);
         }
-        return ['source' => 'credit', 'allocation_ids' => $allocations->pluck('id')->all()];
+        return [...($routePayment ?? ['source' => 'credit']), 'allocation_ids' => $allocations->pluck('id')->all()];
     }
 
     private function verifiedRoutePayment(Sale $sale, PreSale $preSale, Collection $payments, string $paid): array
@@ -335,7 +354,8 @@ class RouteCommercialCorrectionService
             $postId && ! $deliveryId => RoutePostConversionCollection::query()->find($postId),
             default => null,
         };
-        if ($sale->payment_status !== 'paid' || $payments->count() !== 1 || $payment->status !== 'captured'
+        if ((! $sale->is_credit_sale && $sale->payment_status !== 'paid') || bccomp($paid, '0', 2) <= 0
+            || $payments->count() !== 1 || $payment->status !== 'captured'
             || ! $collection || $collection->status !== 'captured'
             || (int) $collection->business_id !== (int) $sale->business_id || (int) $collection->branch_id !== (int) $sale->branch_id
             || (int) $collection->pre_sale_id !== (int) $preSale->id || (int) $collection->sale_id !== (int) $payment->sale_id
@@ -355,25 +375,43 @@ class RouteCommercialCorrectionService
         ];
     }
 
-    private function financialResult(Sale $sale, string $total, array $payment): array
+    private function financialResult(Sale $sale, string $total, array $payment, User $actor, bool $financeDifference = false): array
     {
         $paid = $sale->amount_paid ?? '0.00';
         $due = bcsub($total, $paid, 2);
+        $before = bcsub($sale->total, $paid, 2);
+        $routePayment = in_array($payment['source'], ['delivery_collection', 'post_conversion_collection'], true);
+        $needsComplement = $routePayment && ! $sale->is_credit_sale && bccomp($due, '0', 2) > 0;
+        $creditAllowed = ($needsComplement || ($sale->is_credit_sale && bccomp($due, $before, 2) > 0))
+            && $this->canAuthorizeCredit((int) $sale->business_id, $sale->customer, $actor);
+        $canFinanceDifference = $needsComplement && $creditAllowed;
+        $creditDifference = $routePayment && ($sale->is_credit_sale || ($canFinanceDifference && $financeDifference));
         $blocked = match (true) {
             bccomp($due, '0', 2) < 0 => 'El importe definitivo es inferior al ya pagado. El excedente requiere un procedimiento explícito.',
-            in_array($payment['source'], ['delivery_collection', 'post_conversion_collection'], true) && bccomp($due, '0', 2) > 0
+            $financeDifference && ! $canFinanceDifference => 'La diferencia no está autorizada como crédito para este cliente, negocio u operador.',
+            $sale->is_credit_sale && bccomp($due, $before, 2) > 0 && ! $creditAllowed => 'La política vigente no permite aumentar el saldo de crédito.',
+            $canFinanceDifference && ! $financeDifference => 'Autoriza el crédito de la diferencia para continuar.',
+            $needsComplement && ! $creditDifference
                 => 'Esta entrega ya tiene un cobro completo. Cobrar una diferencia requiere un procedimiento de cobro complementario.',
             default => null,
         };
 
         return [
-            'paid' => $paid, 'pending_before' => bcsub($sale->total, $paid, 2),
+            'paid' => $paid, 'pending_before' => $before,
             'pending_after' => bccomp($due, '0', 2) < 0 ? '0.00' : $due,
             'excess' => bccomp($due, '0', 2) < 0 ? bcsub('0', $due, 2) : '0.00',
             'blocked_reason' => $blocked, 'requires_confirmation' => bccomp($paid, '0', 2) > 0,
             'custody_status' => $payment['custody_status'] ?? null,
             'settled' => $payment['settled'] ?? false,
+            'can_finance_difference' => $canFinanceDifference, 'credit_difference' => $creditDifference,
         ];
+    }
+
+    private function canAuthorizeCredit(int $businessId, ?Customer $customer, User $actor): bool
+    {
+        return (int) $customer?->business_id === $businessId
+            && Credits::salesEnabled($businessId) && Permissions::userHas($actor, Permissions::CREDITS_SALES_CREATE)
+            && Credits::isEligibleRouteSaleCustomer($customer);
     }
 
     private function replacementLines(Sale $sale, Collection $requested, bool $preview = false): array

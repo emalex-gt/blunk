@@ -57,6 +57,9 @@ class RouteCommercialCorrectionController extends Controller
             ])->values(),
             'block_reason' => $blocked,
             'back_url' => $backUrl,
+            'statement_url' => $sale?->is_credit_sale && $sale->customer_id && module_enabled('credits', $batch->business_id)
+                && Permissions::userHas($actor, Permissions::CREDITS_STATEMENT_VIEW)
+                ? route('credits.accounts.statement', $sale->customer_id) : null,
             'can_view_sales' => module_enabled('pos', $batch->business_id) && Permissions::userHas($actor, Permissions::SALES_VIEW),
         ]]);
     }
@@ -64,7 +67,7 @@ class RouteCommercialCorrectionController extends Controller
     public function preview(Request $request, RouteDeliveryBatchPreSale $entry, RouteCommercialCorrectionService $corrections): JsonResponse
     {
         [, $preSale, $sale] = $this->context($request, $entry, $corrections);
-        return response()->json($corrections->preview($entry, $preSale, $sale, $this->validateCorrection($request, preview: true)));
+        return response()->json($corrections->preview($entry, $preSale, $sale, $this->validateCorrection($request, preview: true), $request->user()));
     }
 
     public function products(Request $request, RouteDeliveryBatchPreSale $entry, RouteCommercialCorrectionService $corrections): JsonResponse
@@ -103,6 +106,7 @@ class RouteCommercialCorrectionController extends Controller
                 'idempotency_key' => ['required', 'string', 'min:8', 'max:120'],
                 'quote' => ['sometimes', 'string', 'regex:/^[a-f0-9]{64}$/'],
                 'confirm_financial' => ['sometimes', 'boolean'],
+                'finance_difference' => ['sometimes', 'boolean'],
             ]),
             'items' => ['required', 'array', 'min:1', 'max:500'],
             'items.*' => ['required', 'array:product_id,quantity,returned_quantity,additional_origin'],
