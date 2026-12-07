@@ -1,9 +1,14 @@
-import { Area, AreaChart, Bar, BarChart, CartesianGrid, ReferenceLine, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
+import { Area, AreaChart, Bar, BarChart, CartesianGrid, Legend, Line, LineChart, ReferenceLine, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
 
 type ProductPoint = { name: string; label: string; amount: number; quantity: number };
+type YearSeries = 'current' | 'prior' | 'older';
 export type ReportChart =
     | { kind: 'pareto'; points: { position: number; value: number }[] }
-    | { kind: 'products'; points: ProductPoint[]; currency: string; unit: string | null };
+    | { kind: 'products'; points: ProductPoint[]; currency: string; unit: string | null }
+    | { kind: 'global-sales'; points: ({ name: string } & Record<YearSeries, number | null>)[];
+        years: Record<YearSeries, number>; unit: string; indicator: string };
+
+const historicalSeries = { current: '#ea580c', prior: '#2563eb', older: '#64748b' } as const;
 
 export default function ReportCharts({ chart }: { chart: ReportChart }) {
     if (chart.kind === 'pareto') {
@@ -19,6 +24,28 @@ export default function ReportCharts({ chart }: { chart: ReportChart }) {
                         <Tooltip labelFormatter={(value) => `${value} clientes`} formatter={(value) => [`${value}%`, 'Participación acumulada']} />
                         <Area dataKey="value" stroke="#ea580c" fill="#fed7aa" isAnimationActive={false} />
                     </AreaChart>
+                </ResponsiveContainer>
+            </section>
+        );
+    }
+
+    if (chart.kind === 'global-sales') {
+        const title = `${chart.indicator} por mes · ${chart.unit}`;
+        return (
+            <section className="rounded-xl border border-slate-200 bg-white p-4 shadow-sm" aria-label={title}>
+                <h3 className="mb-4 text-sm font-semibold text-slate-900">{title}</h3>
+                <ResponsiveContainer width="100%" height={280}>
+                    <LineChart data={chart.points} margin={{ top: 8, right: 12, bottom: 8, left: 0 }}>
+                        <CartesianGrid stroke="#e2e8f0" vertical={false} />
+                        <XAxis dataKey="name" tick={{ fontSize: 11 }} />
+                        <YAxis width={48} />
+                        <Tooltip formatter={(value) => Number(value).toLocaleString('es', { maximumFractionDigits: 4 })} />
+                        <Legend />
+                        {(Object.keys(historicalSeries) as YearSeries[]).map((key) => (
+                            <Line key={key} type="linear" dataKey={key} name={String(chart.years[key])} stroke={historicalSeries[key]}
+                                strokeWidth={2} dot={{ r: 3 }} connectNulls={false} isAnimationActive={false} />
+                        ))}
+                    </LineChart>
                 </ResponsiveContainer>
             </section>
         );

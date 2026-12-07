@@ -733,6 +733,7 @@ Route::middleware('auth')->group(function () {
             Route::get('/reports/warehouse-money', [ReportController::class, 'warehouseMoney'])->middleware('permission:reports.warehouse_money.view')->name('reports.warehouse-money');
             Route::get('/reports/sales-by-seller', [ReportController::class, 'salesBySeller'])->middleware('permission:reports.sales_by_seller.view')->name('reports.sales-by-seller');
             Route::get('/reports/sales-by-date', [ReportController::class, 'salesByDate'])->middleware('permission:reports.sales_by_date.view')->name('reports.sales-by-date');
+            Route::get('/reports/sales-global', [ReportController::class, 'globalSales'])->middleware('permission:reports.sales.view')->name('reports.sales-global');
             Route::get('/reports/sales-by-customer', [ReportController::class, 'salesByCustomer'])->middleware('permission:reports.sales_by_customer.view')->name('reports.sales-by-customer');
             Route::get('/reports/pareto', [ReportController::class, 'pareto'])->middleware('permission:reports.sales_by_customer.view')->name('reports.pareto');
             Route::get('/reports/customers-new', [ReportController::class, 'newCustomers'])->middleware('permission:reports.sales_by_customer.view')->name('reports.customers-new');

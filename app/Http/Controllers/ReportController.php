@@ -34,6 +34,7 @@ use App\Support\Reports\CustomerActivityReport;
 use App\Support\Reports\ParetoReport;
 use App\Support\Reports\ProductSalesAnalysis;
 use App\Support\Reports\DailyActivityReport;
+use App\Support\Reports\GlobalSalesReport;
 use App\Support\Reports\SalesProfitReport;
 use App\Support\Reports\ReportDateRange;
 use App\Support\Reports\PaymentConfirmationReport;
@@ -45,6 +46,7 @@ use App\Services\Dashboard\DashboardService;
 use App\Services\Dashboard\Metrics\ExecutiveOverviewMetricQuery;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
+use Illuminate\Pagination\LengthAwarePaginator;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\ValidationException;
@@ -71,6 +73,7 @@ class ReportController extends Controller
         'confirmations' => ['method' => 'confirmations', 'permission' => Permissions::REPORTS_CONFIRMATIONS_VIEW, 'title' => 'Confirmaciones'],
         'warehouse-money' => ['method' => 'warehouseMoney', 'permission' => Permissions::REPORTS_WAREHOUSE_MONEY_VIEW, 'title' => 'Dinero en bodega'],
         'sales-by-seller' => ['method' => 'salesBySeller', 'permission' => Permissions::REPORTS_SALES_BY_SELLER_VIEW, 'title' => 'Ventas por vendedor'],
+        'sales-global' => ['method' => 'globalSales', 'permission' => Permissions::REPORTS_SALES_VIEW, 'title' => 'Análisis de ventas global'],
         'sales-by-date' => ['method' => 'salesByDate', 'permission' => Permissions::REPORTS_SALES_BY_DATE_VIEW, 'title' => 'Ventas por fecha'],
         'customers-new' => ['method' => 'newCustomers', 'permission' => Permissions::REPORTS_SALES_BY_CUSTOMER_VIEW, 'title' => 'Clientes nuevos'],
         'customers-departures' => ['method' => 'departedCustomers', 'permission' => Permissions::REPORTS_SALES_BY_CUSTOMER_VIEW, 'title' => 'Clientes salidas'],
@@ -2012,7 +2015,7 @@ class ReportController extends Controller
         [$sales, $currency, $currencies] = $this->analysisSales($request, $business, $scope, $range);
         $filters = $request->validate([
             'rank_by' => ['nullable', 'in:amount,quantity'],
-            'measure' => ['nullable', 'regex:/^(unknown|[A-Z0-9]{2,5})$/D'],
+            'measure' => ['nullable', 'regex:/^(unknown|QUINTAL|[A-Z0-9]{2,5})$/D'],
         ]);
         $rankBy = $filters['rank_by'] ?? 'amount';
         $measure = $filters['measure'] ?? null;
@@ -2023,9 +2026,9 @@ class ReportController extends Controller
         $report = new ProductSalesAnalysis($sales, $scope, $range);
         $lines = $report->lines();
         $units = (clone $lines)->distinct()->orderBy('unit')->pluck('unit')
-            ->mapWithKeys(fn ($unit) => [$unit => $unit === ProductSalesAnalysis::UNKNOWN ? 'Sin medida verificable' : $unit]);
+            ->mapWithKeys(fn ($unit) => [$unit => ProductSalesAnalysis::measureLabel($unit)]);
         if ($measure !== null) {
-            $units->put($measure, $measure === ProductSalesAnalysis::UNKNOWN ? 'Sin medida verificable' : $measure);
+            $units->put($measure, ProductSalesAnalysis::measureLabel($measure));
             $lines->where('unit', $measure);
         }
         $measureLabel = $measure !== null && $measure !== ProductSalesAnalysis::UNKNOWN ? $units->get($measure) : null;
@@ -2079,6 +2082,69 @@ class ReportController extends Controller
             'branch' => $scope->payload(), 'chart' => $chart,
             'notice' => 'Importes de ventas vigentes después de descuentos. Las devoluciones sin desglose se muestran aparte. Selecciona una medida verificable para comparar cantidades. La gráfica muestra hasta 12 resultados del conjunto filtrado. Las ventas sin moneda fiscal registrada usan la moneda de la empresa.',
         ]);
+    }
+
+    public function globalSales(Request $request): Response
+    {
+        abort_unless(Permissions::userHas($request->user(), Permissions::REPORTS_SALES_SUMMARY_VIEW), 403);
+        $business = Business::query()->findOrFail(currentBusinessId());
+        [$scope, $branches] = BranchReportScope::selected($request, $business->id);
+        $params = $request->validate([
+            'metric' => ['nullable', 'in:amount,count,quantity'],
+            'measure' => ['nullable', 'regex:/^(QUINTAL|[A-Z0-9]{2,5})$/D', 'not_in:UNI'],
+            'date_from' => ['prohibited'], 'date_to' => ['prohibited'],
+        ]);
+        $metric = $params['metric'] ?? 'amount';
+        $measure = $metric === 'quantity' ? ($params['measure'] ?? null) : null;
+        $range = ReportDateRange::threeCalendarYearsForMonthlyAggregation($business);
+        [$sales, $currency, $currencies] = $this->analysisSales($request, $business, $scope, $range);
+        $report = new GlobalSalesReport($scope, $range, tenantTimezone($business), $currency, strtoupper($business->currency), $metric, $measure);
+        $data = $report->build($sales);
+        $metricOptions = ['amount' => 'Importe de ventas', 'count' => 'Número de ventas', 'quantity' => 'Cantidad por medida'];
+        $measureOptions = $data['measures'];
+        $visibleChart = ! $request->attributes->get('administrative_report_export')
+            && ($metric !== 'quantity' || $measureOptions->has($measure));
+        if ($measure !== null) {
+            $measureOptions->put($measure, ProductSalesAnalysis::measureLabel($measure));
+        }
+        $units = match ($metric) {
+            'amount' => $currency,
+            'count' => 'ventas',
+            default => $measure === null ? 'Medida sin seleccionar' : ProductSalesAnalysis::measureLabel($measure),
+        };
+        $columns = [['key' => 'period', 'label' => 'Período']];
+        foreach ($data['years'] as $key => $year) {
+            $columns[] = ['key' => $key, 'label' => "$year · $units", 'type' => 'number', 'exact' => true];
+            $columns[] = ['key' => $key.'_status', 'label' => "Cobertura observada $year"];
+        }
+        foreach (['current' => 'prior', 'prior' => 'older'] as $key => $previous) {
+            $comparison = $data['years'][$key].' / '.$data['years'][$previous];
+            $columns[] = ['key' => 'delta_'.$key, 'label' => "Variación $comparison", 'type' => 'number', 'exact' => true];
+            $columns[] = ['key' => 'pct_'.$key, 'label' => "Variación $comparison (%)", 'type' => 'number', 'exact' => true];
+        }
+        $refunds = CommercialReportSales::unallocatedRefunds($scope, $range, (clone $sales)->select('commercial_sales.id'));
+
+        return $this->report('Análisis de ventas global', 'reports.sales-global', $columns,
+            new LengthAwarePaginator($data['rows'], count($data['rows']), count($data['rows']), 1, ['path' => $request->url()]), [
+                'filters' => ['branch_id' => $scope->branch->id, 'metric' => $metric, 'measure' => $measure, 'currency' => $currency],
+                'reportFields' => [
+                    'branch_id' => ['label' => 'Sucursal', 'options' => $branches],
+                    'currency' => ['label' => 'Moneda', 'options' => $currencies],
+                    'metric' => ['label' => 'Indicador', 'options' => $metricOptions],
+                    ...($metric === 'quantity' ? ['measure' => ['label' => 'Medida histórica', 'options' => $measureOptions]] : []),
+                ],
+                'summary' => [
+                    ['label' => 'Meses con actividad registrada (toda moneda)', 'value' => $data['observed_months']],
+                    ['label' => 'Líneas con medida desconocida excluidas', 'value' => $data['unknown_lines'], 'hidden' => $metric !== 'quantity'],
+                    ['label' => 'Ventas sin detalle de cantidades', 'value' => $data['missing_detail'], 'hidden' => $metric !== 'quantity'],
+                    ['label' => "Devoluciones sin desglose comercial · $currency", 'value' => $refunds],
+                ],
+                'chart' => $visibleChart ? ['kind' => 'global-sales', 'points' => $data['points'],
+                    'years' => $data['years'], 'unit' => $units, 'indicator' => $metricOptions[$metric]] : null,
+                'branch' => $scope->payload(),
+                'maxRangeLabel' => "Agregados mensuales · {$range->dateFrom} a {$range->dateTo}",
+                'notice' => 'Compara el mes en curso hasta el mismo día de cada año, o hasta el último día si es más corto. El acumulado aplica ese corte a los tres años. Los totales anuales muestran registros disponibles y el año vigente llega solo hasta hoy. Los meses con actividad no acreditan un historial completo. Un cero del filtro indica que se observó actividad en la sucursal, sin ventas registradas para la selección. Las ventas sin moneda fiscal registrada se atribuyen a la moneda de la empresa.',
+            ]);
     }
 
     private function analysisSales(Request $request, Business $business, BranchReportScope $scope, ReportDateRange $range): array
@@ -2326,7 +2392,7 @@ class ReportController extends Controller
     {
         $exportRequest = clone $request;
         $exportRequest->query->set('__export', '1');
-        if (in_array($method, ['expenses', 'confirmations', 'daily', 'profit', 'pareto', 'productsSoldSummary', 'newCustomers', 'departedCustomers', 'customerConsistency'], true)) {
+        if (in_array($method, ['expenses', 'confirmations', 'daily', 'profit', 'pareto', 'productsSoldSummary', 'newCustomers', 'departedCustomers', 'customerConsistency', 'globalSales'], true)) {
             $exportRequest->attributes->set('administrative_report_export', true);
         }
         $exportRequest->headers->set('X-Inertia', 'true');
@@ -2350,7 +2416,7 @@ class ReportController extends Controller
 
     private function normalizeTableExportPayload(array $props, array $data): array
     {
-        $literalStrings = in_array($props['routeName'] ?? null, ['reports.expenses', 'reports.confirmations', 'reports.daily', 'reports.profit', 'reports.pareto', 'reports.products-sold-summary', 'reports.customers-new', 'reports.customers-departures', 'reports.customer-consistency'], true);
+        $literalStrings = in_array($props['routeName'] ?? null, ['reports.expenses', 'reports.confirmations', 'reports.daily', 'reports.profit', 'reports.pareto', 'reports.products-sold-summary', 'reports.customers-new', 'reports.customers-departures', 'reports.customer-consistency', 'reports.sales-global'], true);
         $columns = collect($props['columns'] ?? [])
             ->reject(fn (array $column) => ($column['type'] ?? null) === 'link')
             ->values();

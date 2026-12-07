@@ -138,6 +138,7 @@ export default function Authenticated({
         hasModule('reports') && can('reports.top_products.view') ? { label: 'Productos más vendidos', href: route('reports.top-products'), active: route().current('reports.top-products') } : null,
         hasModule('reports') && can('reports.sales_by_seller.view') ? { label: 'Ventas por vendedor', href: route('reports.sales-by-seller'), active: route().current('reports.sales-by-seller') } : null,
         hasModule('reports') && can('reports.sales_by_date.view') ? { label: 'Ventas por fecha', href: route('reports.sales-by-date'), active: route().current('reports.sales-by-date') } : null,
+        hasModule('reports') && can('reports.sales.view') && can('reports.sales.summary.view') ? { label: 'Análisis de ventas global', href: route('reports.sales-global'), active: route().current('reports.sales-global') } : null,
         hasModule('reports') && can('reports.sales_by_customer.view') ? { label: 'Ventas por cliente', href: route('reports.sales-by-customer'), active: route().current('reports.sales-by-customer') } : null,
         hasModule('reports') && can('reports.sales_by_customer.view') ? { label: 'Pareto (80-20)', href: route('reports.pareto'), active: route().current('reports.pareto') } : null,
         hasModule('reports') && can('reports.sales_by_customer.view') ? { label: 'Clientes nuevos', href: route('reports.customers-new'), active: route().current('reports.customers-new') } : null,

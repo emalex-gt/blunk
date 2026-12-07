@@ -1130,6 +1130,120 @@ class TenantReportsTest extends TestCase
             ->assertUnprocessable()->assertJsonValidationErrors(['date_from', 'date_to']);
     }
 
+    public function test_global_sales_compares_equal_days_and_distinguishes_unobserved_months(): void
+    {
+        [$business, $user, $main] = $this->tenant('owner');
+        $product = $this->product($business, $main);
+        $this->travelTo(\Illuminate\Support\Carbon::parse('2026-03-11 04:00:00', 'UTC'));
+        foreach ([
+            ['2024-03-04 18:00:00', 40], ['2024-04-04 18:00:00', 12],
+            ['2025-03-10 18:00:00', 60], ['2025-03-11 06:00:00', 300],
+            ['2026-03-10 18:00:00', 90],
+        ] as [$at, $amount]) {
+            $this->sale($business, $main, $user, $product, total: $amount, createdAt: $at);
+        }
+        $usd = $this->sale($business, $main, $user, $product, total: 10, createdAt: '2025-03-04 18:00:00');
+        $doc = ElectronicDocument::create(['business_id' => $business->id, 'sale_id' => $usd->id, 'provider' => 'digifact',
+            'environment' => 'testing', 'document_type' => 'FACT', 'status' => 'certified', 'request_payload' => ['Header' => ['Currency' => 'USD']]]);
+        $usd->update(['electronic_document_id' => $doc->id]);
+        $this->actingAs($user)->get(route('reports.sales-global'))->assertOk()
+            ->assertInertia(fn (Assert $page) => $page->where('rows.total', 14)
+                ->where('rows.data.0.current', null)->where('rows.data.0.current_status', 'Sin cobertura acreditada')
+                ->where('rows.data.2.current', '90.00')->where('rows.data.2.prior', '60.00')->where('rows.data.2.older', '40.00')
+                ->where('rows.data.2.delta_current', '30.00')->where('rows.data.2.pct_current', '50.00')
+                ->where('rows.data.3.current_status', 'Futuro')->where('rows.data.12.prior', '360.00')->where('rows.data.13.prior', '60.00')
+                ->has('chart.points', 12)->where('chart.points.2.prior', 60));
+        $this->get(route('reports.sales-global', ['currency' => 'USD']))->assertOk()
+            ->assertInertia(fn (Assert $page) => $page->where('rows.data.2.prior', '10.00')
+                ->where('rows.data.2.current', '0.00')->where('rows.data.2.current_status', 'Sin ventas registradas para el filtro')
+                ->where('rows.data.2.delta_prior', '10.00')->where('rows.data.2.pct_prior', null));
+        $this->get(route('reports.sales-global', ['metric' => 'count']))->assertOk()
+            ->assertInertia(fn (Assert $page) => $page->where('rows.data.2.prior', '1')->where('rows.data.12.prior', '2'));
+        $this->getJson(route('reports.sales-global', ['date_from' => '2022-01-01']))->assertUnprocessable();
+        $this->getJson(route('reports.products-sold-summary', ['date_from' => '2024-01-01', 'date_to' => '2026-03-10']))
+            ->assertUnprocessable()->assertJsonValidationErrors(['date_from', 'date_to']);
+        $this->travelBack();
+    }
+
+    public function test_global_sales_uses_declared_quintals_without_mixing_unknown_or_other_measures(): void
+    {
+        [$business, $user, $main, $other] = $this->tenant('owner');
+        $this->travelTo(\Illuminate\Support\Carbon::parse('2026-05-15 18:00:00', 'UTC'));
+        foreach ([
+            ['Producto A', 'QUINTALES', '1.2345', 50], ['Producto B', 'KGM', '30.1250', 60], ['Producto C', 'UNI', '6.0000', 20],
+        ] as [$name, $unit, $quantity, $amount]) {
+            $product = $this->product($business, $main, name: $name);
+            $sale = $this->sale($business, $main, $user, $product, total: $amount, createdAt: '2026-04-15 18:00:00');
+            $sale->items()->update(['quantity' => $quantity]);
+            $doc = ElectronicDocument::create(['business_id' => $business->id, 'sale_id' => $sale->id, 'provider' => 'digifact',
+                'environment' => 'testing', 'document_type' => 'FACT', 'status' => 'certified',
+                'request_payload' => ['Header' => ['Currency' => 'GTQ'], 'Items' => [
+                    ['Description' => $name, 'Qty' => $quantity, 'Totals' => ['TotalItem' => $amount], 'UnitOfMeasure' => $unit],
+                ]]]);
+            $sale->update(['electronic_document_id' => $doc->id]);
+        }
+        $filters = ['metric' => 'quantity', 'measure' => 'QUINTAL'];
+        $this->actingAs($user)->get(route('reports.sales-global', $filters))->assertOk()
+            ->assertInertia(fn (Assert $page) => $page->where('rows.data.3.current', '1.2345')
+                ->where('rows.data.3.current_status', 'Medida sin cobertura completa')
+                ->where('summary.1.value', 1)->where('chart.points.3.current', 1.2345)
+                ->where('reportFields.measure.options.QUINTAL', 'Quintales declarados'));
+        $csv = $this->get(route('reports.export', ['report' => 'sales-global', 'format' => 'csv'] + $filters))
+            ->assertOk()->streamedContent();
+        $this->assertStringContainsString('1.2345', $csv);
+        $this->assertStringNotContainsString('30.125', $csv);
+        foreach (['excel', 'pdf'] as $format) {
+            $this->get(route('reports.export', ['report' => 'sales-global', 'format' => $format] + $filters))->assertOk()->assertDownload();
+        }
+        app(BranchAccessService::class)->replaceAccess($user, false, [$main->id], $main->id);
+        $this->actingAs($user->refresh())->get(route('reports.sales-global', ['branch_id' => $other->id]))->assertForbidden();
+        $this->travelBack();
+    }
+
+    public function test_global_sales_preserves_corrected_date_and_protects_totals_and_exports(): void
+    {
+        [$business, $user, $main] = $this->tenant('owner');
+        [$foreignBusiness, $foreignUser, $foreignBranch] = $this->tenant('owner');
+        $customer = Customer::create(['business_id' => $business->id, 'name' => 'Cliente de ruta']);
+        $product = $this->product($business, $main);
+        $this->travelTo(\Illuminate\Support\Carbon::parse('2026-03-10 18:00:00', 'UTC'));
+        $original = $this->sale($business, $main, $user, $product, total: 140, status: 'cancelled',
+            customer: $customer, createdAt: '2025-01-01 05:30:00');
+        $replacement = $this->sale($business, $main, $user, $product, total: 100,
+            customer: $customer, createdAt: '2026-02-01 16:00:00');
+        $preSale = PreSale::create([
+            'business_id' => $business->id, 'branch_id' => $main->id, 'customer_id' => $customer->id,
+            'seller_id' => $user->id, 'status' => 'draft', 'subtotal' => 140, 'discount_total' => 0, 'total' => 140,
+        ]);
+        $correction = RouteCommercialCorrection::create([
+            'business_id' => $business->id, 'branch_id' => $main->id, 'pre_sale_id' => $preSale->id,
+            'superseded_sale_id' => $original->id, 'replacement_sale_id' => $replacement->id, 'created_by' => $user->id,
+            'reason' => 'Ajuste', 'stock_changes' => [],
+        ]);
+        SaleRefund::create([
+            'business_id' => $business->id, 'branch_id' => $main->id, 'sale_id' => $replacement->id,
+            'sale_payment_id' => $original->payments()->sole()->id, 'route_commercial_correction_id' => $correction->id,
+            'status' => 'confirmed', 'amount' => 40, 'original_payment_method' => 'cash', 'refund_method' => 'cash',
+            'refund_source' => 'custody', 'reason' => 'Excedente', 'evidence' => 'Recibo de devolución',
+            'refunded_at' => '2026-02-02 20:00:00', 'refunded_by' => $user->id, 'idempotency_key' => 'rep-e-refund',
+        ]);
+        $account = CustomerCreditAccount::create(['business_id' => $business->id, 'customer_id' => $customer->id]);
+        CustomerCreditPayment::create(['business_id' => $business->id, 'branch_id' => $main->id, 'customer_id' => $customer->id,
+            'customer_credit_account_id' => $account->id, 'payment_method' => 'transfer', 'amount' => 50, 'status' => 'completed']);
+        $this->sale($business, $main, $user, $product, total: 900, status: 'cancelled', createdAt: '2026-02-04 18:00:00');
+        $this->sale($foreignBusiness, $foreignBranch, $foreignUser, $this->product($foreignBusiness, $foreignBranch),
+            total: 600, createdAt: '2025-01-01 05:30:00');
+        $this->actingAs($user)->get(route('reports.sales-global'))->assertOk()
+            ->assertInertia(fn (Assert $page) => $page->where('rows.data.11.older', '100.00')
+                ->where('rows.data.1.current', null)->where('rows.data.12.older', '100.00')->where('summary.3.value', '0')
+                ->where('rows.data.13.older', null)->where('chart.points.11.older', 100));
+        $viewer = User::factory()->create(['business_id' => $business->id, 'current_branch_id' => $main->id, 'role' => 'cashier']);
+        Permissions::assignDirectPermissions($viewer, [Permissions::REPORTS_SALES_VIEW, Permissions::REPORTS_EXPORT]);
+        $this->actingAs($viewer->refresh())->get(route('reports.sales-global'))->assertForbidden();
+        $this->get(route('reports.export', ['report' => 'sales-global', 'format' => 'csv']))->assertForbidden();
+        $this->travelBack();
+    }
+
     public function test_customer_departures_uses_strict_local_cutoff_and_unbounded_purchase_history(): void
     {
         [$business, $user, $main] = $this->tenant('owner');

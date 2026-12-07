@@ -44,6 +44,14 @@ class ReportDateRange
         return self::fromLocalDates($date, $date, $timezone, strict: true);
     }
 
+    public static function threeCalendarYearsForMonthlyAggregation(?Business $business): self
+    {
+        $today = now(tenantTimezone($business));
+        $start = $today->copy()->startOfYear()->subYears(2);
+
+        return new self($start->copy()->utc(), $today->copy()->endOfDay()->utc(), $start->toDateString(), $today->toDateString());
+    }
+
     public static function forReport(
         Request $request,
         ?Business $business,

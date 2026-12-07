@@ -88,6 +88,17 @@ final class CommercialReportSales
         return "coalesce(nullif(upper(btrim(fiscal.request_payload#>>'{Header,Currency}')), ''), ?)";
     }
 
+    public static function unallocatedRefunds(BranchReportScope $scope, ReportDateRange $range, Builder $saleIds): string
+    {
+        // A cancelled or superseded sale already leaves the commercial base. A route
+        // correction refund repays money without being a second reduction of the sale.
+        return (string) DB::table('sale_refunds')
+            ->where('business_id', $scope->businessId)->where('branch_id', $scope->branch->id)
+            ->where('status', 'confirmed')->whereNull('route_commercial_correction_id')
+            ->where('refunded_at', '<', $range->endExclusive())
+            ->whereIn('sale_id', $saleIds)->sum('amount');
+    }
+
     public static function paymentComponents(BranchReportScope $scope, Builder $sales): Builder
     {
         $saleDates = (clone $sales)->select('id', 'recognized_at');

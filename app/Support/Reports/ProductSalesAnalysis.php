@@ -9,6 +9,8 @@ final class ProductSalesAnalysis
 {
     public const UNKNOWN = 'unknown';
 
+    public const QUINTAL = 'QUINTAL';
+
     public function __construct(private Builder $sales, private BranchReportScope $scope, private ReportDateRange $range) {}
 
     public function lines(): Builder
@@ -28,9 +30,10 @@ final class ProductSalesAnalysis
         $facts = (clone $this->sales)->join('sale_items', 'sale_items.sale_id', '=', 'commercial_sales.id')
             ->where('sale_items.business_id', $this->scope->businessId)
             ->leftJoinLateral($declaration, 'measure')
-            ->select('sale_items.sale_id', 'sale_items.product_id', 'sale_items.product_name', 'sale_items.quantity')
-            ->selectRaw("case when measure.code ~ '^[A-Z0-9]{2,5}$' and measure.code <> 'UNI'
-                then measure.code else ? end as unit, coalesce(sale_items.total_after_discount, sale_items.total) as total", [self::UNKNOWN]);
+            ->select('sale_items.sale_id', 'sale_items.product_id', 'sale_items.product_name', 'sale_items.quantity', 'commercial_sales.recognized_at')
+            ->selectRaw("case when measure.code in ('QUINTAL', 'QUINTALES') then ?
+                when measure.code ~ '^[A-Z0-9]{2,5}$' and measure.code <> 'UNI' then measure.code else ? end as unit,
+                coalesce(sale_items.total_after_discount, sale_items.total) as total", [self::QUINTAL, self::UNKNOWN]);
 
         return DB::query()->fromSub($facts, 'product_sales');
     }
@@ -46,12 +49,15 @@ final class ProductSalesAnalysis
 
     public function unallocatedRefunds(Builder $lines): string
     {
-        // Returns that cancelled the sale and customer refunds for corrected amounts
-        // already have their commercial effect in the current sale cohort.
-        return (string) DB::table('sale_refunds')
-            ->where('business_id', $this->scope->businessId)->where('branch_id', $this->scope->branch->id)
-            ->where('status', 'confirmed')->whereNull('route_commercial_correction_id')
-            ->where('refunded_at', '<', $this->range->endExclusive())
-            ->whereIn('sale_id', (clone $lines)->select('sale_id'))->sum('amount');
+        return CommercialReportSales::unallocatedRefunds($this->scope, $this->range, (clone $lines)->select('sale_id'));
+    }
+
+    public static function measureLabel(string $unit): string
+    {
+        return match ($unit) {
+            self::UNKNOWN => 'Sin medida verificable',
+            self::QUINTAL => 'Quintales declarados',
+            default => $unit,
+        };
     }
 }

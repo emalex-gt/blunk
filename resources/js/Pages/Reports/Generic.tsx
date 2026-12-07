@@ -164,7 +164,7 @@ export default function GenericReport({
 
     const filterKeys = useMemo(() => Object.keys(filters).filter((key) => !reportFields?.[key]), [filters, reportFields]);
     const dateErrors = limitDateRange ? reportDateErrors(form.date_from ?? '', form.date_to ?? '') : {};
-    const exportFilters = requestFilters(limitDateRange || filterKeys.includes('date') ? stringifyFilters(filters) : form, fixedFilterValues);
+    const exportFilters = requestFilters(reportFields || limitDateRange || filterKeys.includes('date') ? stringifyFilters(filters) : form, fixedFilterValues);
 
     function setField(key: string, value: string) {
         setForm((current) => ({ ...current, [key]: value }));
