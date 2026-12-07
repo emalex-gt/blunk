@@ -40,7 +40,7 @@ class RoutePendingCollectionCaseService
             ->firstOrFail();
         $sale->payments()->lockForUpdate()->get();
 
-        if (! $this->isEligibleSale($sale) || RouteDeliveryCollection::query()->captured()
+        if (! $this->isEligibleSale($sale) || $sale->routeComplementDue() !== null || RouteDeliveryCollection::query()->captured()
             ->where('business_id', $lockedSource->business_id)
             ->where('branch_id', $lockedSource->branch_id)
             ->where('sale_id', $sale->id)

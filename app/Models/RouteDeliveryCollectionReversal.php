@@ -12,6 +12,7 @@ class RouteDeliveryCollectionReversal extends Model
         'route_pending_collection_case_id', 'previous_case_resolved_by', 'previous_case_resolved_at',
         'reason_code', 'explanation', 'reversed_by', 'reversed_at', 'cash_correction_type',
         'compensating_cash_movement_id', 'operation_idempotency_key_id',
+        'applied_sale_id', 'amount_paid_before', 'amount_paid_after',
     ];
 
     protected $casts = [

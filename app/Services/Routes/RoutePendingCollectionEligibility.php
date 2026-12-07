@@ -125,6 +125,7 @@ class RoutePendingCollectionEligibility
             ->where('amount_paid', 0)
             ->where('is_credit_sale', false)
             ->where('credit_balance', 0)
+            ->whereDoesntHave('commercialCorrection', fn ($query) => $query->continuesRouteCollections())
             ->whereDoesntHave('capturedPayments')
             ->whereDoesntHave('activeRouteDeliveryCollection');
     }

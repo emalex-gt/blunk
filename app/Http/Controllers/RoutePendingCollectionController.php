@@ -8,6 +8,7 @@ use App\Models\CashRegisterSession;
 use App\Models\TenantSetting;
 use App\Models\User;
 use App\Services\BranchAccessService;
+use App\Services\Routes\RouteCommercialCorrectionService;
 use App\Services\Routes\RoutePendingCollectionCaseService;
 use App\Services\Routes\RoutePendingCollectionEligibility;
 use App\Services\Routes\RoutePendingCollectionService;
@@ -73,9 +74,15 @@ class RoutePendingCollectionController extends Controller
             'resolutionCollection.cashSession:id,status,opened_at,closed_at',
         ]);
         $actor = $request->user();
+        $entry = $case->entry;
+        $commercialUrl = $entry && (int) $case->sale_id !== (int) $entry->sale_id && $entry->batch
+            && app(RouteCommercialCorrectionService::class)->canAccess($entry->batch, $actor)
+            ? route('routes.delivery-entries.commercial-corrections.show', $entry)
+            : null;
 
         return Inertia::render('Routes/PendingCollections/Show', [
             'case' => $case,
+            'commercial_url' => $commercialUrl,
             'candidate' => null,
             'can_manage' => Permissions::userHas($actor, Permissions::ROUTES_PENDING_COLLECTIONS_MANAGE),
             'can_collect' => Permissions::userHas($actor, Permissions::ROUTES_PENDING_COLLECTIONS_COLLECT),

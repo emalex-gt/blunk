@@ -5,6 +5,8 @@ namespace App\Services\Routes;
 use App\Models\OperationIdempotencyKey;
 use App\Models\RouteCashSettlementItem;
 use App\Models\RouteCashSettlement;
+use App\Models\RouteDeliveryBatch;
+use App\Models\RouteDeliveryBatchPreSale;
 use App\Models\RouteDeliveryCollection;
 use App\Models\RouteDeliveryCollectionReversal;
 use App\Models\RouteDeliveryStop;
@@ -24,6 +26,8 @@ use Illuminate\Validation\ValidationException;
 class RouteDeliveryCollectionReversalService
 {
     private const REASONS = ['payment_recorded_by_mistake', 'wrong_customer', 'duplicate_collection', 'wrong_amount', 'other'];
+
+    public function __construct(private readonly RouteCommercialCorrectionService $corrections) {}
 
     public function reverse(RouteDeliveryCollection $collection, array $data, User $actor, string $key): IdempotencyResult
     {
@@ -63,13 +67,24 @@ class RouteDeliveryCollectionReversalService
             $branchId = (int) $preview->branch_id;
             abort_unless($actor->is_active && (int) $actor->business_id === $businessId && (int) $actor->current_branch_id === $branchId, 403);
 
+            $identity = RouteDeliveryBatchPreSale::query()->where('pre_sale_id', $preview->pre_sale_id)->firstOrFail();
+            RouteDeliveryBatch::query()->where('business_id', $businessId)->where('branch_id', $branchId)
+                ->lockForUpdate()->findOrFail($identity->route_delivery_batch_id);
+            $entry = RouteDeliveryBatchPreSale::query()->where('route_delivery_batch_id', $identity->route_delivery_batch_id)
+                ->lockForUpdate()->findOrFail($identity->id);
             $source = $this->lockDeliveredSource($preview, $businessId, $branchId);
-            $sale = Sale::query()->where('business_id', $businessId)->where('branch_id', $branchId)->whereKey($preview->sale_id)->lockForUpdate()->firstOrFail();
-            if ((int) $source->sale_id !== (int) $sale->id) {
-                throw ValidationException::withMessages(['sale' => 'El cobro pertenece a una venta sustituida y requiere una reversa comercial específica.']);
+            if ((int) $source->route_delivery_batch_pre_sale_id !== (int) $entry->id || (int) $source->sale_id !== (int) $entry->sale_id) {
+                throw ValidationException::withMessages(['sale' => 'No se pudo identificar la venta vigente de la entrega.']);
             }
-            $payments = SalePayment::query()->where('sale_id', $sale->id)->orderBy('id')->lockForUpdate()->get();
-            $case = RoutePendingCollectionCase::query()->where('sale_id', $sale->id)->lockForUpdate()->first();
+            $sale = Sale::query()->where('business_id', $businessId)->where('branch_id', $branchId)->lockForUpdate()->findOrFail($entry->sale_id);
+            $commercial = $sale->commercialCorrection()->where('entry_id', $entry->id)->exists();
+            if (! $commercial && (int) $preview->sale_id !== (int) $sale->id) {
+                throw ValidationException::withMessages(['sale' => 'El cobro no pertenece al historial de la venta vigente.']);
+            }
+            $payments = SalePayment::query()->where('sale_id', $preview->sale_id)->orderBy('id')->lockForUpdate()->get();
+            $case = RoutePendingCollectionCase::query()->where('sale_id', $preview->sale_id)
+                ->when($commercial, fn ($query) => $query->where('resolution_route_delivery_collection_id', $preview->id))
+                ->lockForUpdate()->first();
             $settlementIds = RouteCashSettlementItem::query()
                 ->where('route_delivery_collection_id', $preview->id)
                 ->orderBy('route_cash_settlement_id')
@@ -97,10 +112,19 @@ class RouteDeliveryCollectionReversalService
                 ->lockForUpdate()
                 ->get();
 
-            $this->assertEligible($locked, $sale, $payments, $source, $case, $settlementItems, $settlements);
+            $this->assertEligible($locked, $sale, $payments, $case, $settlementItems, $settlements, $commercial);
             $payment = $payments->firstWhere('route_delivery_collection_id', $locked->id);
             if ($payment && SaleRefund::query()->where('sale_payment_id', $payment->id)->where('status', 'confirmed')->exists()) {
                 throw ValidationException::withMessages(['payment' => 'Un pago ya reembolsado no puede convertirse después en una corrección de cobro.']);
+            }
+            $remainingMethod = null;
+            $remaining = bcsub($sale->amount_paid, $locked->amount, 2);
+            if ($commercial) {
+                $financial = $this->corrections->assertReviewable($entry, $entry->preSale()->firstOrFail(), $sale);
+                if (! in_array($payment->id, $financial['payment_ids'] ?? [], true) || bccomp($remaining, '0', 2) < 0) {
+                    throw ValidationException::withMessages(['sale' => 'El cobro no coincide con los pagos de la venta vigente.']);
+                }
+                $remainingMethod = SalePayment::query()->whereIn('id', $financial['payment_ids'])->whereKeyNot($payment->id)->latest('id')->value('method');
             }
             $now = now()->startOfSecond();
             $cashType = $this->cashCorrectionType($locked, $data, $businessId, $branchId);
@@ -123,6 +147,7 @@ class RouteDeliveryCollectionReversalService
                 // The current-session branch updates this transitional valid state after its movement has a reversal id.
                 'cash_correction_type' => $cashType === 'current_open_session_adjustment' ? 'none' : $cashType,
                 'operation_idempotency_key_id' => $operationId,
+                ...($commercial ? ['applied_sale_id' => $sale->id, 'amount_paid_before' => $sale->amount_paid, 'amount_paid_after' => $remaining] : []),
             ]);
 
             if ($cashType === 'current_open_session_adjustment') {
@@ -144,9 +169,16 @@ class RouteDeliveryCollectionReversalService
 
             $locked->update(['status' => 'reversed']);
             $payment->update(['status' => 'reversed']);
-            $sale->update(['payment_status' => 'unpaid', 'amount_paid' => 0, 'payment_method' => null]);
+            $sale->update([
+                'payment_status' => match (true) {
+                    bccomp($remaining, '0', 2) === 0 => 'unpaid',
+                    bccomp($remaining, $sale->total, 2) >= 0 => 'paid',
+                    default => 'partial',
+                },
+                'amount_paid' => $remaining, 'payment_method' => $remainingMethod,
+            ]);
 
-            if ($case) {
+            if ($case && ! $commercial) {
                 $case->update([
                     'status' => 'open',
                     'resolved_at' => null,
@@ -187,15 +219,16 @@ class RouteDeliveryCollectionReversalService
         throw ValidationException::withMessages(['collection' => 'El origen del cobro no es reversible.']);
     }
 
-    private function assertEligible(RouteDeliveryCollection $collection, Sale $sale, $payments, RouteExternalDeliveryReconciliationItem|RouteDeliveryStop $source, ?RoutePendingCollectionCase $case, $settlementItems, $settlements): void
+    private function assertEligible(RouteDeliveryCollection $collection, Sale $sale, $payments, ?RoutePendingCollectionCase $case, $settlementItems, $settlements, bool $commercial): void
     {
         if ($collection->status !== 'captured') throw ValidationException::withMessages(['collection' => 'El cobro ya fue reversado.']);
-        if ((int) $collection->sale_id !== (int) $sale->id || (int) $collection->business_id !== (int) $sale->business_id || (int) $collection->branch_id !== (int) $sale->branch_id) throw ValidationException::withMessages(['collection' => 'El cobro no coincide con la venta.']);
-        if ($sale->payment_status !== 'paid' || round((float) $sale->amount_paid, 2) !== round((float) $collection->amount, 2) || round((float) $sale->total, 2) !== round((float) $collection->amount, 2) || $sale->is_credit_sale || (float) $sale->credit_balance !== 0.0) throw ValidationException::withMessages(['sale' => 'La venta no es elegible para reversa total.']);
+        if ((! $commercial && (int) $collection->sale_id !== (int) $sale->id) || (int) $collection->business_id !== (int) $sale->business_id || (int) $collection->branch_id !== (int) $sale->branch_id) throw ValidationException::withMessages(['collection' => 'El cobro no coincide con la venta.']);
+        if ($sale->is_credit_sale || (float) $sale->credit_balance !== 0.0
+            || (! $commercial && ($sale->payment_status !== 'paid' || bccomp($sale->amount_paid, $collection->amount, 2) !== 0 || bccomp($sale->total, $collection->amount, 2) !== 0))) throw ValidationException::withMessages(['sale' => 'La venta no es elegible para reversa de cobro.']);
         $captured = $payments->where('status', 'captured');
         $payment = $captured->firstWhere('route_delivery_collection_id', $collection->id);
-        if ($captured->count() !== 1 || ! $payment || round((float) $payment->amount, 2) !== round((float) $collection->amount, 2) || $payment->method !== $collection->payment_method) throw ValidationException::withMessages(['payment' => 'El pago asociado no coincide con el cobro capturado.']);
-        if (RouteDeliveryCollection::query()->captured()->where('sale_id', $sale->id)->whereKeyNot($collection->id)->exists()) throw ValidationException::withMessages(['collection' => 'La venta ya tiene otro cobro capturado.']);
+        if ((! $commercial && $captured->count() !== 1) || ! $payment || bccomp($payment->amount, $collection->amount, 2) !== 0 || $payment->method !== $collection->payment_method) throw ValidationException::withMessages(['payment' => 'El pago asociado no coincide con el cobro capturado.']);
+        if (! $commercial && RouteDeliveryCollection::query()->captured()->where('sale_id', $sale->id)->whereKeyNot($collection->id)->exists()) throw ValidationException::withMessages(['collection' => 'La venta ya tiene otro cobro capturado.']);
         if ($case && ($case->status !== 'resolved' || (int) $case->resolution_route_delivery_collection_id !== (int) $collection->id || ! $case->resolved_by || ! $case->resolved_at)) throw ValidationException::withMessages(['case' => 'El case persistido no fue resuelto correctamente por este cobro.']);
         if ($settlementItems->contains(fn (RouteCashSettlementItem $item) => $item->is_active && in_array($settlements->get($item->route_cash_settlement_id)?->status, ['draft', 'confirmed'], true))) throw ValidationException::withMessages(['settlement' => 'El cobro está reservado o confirmado en una liquidación.']);
     }

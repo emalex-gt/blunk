@@ -24,6 +24,7 @@ use App\Models\RoutePostConversionCollection;
 use App\Models\RoutePreSaleCollection;
 use App\Models\Sale;
 use App\Models\SaleItem;
+use App\Models\SalePayment;
 use App\Models\StockMovement;
 use App\Models\TenantSetting;
 use App\Models\User;
@@ -207,6 +208,7 @@ class RouteCommercialCorrectionService
             $customer = Customer::query()->where('business_id', $businessId)->findOrFail($sale->customer_id);
             AccountsReceivable::assertCanCharge($customer, (float) $financial['pending_after'], $branchId);
         }
+        $continueRouteCollection = ! $isCreditSale && ! $financial['requires_confirmation'] && $sale->routeComplementDue() !== null;
         $sale->update([
             'status' => 'cancelled', 'cancelled_at' => now(), 'cancelled_by' => $actor->id,
             'cancellation_reason' => $reason,
@@ -238,12 +240,16 @@ class RouteCommercialCorrectionService
             $change['stock_movement_id'] = $this->moveStock($change, $sale, $replacement, $actor);
         }
         unset($change);
+        $financialSnapshot = $financial['requires_confirmation'] ? [...$financial, ...$payment] : null;
+        if ($continueRouteCollection) {
+            $financialSnapshot = ['route_collection_continuation' => true];
+        }
         $correction = RouteCommercialCorrection::query()->create([
             'business_id' => $sale->business_id, 'branch_id' => $sale->branch_id,
             'pre_sale_id' => $preSale->id, 'entry_id' => $entry?->id,
             'superseded_sale_id' => $sale->id, 'replacement_sale_id' => $replacement->id,
             'created_by' => $actor->id, 'reason' => $reason, 'stock_changes' => $changes,
-            'financial_snapshot' => $financial['requires_confirmation'] ? [...$financial, ...$payment] : null,
+            'financial_snapshot' => $financialSnapshot,
         ]);
         // These are operating references. The conversion and preparation remain historical.
         $entry?->update(['sale_id' => $replacement->id]);
@@ -307,12 +313,12 @@ class RouteCommercialCorrectionService
         $hasPreCollection = RoutePreSaleCollection::query()->where('pre_sale_id', $preSale->id)->exists();
         $hasDirectCash = CashMovement::query()->where('business_id', $sale->business_id)->where('reference_type', 'sale')
             ->whereIn('reference_id', $ancestors)->exists();
-        if ($hasPreCollection || $hasDirectCash) {
-            throw ValidationException::withMessages(['sale_id' => 'El cobro de preventa o de caja directa requiere conciliación fuera de este flujo.']);
-        }
         if (! $sale->is_credit_sale) {
             if ($allocations->isNotEmpty() || $ledger->isNotEmpty() || bccomp($sale->credit_balance ?? '0', '0', 2) !== 0) {
                 throw ValidationException::withMessages(['sale_id' => 'El saldo de cartera de la venta requiere conciliación.']);
+            }
+            if ($hasPreCollection || $hasDirectCash || $payments->contains(fn (SalePayment $payment) => $payment->route_immediate_paid_entry_id !== null)) {
+                return $this->verifiedHistoricalReceipt($sale, $preSale, $payments, $paid, $hasPreCollection, $hasDirectCash);
             }
             if ($payments->isEmpty() && bccomp($paid, '0', 2) === 0
                 && ! RoutePostConversionCollection::query()->where('pre_sale_id', $preSale->id)->exists()
@@ -320,6 +326,9 @@ class RouteCommercialCorrectionService
                 return ['source' => 'none'];
             }
             return $this->verifiedRoutePayment($sale, $preSale, $payments, $paid);
+        }
+        if ($hasPreCollection || $hasDirectCash) {
+            throw ValidationException::withMessages(['sale_id' => 'El cobro de preventa o de caja directa requiere conciliación de cartera.']);
         }
 
         $charge = $ledger->first();
@@ -342,6 +351,47 @@ class RouteCommercialCorrectionService
             throw ValidationException::withMessages(['sale_id' => 'El saldo de cartera de la venta requiere conciliación.']);
         }
         return [...($routePayment ?? ['source' => 'credit']), 'allocation_ids' => $allocations->pluck('id')->all()];
+    }
+
+    private function verifiedHistoricalReceipt(Sale $sale, PreSale $preSale, Collection $payments, string $paid, bool $hasPreCollection, bool $hasDirectCash): array
+    {
+        $error = static fn () => ValidationException::withMessages(['sale_id' => 'El cobro de preventa o caja directa requiere un origen histórico inequívoco.']);
+        $payment = $payments->count() === 1 ? $payments->first() : null;
+        if (! $payment || $payment->status !== 'captured' || (int) $payment->sale_id !== (int) $preSale->converted_sale_id
+            || bccomp($payment->amount, $paid, 2) !== 0 || bccomp($paid, $sale->total, 2) !== 0
+            || $payment->route_delivery_collection_id || $payment->route_post_conversion_collection_id
+            || \App\Models\SaleRefund::query()->where('sale_payment_id', $payment->id)->exists()) {
+            throw $error();
+        }
+
+        if ($hasPreCollection && ! $hasDirectCash && ! $payment->route_immediate_paid_entry_id) {
+            $collection = RoutePreSaleCollection::query()->where('pre_sale_id', $preSale->id)
+                ->where('business_id', $sale->business_id)->where('branch_id', $sale->branch_id)->where('status', 'linked')
+                ->whereKey($payment->route_pre_sale_collection_id)->first();
+            if (! $collection || $collection->payment_method !== $payment->method || bccomp($collection->amount, $payment->amount, 2) !== 0) {
+                throw $error();
+            }
+            return ['source' => 'pre_sale_collection', 'payment_id' => $payment->id, 'custody_status' => $collection->custody_status];
+        }
+
+        $entry = RouteDeliveryBatchPreSale::query()->where('pre_sale_id', $preSale->id)
+            ->whereHas('batch', fn ($query) => $query->where('business_id', $sale->business_id)->where('branch_id', $sale->branch_id)
+                ->where('collection_workflow_mode_snapshot', RouteBranchCollectionSettingsService::WORKFLOW_IMMEDIATE_PAID))
+            ->whereKey($payment->route_immediate_paid_entry_id)->first();
+        if (! $entry || $hasPreCollection || $payment->route_pre_sale_collection_id || $hasDirectCash !== ($payment->method === 'cash')) {
+            throw $error();
+        }
+        if ($hasDirectCash) {
+            $movements = CashMovement::query()->where('business_id', $sale->business_id)->where('reference_type', 'sale')
+                ->where('reference_id', $payment->sale_id)->get();
+            $movement = $movements->count() === 1 ? $movements->first() : null;
+            if (! $movement || $movement->type !== 'sale_cash' || (int) $movement->branch_id !== (int) $sale->branch_id
+                || ! $movement->cash_register_session_id || bccomp($movement->amount, $payment->amount, 2) !== 0) {
+                throw $error();
+            }
+        }
+
+        return ['source' => 'immediate_paid', 'payment_id' => $payment->id];
     }
 
     private function verifiedRoutePayment(Sale $sale, PreSale $preSale, Collection $payments, string $paid): array
@@ -398,6 +448,8 @@ class RouteCommercialCorrectionService
         $canFinanceDifference = $needsComplement && $creditAllowed;
         $creditDifference = $routePayment && ($sale->is_credit_sale || ($canFinanceDifference && $financeDifference));
         $blocked = match (true) {
+            in_array($payment['source'], ['pre_sale_collection', 'immediate_paid'], true) && bccomp($due, '0', 2) !== 0
+                => 'El cobro original de caja o preventa sólo admite correcciones que conservan el importe. La diferencia requiere conciliación.',
             bccomp($due, '0', 2) < 0 && ($sale->is_credit_sale || ! $routePayment) => 'El excedente de esta venta requiere conciliación de cartera.',
             $financeDifference && ! $canFinanceDifference => 'La diferencia no está autorizada como crédito para este cliente, negocio u operador.',
             $sale->is_credit_sale && bccomp($due, $before, 2) > 0 && ! $creditAllowed => 'La política vigente no permite aumentar el saldo de crédito.',

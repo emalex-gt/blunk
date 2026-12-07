@@ -2,6 +2,8 @@
 
 namespace App\Support;
 
+use App\Models\RouteCommercialCorrection;
+
 use App\Models\CashMovement;
 use App\Models\CashRegisterSession;
 use App\Models\CustomerCreditPayment;
@@ -143,6 +145,7 @@ class CashRegisterClosingOperations
                 'route_immediate_cash_register_session_id' => (clone $immediateRouteCashMovement)
                     ->select('cash_register_session_id')
                     ->limit(1),
+                'carried_commercial_payment' => RouteCommercialCorrection::recognizedPayment()->limit(1),
             ])
             ->where(function ($query) use ($session, $from, $to, $immediateRouteCashMovement) {
                 $query->where(function ($query) use ($session, $from, $to) {
@@ -177,7 +180,8 @@ class CashRegisterClosingOperations
                     'party' => $payment->sale->customer_name, 'attribution' => null,
                 ]];
 
-                if ($payment->sale->status === 'cancelled' && $payment->sale->cancelled_at && ! SaleRefund::query()->where('sale_payment_id', $payment->id)->exists()) {
+                if ($payment->sale->status === 'cancelled' && $payment->sale->cancelled_at && ! $payment->carried_commercial_payment
+                    && ! SaleRefund::query()->where('sale_payment_id', $payment->id)->exists()) {
                     $rows[] = [
                         'id' => 'sale-cancellation-'.$payment->id, 'kind' => 'sale_cancellation', 'label' => 'Anulación de venta', 'method' => $payment->method,
                         'signed_amount' => -1 * (float) $payment->amount, 'amount' => (float) $payment->amount, 'occurred_at' => $payment->sale->cancelled_at,

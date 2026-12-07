@@ -121,7 +121,7 @@ class Sale extends Model
             return null;
         }
         $due = bcsub($this->total, $this->amount_paid ?? '0.00', 2);
-        if (bccomp($due, '0', 2) <= 0 || ! $this->commercialCorrection()->whereNotNull('financial_snapshot->payment_id')->exists()) {
+        if (bccomp($due, '0', 2) <= 0 || ! $this->commercialCorrection()->continuesRouteCollections()->exists()) {
             return null;
         }
 

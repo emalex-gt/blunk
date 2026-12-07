@@ -380,6 +380,56 @@ class RouteDeliveryBatchTest extends TestCase
         $this->assertDatabaseCount('route_cash_settlement_items', 0);
     }
 
+    public function test_historical_cash_and_presale_receipts_can_be_carried_without_changing_the_amount(): void
+    {
+        foreach (['immediate_paid', 'per_order_collection'] as $workflow) {
+            [$business, $branch, $actor, $preSale, $product] = $this->pickedPreSale('invoice', 'cash');
+            TenantSetting::query()->where('business_id', $business->id)->update([
+                'route_collection_responsibility' => 'pre_seller', 'route_cash_custody_policy' => 'immediate_branch_register',
+            ]);
+            app(RouteBranchCollectionSettingsService::class)->save($business->id, $branch, [
+                'collection_workflow_mode' => $workflow, 'allowed_payment_methods' => ['cash'], 'primary_payment_method' => 'cash',
+            ]);
+            $this->openEmptyCashRegister($business, $branch, $actor);
+            if ($workflow === 'per_order_collection') {
+                app(RoutePreSaleCollectionService::class)->capture($preSale, [
+                    'amount' => '60.00', 'payment_method' => 'cash', 'idempotency_key' => 'b4-historical-cash-capture',
+                ], $actor);
+            }
+            $delivered = app(RouteDeliveryBatchService::class)->deliverAll($preSale->workDay, $actor, 'b4-historical-cash-deliver');
+            $entry = \App\Models\RouteDeliveryBatch::query()->findOrFail($delivered->resultId)->preSales()->sole();
+            $original = $entry->sale;
+            $payment = $original->payments()->sole();
+            $movement = CashMovement::query()->where('business_id', $business->id)->sole();
+            $paymentBefore = $payment->getAttributes();
+            $replacementProduct = $product->replicate();
+            $replacementProduct->fill(['code' => $product->code.'-replacement'])->save();
+            ProductBranchStock::query()->create(['business_id' => $business->id, 'branch_id' => $branch->id,
+                'product_id' => $replacementProduct->id, 'stock' => 10]);
+            $correction = [
+                'sale_id' => $original->id, 'reason' => 'Sustitución equivalente', 'idempotency_key' => 'b4-historical-cash-correct',
+                'confirm_financial' => true, 'items' => [
+                    ['product_id' => $product->id, 'quantity' => 0, 'returned_quantity' => 3],
+                    ['product_id' => $replacementProduct->id, 'quantity' => 3, 'additional_origin' => 'branch_stock'],
+                ],
+            ];
+            $url = route('routes.delivery-entries.commercial-corrections.store', $entry);
+            $unequal = $correction;
+            $unequal['idempotency_key'] = 'b4-historical-cash-unequal';
+            $unequal['items'][1]['quantity'] = 2;
+            $this->actingAs($actor)->postJson($url, $unequal)->assertUnprocessable()->assertJsonValidationErrors('financial');
+            $newSale = $this->postJson($url, $correction)->assertOk()->assertJsonPath('financial.paid', '60.00')->json('sale_id');
+            $this->assertSame($paymentBefore, $payment->refresh()->getAttributes());
+            $this->assertSame($movement->id, CashMovement::query()->where('business_id', $business->id)->sole()->id);
+            $this->assertDatabaseHas('sales', ['id' => $newSale, 'total' => 60, 'amount_paid' => 60, 'payment_status' => 'paid']);
+            $this->assertFalse(SalePayment::query()->where('sale_id', $newSale)->exists());
+            $session = CashRegisterSession::query()->findOrFail($movement->cash_register_session_id);
+            $this->assertSame(0, \App\Support\CashRegisterClosingOperations::forSession($session, 'cash', 'sale_cancellation')['detail_total']);
+            DB::statement('SET CONSTRAINTS ALL IMMEDIATE');
+            DB::statement('SET CONSTRAINTS ALL DEFERRED');
+        }
+    }
+
     public function test_immediate_paid_uses_each_agreed_method_as_the_real_payment_method_for_delivery_agents(): void
     {
         foreach (['cash', 'card', 'transfer', 'check'] as $method) {

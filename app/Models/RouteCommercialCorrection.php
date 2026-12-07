@@ -28,6 +28,13 @@ class RouteCommercialCorrection extends Model
                 OR (carried.financial_snapshot->'payment_ids') @> jsonb_build_array(sale_payments.id))");
     }
 
+    public function scopeContinuesRouteCollections(\Illuminate\Database\Eloquent\Builder $query): \Illuminate\Database\Eloquent\Builder
+    {
+        return $query->where(fn ($scope) => $scope
+            ->whereIn('financial_snapshot->source', ['delivery_collection', 'post_conversion_collection'])
+            ->orWhere('financial_snapshot->route_collection_continuation', true));
+    }
+
     public static function historicalSaleIdsFor(\Illuminate\Database\Eloquent\Builder $currentSales): Builder
     {
         return DB::table('route_commercial_corrections as prior')

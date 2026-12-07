@@ -41,7 +41,7 @@ class RoutePostConversionCollectionReader
                     ->where('status', 'completed')
                     ->orWhereNull('status')))
             ->whereDoesntHave('sale.routePostConversionCollections', fn ($query) => $query->captured())
-            ->whereDoesntHave('sale.commercialCorrection', fn ($query) => $query->whereNotNull('financial_snapshot->payment_id'))
+            ->whereDoesntHave('sale.commercialCorrection', fn ($query) => $query->continuesRouteCollections())
             ->with([
                 'batch:id,business_id,branch_id,route_work_day_id,collection_workflow_mode_snapshot,collection_responsibility_snapshot',
                 'batch.workDay:id,seller_id,work_date',
