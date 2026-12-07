@@ -2,6 +2,8 @@
 
 namespace App\Services\Routes;
 
+use App\Models\RouteDeliveryBatchPreSale;
+
 use App\Models\RouteDeliveryCollection;
 use App\Models\RouteExternalDeliveryReconciliationItem;
 use App\Models\RouteDeliveryStop;
@@ -54,16 +56,28 @@ class RouteDeliveryCollectionService
             if ($sale->status !== 'completed') {
                 throw ValidationException::withMessages(['sale' => 'Una venta anulada o devuelta no puede cobrarse.']);
             }
-            if ($sale->payment_status !== 'unpaid' || (float) $sale->amount_paid !== 0.0 || $sale->capturedPayments()->lockForUpdate()->exists()) {
+            $complement = $sale->routeComplementDue();
+            if (isset($data['expected_sale_id']) && ($sale->id !== (int) $data['expected_sale_id'] || $complement === null)) {
+                throw ValidationException::withMessages(['sale_id' => 'El saldo pendiente cambió. Actualiza la venta vigente.']);
+            }
+            if ($complement !== null && ! isset($data['expected_sale_id'])) {
+                throw ValidationException::withMessages(['sale' => 'Registra la diferencia desde la liquidación comercial de la entrega.']);
+            }
+            if ($complement !== null) {
+                $entry = RouteDeliveryBatchPreSale::query()->findOrFail($lockedItem->route_delivery_batch_pre_sale_id);
+                app(RouteCommercialCorrectionService::class)->assertReviewable($entry, $entry->preSale()->firstOrFail(), $sale);
+            }
+            if (($complement === null && ($sale->payment_status !== 'unpaid' || (float) $sale->amount_paid !== 0.0))
+                || $sale->is_credit_sale || ($complement === null && $sale->capturedPayments()->lockForUpdate()->exists())) {
                 throw ValidationException::withMessages(['sale' => 'La venta ya tiene un pago registrado.']);
             }
-            if (RouteDeliveryCollection::query()->captured()->where('business_id', $businessId)->where('branch_id', $branchId)->where('sale_id', $sale->id)->lockForUpdate()->exists()) {
+            if ($complement === null && RouteDeliveryCollection::query()->captured()->where('business_id', $businessId)->where('branch_id', $branchId)->where('sale_id', $sale->id)->lockForUpdate()->exists()) {
                 throw ValidationException::withMessages(['collection' => 'La venta ya tiene un cobro de entrega.']);
             }
 
             $amount = round((float) ($data['amount'] ?? 0), 2);
-            if ($amount !== round((float) $sale->total, 2)) {
-                throw ValidationException::withMessages(['amount' => 'El cobro debe coincidir exactamente con el total de la venta.']);
+            if ($amount !== round((float) ($complement ?? $sale->total), 2)) {
+                throw ValidationException::withMessages(['amount' => 'El cobro debe coincidir exactamente con el importe pendiente.']);
             }
             $method = (string) ($data['payment_method'] ?? '');
             if (! in_array($method, self::METHODS, true)) {
@@ -106,6 +120,7 @@ class RouteDeliveryCollectionService
                 'physical_branch_receipt_confirmed_by' => $postCash ? $actor->id : null,
                 'cash_register_session_id' => $postCash ? $session->id : null,
                 'override_reason' => $isOverride ? trim((string) $data['override_reason']) : null,
+                'is_complementary' => $complement !== null,
             ]);
             if ($postCash) {
                 $movement = CashRegister::recordMovement($session, 'sale_cash', $amount, 'route_delivery_collection', $collection->id, "Cobro de entrega #{$lockedItem->id}", $actor->id);
@@ -116,7 +131,7 @@ class RouteDeliveryCollectionService
                 'details' => $data['details'] ?? null, 'collected_by' => $collector->id, 'collected_at' => $collectedAt,
                 'cash_register_session_id' => $postCash ? $session->id : null, 'route_delivery_collection_id' => $collection->id,
             ]);
-            $sale->update(['payment_status' => 'paid', 'amount_paid' => $amount, 'payment_method' => $method]);
+            $sale->update(['payment_status' => 'paid', 'amount_paid' => bcadd($sale->amount_paid ?? '0.00', (string) $amount, 2), 'payment_method' => $method]);
 
             return $collection->refresh();
         });

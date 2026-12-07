@@ -63,7 +63,7 @@ class SalePayment extends Model
 
     public function refund(): \Illuminate\Database\Eloquent\Relations\HasOne
     {
-        return $this->hasOne(SaleRefund::class);
+        return $this->hasOne(SaleRefund::class)->whereNull('route_commercial_correction_id');
     }
 
     public function routeDeliveryCollectionReversal(): \Illuminate\Database\Eloquent\Relations\HasOne

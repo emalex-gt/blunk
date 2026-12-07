@@ -6,14 +6,24 @@ use App\Models\PreSale;
 use App\Models\Business;
 use App\Models\Product;
 use App\Models\RouteCommercialCorrection;
+use App\Models\RouteDeliveryBatch;
 use App\Models\RouteDeliveryBatchPreSale;
+use App\Models\RouteExternalDeliveryReconciliationItem;
 use App\Models\Sale;
 use App\Models\SaleItem;
+use App\Models\SalePayment;
+use App\Models\SaleRefund;
 use App\Services\Routes\RouteCommercialCorrectionService;
+use App\Services\Routes\RouteCommercialCashRefundService;
+use App\Services\Routes\RouteBranchCollectionSettingsService;
+use App\Services\Routes\RouteDeliveryCollectionService;
+use App\Services\Routes\RoutePostConversionCollectionService;
 use App\Support\BranchInventory;
+use App\Support\IdempotencyService;
 use App\Support\Permissions;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\ValidationException;
 use Inertia\Inertia;
 use Inertia\Response;
@@ -24,8 +34,9 @@ class RouteCommercialCorrectionController extends Controller
     {
         [$batch, $preSale, $sale] = $this->context($request, $entry, $corrections);
         $blocked = null;
+        $payment = [];
         try {
-            $corrections->assertReviewable($entry, $preSale, $sale);
+            $payment = $corrections->assertReviewable($entry, $preSale, $sale);
         } catch (ValidationException $exception) {
             $blocked = $exception->getMessage();
         }
@@ -43,6 +54,28 @@ class RouteCommercialCorrectionController extends Controller
         if ($request->query('from') === 'global' && Permissions::userHas($actor, Permissions::ROUTES_PRE_SALES_ADMIN_VIEW)) {
             $backUrl = route('routes.global-operations.index');
         }
+        $complement = $blocked ? null : $sale?->routeComplementDue();
+        $allowedMethods = RouteBranchCollectionSettingsService::PAYMENT_METHODS;
+        if ($complement !== null && $batch->collection_responsibility_snapshot === 'pre_seller') {
+            $allowedMethods = app(\App\Services\Routes\RoutePostConversionCollectionReader::class)
+                ->displayPolicy((int) $batch->business_id, (int) $batch->branch_id)['allowed_methods'];
+        }
+        $excess = $sale && ! $sale->is_credit_sale && ! $blocked ? bcsub($sale->amount_paid ?? '0', $sale->total, 2) : '0.00';
+        $canRefund = bccomp($excess, '0', 2) > 0 && Permissions::userHas($actor, Permissions::SALES_CANCEL);
+        $cashier = Permissions::userHas($actor, Permissions::ROUTES_CASH_SETTLEMENTS_CONFIRM);
+        $refundOptions = $canRefund ? SalePayment::query()->whereIn('id', $payment['payment_ids'] ?? [])->where('method', 'cash')
+            ->with(['routePostConversionCollection', 'routeDeliveryCollection'])
+            ->addSelect(['returned' => SaleRefund::query()->whereColumn('sale_payment_id', 'sale_payments.id')
+                ->where('status', 'confirmed')->select(DB::raw('COALESCE(SUM(amount), 0)'))])->get()
+            ->map(function (SalePayment $payment) use ($cashier) {
+                $collection = $payment->routePostConversionCollection ?? $payment->routeDeliveryCollection;
+                $source = match ($collection?->custody_status) {
+                    'held_by_collector' => 'custody',
+                    'posted_to_branch_cash' => $cashier ? 'branch_cash' : null,
+                    default => null,
+                };
+                return ['id' => $payment->id, 'source' => $source, 'available' => bcsub($payment->amount, $payment->returned, 2)];
+            })->filter(fn ($option) => $option['source'] && bccomp($option['available'], '0', 2) > 0)->values() : [];
 
         return Inertia::render('Routes/CommercialCorrection', ['editor' => [
             'entry_id' => $entry->id,
@@ -56,6 +89,14 @@ class RouteCommercialCorrectionController extends Controller
                 'reason' => $row->reason, 'date' => $row->created_at?->toIso8601String(),
             ])->values(),
             'block_reason' => $blocked,
+            'finance' => [
+                'complement' => $complement,
+                'can_collect' => $complement !== null && $this->canCollectComplement($entry, $request, $batch->collection_responsibility_snapshot),
+                'delivery_cash' => $batch->collection_responsibility_snapshot === 'delivery_agent',
+                'payment_methods' => $allowedMethods,
+                'refund_due' => bccomp($excess, '0', 2) > 0 ? $excess : '0.00',
+                'refund_options' => $refundOptions,
+            ],
             'back_url' => $backUrl,
             'statement_url' => $sale?->is_credit_sale && $sale->customer_id && module_enabled('credits', $batch->business_id)
                 && Permissions::userHas($actor, Permissions::CREDITS_STATEMENT_VIEW)
@@ -90,6 +131,74 @@ class RouteCommercialCorrectionController extends Controller
     public function store(Request $request, RouteDeliveryBatchPreSale $entry, RouteCommercialCorrectionService $corrections): JsonResponse
     {
         return response()->json($corrections->correct($entry, $this->validateCorrection($request), $request->user())->responsePayload);
+    }
+
+    public function refund(Request $request, RouteDeliveryBatchPreSale $entry, RouteCommercialCashRefundService $refunds): JsonResponse
+    {
+        $data = $request->validate([
+            'idempotency_key' => ['required', 'string', 'min:8', 'max:120'],
+            'sale_id' => ['required', 'integer', 'min:1'],
+            'payment_id' => ['required', 'integer', 'min:1'],
+            'amount' => ['required', 'numeric', 'decimal:0,2', 'gt:0'],
+            'source' => ['required', 'in:custody,branch_cash'],
+            'reason' => ['required', 'string', 'max:1000'],
+            'evidence' => ['required', 'string', 'max:2000'],
+            'confirmed' => ['required', 'accepted'],
+        ]);
+
+        return response()->json($refunds->refund($entry, $data, $request->user())->responsePayload);
+    }
+
+    public function collectComplement(
+        Request $request,
+        RouteDeliveryBatchPreSale $entry,
+        RouteCommercialCorrectionService $corrections,
+        RoutePostConversionCollectionService $postCollections,
+        RouteDeliveryCollectionService $deliveryCollections,
+        IdempotencyService $idempotency,
+    ): JsonResponse {
+        [$batch] = $this->context($request, $entry, $corrections);
+        $responsibility = $batch->collection_responsibility_snapshot;
+        abort_unless($this->canCollectComplement($entry, $request, $responsibility), 403);
+        $data = $request->validate([
+            'idempotency_key' => ['required', 'string', 'min:8', 'max:120'],
+            'expected_sale_id' => ['required', 'integer', 'min:1'],
+            'amount' => ['required', 'numeric', 'decimal:0,2', 'gt:0'],
+            'payment_method' => ['required', 'in:'.implode(',', RouteBranchCollectionSettingsService::PAYMENT_METHODS)],
+            'reference' => ['nullable', 'string', 'max:255'],
+            'receive_cash_in_current_session' => ['sometimes', 'boolean'],
+            'confirmed' => ['required', 'accepted'],
+        ]);
+        $actor = $request->user();
+        if ($responsibility === 'pre_seller') {
+            return response()->json($postCollections->collect($entry, $data, $actor, $data['idempotency_key'])->responsePayload);
+        }
+
+        return response()->json($idempotency->run(
+            (int) $batch->business_id, (int) $batch->branch_id, $actor->id, 'route_delivery_collection_complement',
+            $data['idempotency_key'], [...$data, 'entry_id' => $entry->id],
+            function () use ($batch, $entry, $data, $actor, $deliveryCollections): array {
+                RouteDeliveryBatch::query()->lockForUpdate()->findOrFail($batch->id);
+                $entry = RouteDeliveryBatchPreSale::query()->where('route_delivery_batch_id', $batch->id)->lockForUpdate()->findOrFail($entry->id);
+                $source = $entry->deliveryStop()->where('business_id', $batch->business_id)->where('branch_id', $batch->branch_id)->first()
+                    ?? RouteExternalDeliveryReconciliationItem::query()->where('route_delivery_batch_pre_sale_id', $entry->id)
+                        ->where('business_id', $batch->business_id)->where('branch_id', $batch->branch_id)->firstOrFail();
+                $collection = $deliveryCollections->capturePostDeliveryFull($source, [...$data, 'collected_at' => now()], $actor);
+                return ['result_id' => $collection->id, 'response_payload' => ['collection_id' => $collection->id, 'sale_id' => $collection->sale_id]];
+            }, 'route_delivery_collection',
+        )->responsePayload);
+    }
+
+    private function canCollectComplement(RouteDeliveryBatchPreSale $entry, Request $request, ?string $responsibility): bool
+    {
+        $actor = $request->user();
+        return match ($responsibility) {
+            'delivery_agent' => Permissions::userHas($actor, Permissions::ROUTES_PENDING_COLLECTIONS_COLLECT),
+            'pre_seller' => Permissions::userHas($actor, Permissions::ROUTES_POST_CONVERSION_COLLECTIONS_COLLECT)
+                && (Permissions::userHas($actor, Permissions::ROUTES_PRE_SALES_ADMIN_VIEW)
+                    || ((int) $entry->preSale?->seller_id === (int) $actor->id && (int) $entry->batch?->workDay?->seller_id === (int) $actor->id)),
+            default => false,
+        };
     }
 
     public function storeForPreSale(Request $request, PreSale $preSale, RouteCommercialCorrectionService $corrections): JsonResponse

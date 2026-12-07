@@ -20,6 +20,7 @@ type Editor = {
     back_url: string;
     statement_url: string | null;
     can_view_sales: boolean;
+    finance: { complement: string | null; can_collect: boolean; delivery_cash: boolean; payment_methods: string[]; refund_due: string; refund_options: { id: number; source: 'custody' | 'branch_cash'; available: string }[] };
 };
 type Product = { id: number; name: string; code: string | null; allow_decimal_quantity: boolean };
 type Change = { product_id: number; returned: string; added: string };
@@ -36,11 +37,13 @@ type Quote = {
 };
 type Item = { product_id: number; quantity: string; returned_quantity?: string; additional_origin?: 'branch_stock' };
 type Submission = { sale_id: number; items: Item[]; quote: string; reason: string; idempotency_key: string; confirm_financial?: boolean; finance_difference?: boolean };
+type PaymentAction = { endpoint: 'collections' | 'refunds'; data: Record<string, string | number | boolean> };
 
 const primary = 'rounded-lg bg-orange-600 px-4 py-2 text-sm font-semibold text-white hover:bg-orange-700 disabled:opacity-50';
 const secondary = 'rounded-lg border border-slate-300 px-3 py-2 text-sm font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50';
 const input = 'rounded-lg border-slate-300 text-sm focus:border-orange-500 focus:ring-orange-500';
 const isPositive = (value?: string) => Number(value) > 0;
+const paymentLabels: Record<string, string> = { cash: 'Efectivo', card: 'Tarjeta', transfer: 'Transferencia', check: 'Cheque' };
 
 function failure(error: unknown, fallback: string): string {
     if (!axios.isAxiosError(error)) return fallback;
@@ -51,15 +54,15 @@ function failure(error: unknown, fallback: string): string {
         : typeof data?.message === 'string' ? data.message : fallback;
 }
 
-function savedSubmission(key: string): Submission | null {
+function savedSubmission<T = Submission>(key: string): T | null {
     try {
-        return JSON.parse(sessionStorage.getItem(key) ?? 'null') as Submission | null;
+        return JSON.parse(sessionStorage.getItem(key) ?? 'null') as T | null;
     } catch {
         return null;
     }
 }
 
-function storeSubmission(key: string, value: Submission | null) {
+function storeSubmission(key: string, value: Submission | PaymentAction | null) {
     try {
         if (value) sessionStorage.setItem(key, JSON.stringify(value));
         else sessionStorage.removeItem(key);
@@ -93,7 +96,12 @@ function CorrectionForm({ editor }: { editor: Editor }) {
     const [dialog, setDialog] = useState(false);
     const [applied, setApplied] = useState(false);
     const inFlight = useRef(false);
-    const editable = Boolean(editor.sale && !editor.block_reason && !pending && !applied);
+    const paymentStorage = `route-commercial-finance-${editor.actor_id}-${editor.entry_id}`;
+    const [paymentAction, setPaymentAction] = useState(() => savedSubmission<PaymentAction>(paymentStorage));
+    const [selectedMethod, setPaymentMethod] = useState('');
+    const paymentMethod = editor.finance.payment_methods.includes(selectedMethod) ? selectedMethod : editor.finance.payment_methods[0] ?? '';
+    const [paymentMessage, setPaymentMessage] = useState('');
+    const editable = Boolean(editor.sale && !editor.block_reason && !pending && !applied && !paymentAction);
     const rows = new Map([...original, ...current, ...added.map(line => [line.product_id, line] as const)]);
     const changes = new Map((quote?.changes ?? []).map(change => [change.product_id, change]));
     const totals = new Map((quote?.lines ?? []).map(line => [line.product_id, line.total]));
@@ -120,6 +128,51 @@ function CorrectionForm({ editor }: { editor: Editor }) {
             inFlight.current = false;
             setBusy(false);
         }
+    };
+
+    const submitPayment = (action: PaymentAction) => request(async () => {
+        setPaymentMessage('');
+        setPaymentAction(action);
+        storeSubmission(paymentStorage, action);
+        try {
+            await axios.post(route(`routes.delivery-entries.commercial-corrections.${action.endpoint}.store`, editor.entry_id), action.data);
+            setPaymentAction(null);
+            storeSubmission(paymentStorage, null);
+            setQuote(null);
+            setFinancialConfirmed(false);
+            setPaymentMessage(action.endpoint === 'refunds' ? 'Devolución registrada.' : 'Cobro registrado.');
+            await new Promise<void>(resolve => router.reload({ only: ['editor'], onFinish: () => resolve() }));
+        } catch (error) {
+            const status = axios.isAxiosError(error) ? error.response?.status : undefined;
+            if (status && [403, 404, 422].includes(status)) {
+                setPaymentAction(null);
+                storeSubmission(paymentStorage, null);
+            }
+            setError(failure(error, 'No se pudo confirmar el resultado. Reintenta la misma operación.'));
+        }
+    });
+
+    const collect = (event: FormEvent<HTMLFormElement>) => {
+        event.preventDefault();
+        if (!editor.sale || !editor.finance.complement) return;
+        const form = new FormData(event.currentTarget);
+        void submitPayment({ endpoint: 'collections', data: {
+            idempotency_key: crypto.randomUUID(), expected_sale_id: editor.sale.id, amount: editor.finance.complement,
+            payment_method: paymentMethod, reference: String(form.get('reference') ?? ''),
+            confirmed: form.has('confirmed'), receive_cash_in_current_session: form.has('receive_cash'),
+        } });
+    };
+
+    const refund = (event: FormEvent<HTMLFormElement>) => {
+        event.preventDefault();
+        const form = new FormData(event.currentTarget);
+        const payment = editor.finance.refund_options.find(option => option.id === Number(form.get('payment')));
+        if (!editor.sale || !payment) return;
+        void submitPayment({ endpoint: 'refunds', data: {
+            idempotency_key: crypto.randomUUID(), sale_id: editor.sale.id, payment_id: payment.id, source: payment.source,
+            amount: String(form.get('amount') ?? ''), reason: String(form.get('reason') ?? ''),
+            evidence: String(form.get('evidence') ?? ''), confirmed: form.has('confirmed'),
+        } });
     };
 
     const search = (event: FormEvent) => {
@@ -199,7 +252,7 @@ function CorrectionForm({ editor }: { editor: Editor }) {
             <header>
                 <h1 className="text-xl font-semibold text-slate-950">Liquidación comercial</h1>
                 <p className="text-sm text-slate-600">{editor.customer} {editor.sale && <>· Venta vigente {saleRef(editor.sale)}</>}</p>
-                <p className="mt-1 text-sm text-slate-600">Ajusta los productos entregados. El cobro se registra desde la entrega o la bandeja de cobros.</p>
+                <p className="mt-1 text-sm text-slate-600">Ajusta los productos entregados y consulta el resultado financiero de la venta vigente.</p>
             </header>
             {editor.block_reason && <p className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900">{editor.block_reason}</p>}
             {pending && <section className="flex flex-wrap items-center gap-3 rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm">
@@ -208,6 +261,46 @@ function CorrectionForm({ editor }: { editor: Editor }) {
             </section>}
             {applied && <p role="status" className="rounded-lg border border-emerald-200 bg-emerald-50 p-3 text-sm text-emerald-800">Liquidación confirmada. Actualizando la venta vigente.</p>}
             {error && <p role="alert" className="rounded-lg border border-rose-200 bg-rose-50 p-3 text-sm text-rose-800">{error}</p>}
+            {paymentMessage && <p role="status" className="rounded-lg bg-emerald-50 p-3 text-sm text-emerald-800">{paymentMessage}</p>}
+            {paymentAction && <div className="flex flex-wrap items-center gap-3 rounded-lg bg-amber-50 p-3 text-sm">
+                Hay un movimiento por verificar.
+                <button className={secondary} disabled={busy} onClick={() => void submitPayment(paymentAction)}>Reintentar el mismo movimiento</button>
+            </div>}
+            {(editor.finance.complement || isPositive(editor.finance.refund_due)) && <section className="space-y-3 rounded-lg border bg-white p-4 text-sm">
+                <h2 className="font-semibold">Cobros y devoluciones</h2>
+                {editor.finance.complement && <p>Pendiente de cobro <strong>{money(editor.finance.complement)}</strong></p>}
+                {isPositive(editor.finance.refund_due) && <p>Pendiente de devolución <strong>{money(editor.finance.refund_due)}</strong></p>}
+                {editor.finance.complement && !editor.finance.can_collect && <p>Un operador autorizado debe registrar el cobro complementario.</p>}
+                {editor.finance.can_collect && !editor.finance.payment_methods.length && <p>La sucursal necesita una política de cobro vigente.</p>}
+                {editor.finance.can_collect && !paymentAction && !pending && <form onSubmit={collect} className="space-y-3">
+                    <fieldset disabled={busy || applied} className="flex flex-wrap items-end gap-3">
+                        <label className="grid gap-1">Forma de pago
+                            <select className={input} value={paymentMethod} onChange={event => setPaymentMethod(event.target.value)}>
+                                {editor.finance.payment_methods.map(method => <option key={method} value={method}>{paymentLabels[method] ?? method}</option>)}
+                            </select>
+                        </label>
+                        <label className="grid gap-1">Referencia<input name="reference" className={input} maxLength={255} /></label>
+                        {editor.finance.delivery_cash && paymentMethod === 'cash' && <label className="flex items-center gap-2"><input type="checkbox" name="receive_cash" /> Recibido físicamente en caja</label>}
+                        <label className="flex items-center gap-2"><input type="checkbox" name="confirmed" required /> Confirmo que recibí el pago</label>
+                        <button className={primary} disabled={!paymentMethod}>Registrar cobro complementario</button>
+                    </fieldset>
+                </form>}
+                {editor.finance.refund_options.length > 0 && !paymentAction && !pending && <form onSubmit={refund}>
+                    <fieldset disabled={busy || applied} className="flex flex-wrap items-end gap-3">
+                        <label className="grid gap-1">Cobro de origen
+                            <select name="payment" className={input} required>
+                                {editor.finance.refund_options.map(option => <option key={option.id} value={option.id}>#{option.id} · {option.source === 'custody' ? 'Custodia' : 'Caja'} · {money(option.available)}</option>)}
+                            </select>
+                        </label>
+                        <label className="grid gap-1">Importe<input name="amount" className={input} type="number" step="0.01" min="0.01" max={editor.finance.refund_due} required /></label>
+                        <label className="grid gap-1">Motivo<input name="reason" className={input} maxLength={1000} required /></label>
+                        <label className="grid gap-1">Evidencia<input name="evidence" className={input} maxLength={2000} required /></label>
+                        <label className="flex items-center gap-2"><input type="checkbox" name="confirmed" required /> Confirmo la entrega del efectivo</label>
+                        <button className={primary}>Registrar devolución</button>
+                    </fieldset>
+                </form>}
+                {isPositive(editor.finance.refund_due) && !editor.finance.refund_options.length && <p>La devolución requiere un cobro efectivo habilitado y un operador autorizado.</p>}
+            </section>}
             {editor.sale && <section className="rounded-lg border bg-white p-4">
                 <div className="grid gap-3 text-sm sm:grid-cols-3">
                     <p>Importe vigente <strong className="block text-lg">{money(editor.sale.total)}</strong></p>

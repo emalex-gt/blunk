@@ -5,6 +5,7 @@ namespace App\Services\Routes;
 use App\Models\RouteDeliveryCollection;
 use App\Models\RoutePreSaleCollection;
 use App\Models\RoutePostConversionCollection;
+use App\Models\SaleRefund;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\Schema;
@@ -45,11 +46,12 @@ class RouteCashSettlementEligibility
             ->where('route_post_conversion_collections.collected_by', $collectorId)->where('route_post_conversion_collections.payment_method', 'cash')
             ->where('route_post_conversion_collections.custody_status', 'held_by_collector');
         $this->excludeActiveSettlementReservations($query, 'route_post_conversion_collection_id');
+        $this->applyCustodyRefunds($query, 'route_post_conversion_collection_id');
 
         return $query->get()->map(fn (RoutePostConversionCollection $collection) => [
             'origin' => 'route_post_conversion_collection', 'collection_id' => (int) $collection->collection_id,
             'business_id' => (int) $collection->business_id, 'branch_id' => (int) $collection->branch_id,
-            'collector_user_id' => (int) $collection->collector_user_id, 'amount' => $collection->amount,
+            'collector_user_id' => (int) $collection->collector_user_id, 'amount' => $collection->net_custody,
             'payment_method' => $collection->payment_method, 'custody_status' => $collection->custody_status,
             'collected_at' => $collection->collected_at, 'customer_name' => $collection->customer_commercial_name ?: $collection->customer_name,
             'sale_id' => $collection->sale_id ? (int) $collection->sale_id : null, 'pre_sale_id' => $collection->pre_sale_id ? (int) $collection->pre_sale_id : null,
@@ -117,6 +119,7 @@ class RouteCashSettlementEligibility
             ->where('route_delivery_collections.custody_status', 'held_by_collector');
 
         $this->excludeActiveSettlementReservations($query, 'route_delivery_collection_id');
+        $this->applyCustodyRefunds($query, 'route_delivery_collection_id');
 
         return $query->get()->map(fn (RouteDeliveryCollection $collection) => [
             'origin' => 'route_delivery_collection',
@@ -124,7 +127,7 @@ class RouteCashSettlementEligibility
             'business_id' => (int) $collection->business_id,
             'branch_id' => (int) $collection->branch_id,
             'collector_user_id' => (int) $collection->collector_user_id,
-            'amount' => $collection->amount,
+            'amount' => $collection->net_custody,
             'payment_method' => $collection->payment_method,
             'custody_status' => $collection->custody_status,
             'collected_at' => $collection->collected_at,
@@ -135,6 +138,14 @@ class RouteCashSettlementEligibility
             'route_delivery_run_id' => $collection->route_delivery_run_id ? (int) $collection->route_delivery_run_id : null,
             'route_delivery_batch_id' => $collection->route_delivery_batch_id ? (int) $collection->route_delivery_batch_id : null,
         ]);
+    }
+
+    private function applyCustodyRefunds(Builder $query, string $key): void
+    {
+        $table = $query->getModel()->getTable();
+        $query->leftJoinSub(SaleRefund::custodyByCollection($key), 'cash_returned', 'cash_returned.collection_id', '=', "{$table}.id")
+            ->selectRaw("{$table}.amount - COALESCE(cash_returned.amount, 0) as net_custody")
+            ->whereRaw("{$table}.amount > COALESCE(cash_returned.amount, 0)");
     }
 
     private function excludeActiveSettlementReservations(Builder $query, string $originColumn): void

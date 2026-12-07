@@ -13,7 +13,7 @@ class RoutePostConversionCollection extends Model
         'business_id', 'branch_id', 'route_delivery_batch_pre_sale_id', 'pre_sale_id', 'sale_id',
         'collected_by', 'recorded_by', 'amount', 'payment_method', 'reference', 'details', 'collected_at',
         'cash_custody_policy_snapshot', 'custody_status', 'cash_posting_state', 'cash_register_session_id',
-        'cash_movement_id', 'operation_idempotency_key_id', 'override_reason', 'status',
+        'cash_movement_id', 'operation_idempotency_key_id', 'override_reason', 'status', 'is_complementary',
     ];
 
     protected $casts = ['amount' => 'decimal:2', 'details' => 'array', 'collected_at' => 'datetime'];

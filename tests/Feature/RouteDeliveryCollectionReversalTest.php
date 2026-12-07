@@ -50,6 +50,37 @@ class RouteDeliveryCollectionReversalTest extends TestCase
         $this->assertDatabaseCount('route_delivery_collection_reversals', 1);
     }
 
+    public function test_delivered_route_complement_preserves_the_original_case_and_collection(): void
+    {
+        [, , $item] = $this->externalDeliveredUnpaidFixture();
+        $actor = User::query()->findOrFail($item->reconciled_by);
+        $entry = $item->entry;
+        $original = $entry->sale;
+        $product = $original->items()->sole()->product;
+        $case = RoutePendingCollectionCase::query()->where('sale_id', $item->sale_id)->firstOrFail();
+        $collection = RouteDeliveryCollection::query()->findOrFail(
+            app(RoutePendingCollectionService::class)->collect($case, ['amount' => 60, 'payment_method' => 'transfer'], $actor, 'delivery-complement-original')->resultId
+        );
+        $priorCase = $case->refresh()->getAttributes();
+        $priorCollection = $collection->getAttributes();
+        $saleId = $this->actingAs($actor)->postJson(route('routes.delivery-entries.commercial-corrections.store', $entry), [
+            'sale_id' => $original->id, 'reason' => 'Se entregó una unidad adicional', 'idempotency_key' => 'delivery-complement-correction',
+            'confirm_financial' => true, 'items' => [['product_id' => $product->id, 'quantity' => 4, 'additional_origin' => 'branch_stock']],
+        ])->assertOk()->assertJsonPath('financial.pending_after', '20.00')->json('sale_id');
+        $url = route('routes.delivery-entries.commercial-corrections.collections.store', $entry);
+        $payment = ['expected_sale_id' => $saleId, 'amount' => '20.00', 'payment_method' => 'transfer', 'confirmed' => true,
+            'idempotency_key' => 'delivery-complement-payment'];
+        $newCollection = $this->postJson($url, $payment)->assertOk()->json('collection_id');
+        $this->postJson($url, $payment)->assertOk()->assertJsonPath('collection_id', $newCollection);
+        $this->assertDatabaseHas('route_delivery_collections', ['id' => $newCollection, 'sale_id' => $saleId,
+            'route_external_delivery_reconciliation_item_id' => $item->id, 'is_complementary' => true, 'amount' => 20]);
+        $this->assertDatabaseHas('sales', ['id' => $saleId, 'payment_status' => 'paid', 'amount_paid' => 80]);
+        $this->assertSame($priorCase, $case->refresh()->getAttributes());
+        $this->assertSame($priorCollection, $collection->refresh()->getAttributes());
+        $this->assertDatabaseCount('cash_movements', 0);
+        DB::statement('SET CONSTRAINTS ALL IMMEDIATE');
+    }
+
     public function test_delivery_agent_cannot_reverse_a_delivery_collection_without_the_administrative_permission(): void
     {
         [$business, $branch, $item] = $this->externalDeliveredUnpaidFixture();

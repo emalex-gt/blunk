@@ -115,6 +115,19 @@ class Sale extends Model
         return $this->hasOne(RouteCommercialCorrection::class, 'superseded_sale_id');
     }
 
+    public function routeComplementDue(): ?string
+    {
+        if ($this->status !== 'completed' || $this->is_credit_sale || ! in_array($this->payment_status, ['partial', 'unpaid'], true)) {
+            return null;
+        }
+        $due = bcsub($this->total, $this->amount_paid ?? '0.00', 2);
+        if (bccomp($due, '0', 2) <= 0 || ! $this->commercialCorrection()->whereNotNull('financial_snapshot->payment_id')->exists()) {
+            return null;
+        }
+
+        return $due;
+    }
+
     public function capturedPayments(): HasMany
     {
         return $this->hasMany(SalePayment::class)->captured();

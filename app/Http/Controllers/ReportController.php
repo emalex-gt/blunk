@@ -197,7 +197,13 @@ class ReportController extends Controller
             $refundedTotal = (float) DB::table('sale_refunds')
                 ->where('sale_refunds.business_id', $businessId)
                 ->where('sale_refunds.status', 'confirmed')
-                ->whereIn('sale_refunds.sale_id', (clone $summaryBase)->select('sales.id'))
+                ->where(function ($refunds) use ($summaryBase, $status) {
+                    $saleIds = (clone $summaryBase)->select('sales.id');
+                    $refunds->whereIn('sale_refunds.sale_id', $saleIds);
+                    if ($status !== 'cancelled') {
+                        $refunds->orWhereIn('sale_refunds.sale_id', RouteCommercialCorrection::historicalSaleIdsFor($saleIds));
+                    }
+                })
                 ->sum('sale_refunds.amount');
 
             $summary = [
@@ -1204,6 +1210,7 @@ class ReportController extends Controller
             ->where('business_id', $businessId)
             ->where('branch_id', $scope->branch->id)
             ->where('status', 'confirmed')
+            ->whereNotNull('cash_movement_id')
             ->whereBetween('refunded_at', [$range->start, $range->end])
             ->sum('amount') : 0;
 

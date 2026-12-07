@@ -24,7 +24,8 @@ class RouteCommercialCorrection extends Model
     {
         return DB::table('route_commercial_corrections as carried')->selectRaw('1')
             ->whereColumn('carried.superseded_sale_id', 'sale_payments.sale_id')
-            ->whereRaw("carried.financial_snapshot->>'payment_id' = sale_payments.id::text");
+            ->whereRaw("(carried.financial_snapshot->>'payment_id' = sale_payments.id::text
+                OR (carried.financial_snapshot->'payment_ids') @> jsonb_build_array(sale_payments.id))");
     }
 
     public static function historicalSaleIdsFor(\Illuminate\Database\Eloquent\Builder $currentSales): Builder

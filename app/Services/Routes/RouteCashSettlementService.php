@@ -9,6 +9,7 @@ use App\Models\RouteCashSettlementVariance;
 use App\Models\RouteDeliveryCollection;
 use App\Models\RoutePreSaleCollection;
 use App\Models\RoutePostConversionCollection;
+use App\Models\SaleRefund;
 use App\Models\User;
 use App\Support\CashRegister;
 use App\Support\IdempotencyResult;
@@ -175,7 +176,7 @@ class RouteCashSettlementService
                 || (int) $collection->collected_by !== (int) $settlement->collector_user_id
                 || $collection->payment_method !== 'cash'
                 || $collection->custody_status !== 'held_by_collector'
-                || round((float) $collection->amount, 2) !== round((float) $item->amount_snapshot, 2)) {
+                || bccomp(SaleRefund::remainingCustody($collection), $item->amount_snapshot, 2) !== 0) {
                 throw ValidationException::withMessages(['items' => 'Un cobro ya no es elegible para liquidación.']);
             }
         }

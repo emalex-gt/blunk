@@ -7,6 +7,7 @@ use App\Models\RouteCashSettlementItem;
 use App\Models\RouteDeliveryCollection;
 use App\Models\RoutePreSaleCollection;
 use App\Models\RoutePostConversionCollection;
+use App\Models\SaleRefund;
 use App\Models\User;
 use App\Support\IdempotencyResult;
 use App\Support\IdempotencyService;
@@ -205,7 +206,8 @@ class RouteCashSettlementDraftService
             if ((int) $collection->business_id !== $businessId || (int) $collection->branch_id !== $branchId || (int) $collection->collected_by !== $collectorId) {
                 throw ValidationException::withMessages(['sources' => 'El cobro no corresponde al cobrador o sucursal de esta liquidación.']);
             }
-            if ($collection->payment_method !== 'cash' || $collection->custody_status !== 'held_by_collector' || (float) $collection->amount <= 0) {
+            if ($collection->payment_method !== 'cash' || $collection->custody_status !== 'held_by_collector'
+                || bccomp(SaleRefund::remainingCustody($collection), '0', 2) <= 0) {
                 throw ValidationException::withMessages(['sources' => 'Sólo se puede liquidar efectivo que sigue bajo custodia del cobrador.']);
             }
             $reserved = RouteCashSettlementItem::query()
@@ -231,7 +233,7 @@ class RouteCashSettlementDraftService
                 'route_pre_sale_collection_id' => $source['origin'] === 'pre_sale_collection' ? $collection->id : null,
                 'route_delivery_collection_id' => $source['origin'] === 'delivery_collection' ? $collection->id : null,
                 'route_post_conversion_collection_id' => $source['origin'] === 'post_conversion_collection' ? $collection->id : null,
-                'amount_snapshot' => $collection->amount,
+                'amount_snapshot' => SaleRefund::remainingCustody($collection),
                 'is_active' => true,
             ]);
         }

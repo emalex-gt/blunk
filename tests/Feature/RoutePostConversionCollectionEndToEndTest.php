@@ -86,9 +86,11 @@ class RoutePostConversionCollectionEndToEndTest extends TestCase
         $this->assertSame('confirmed', $settlement->refresh()->status);
         $this->assertSame(1, CashMovement::query()->where('business_id', $business->id)->count());
         $this->postJson(route('routes.delivery-entries.commercial-corrections.store', $entry), [
-            ...$payload, 'sale_id' => $replacement->id, 'idempotency_key' => 'correction-after-settlement',
+            ...$payload, 'sale_id' => $replacement->id, 'idempotency_key' => 'correction-after-settlement', 'confirm_financial' => true,
             'items' => [['product_id' => $line->product_id, 'quantity' => 2, 'additional_origin' => 'branch_stock']],
-        ])->assertUnprocessable()->assertJsonValidationErrors('financial');
+        ])->assertOk()->assertJsonPath('financial.pending_after', '123.47');
+        $this->assertDatabaseCount('sale_payments', 1);
+        $this->assertDatabaseCount('cash_movements', 1);
     }
 
     public function test_commercial_correction_rejects_foreign_scope_missing_permission_and_fiscal_intent(): void
@@ -238,6 +240,35 @@ class RoutePostConversionCollectionEndToEndTest extends TestCase
                 }
                 $this->assertDatabaseCount('route_commercial_corrections', 1);
                 $this->assertDatabaseCount('cash_movements', 0);
+
+                [, , $admin, $seller, , $entry] = $this->correctionEntry();
+                $original = $entry->sale;
+                app(RoutePostConversionCollectionService::class)->collect($entry, ['payment_method' => 'cash'], $seller, 'refund-race-original');
+                $payload = $this->correctionPayload($entry, 'refund-race-correction');
+                $replacement = $this->actingAs($admin)
+                    ->postJson(route('routes.delivery-entries.commercial-corrections.store', $entry), [...$payload, 'confirm_financial' => true])
+                    ->assertOk()->json('sale_id');
+                $refundUrl = route('routes.delivery-entries.commercial-corrections.refunds.store', $entry);
+                $refund = [
+                    'sale_id' => $replacement, 'payment_id' => $original->payments()->sole()->id, 'source' => 'custody',
+                    'amount' => '100.00', 'reason' => 'Devolución acordada', 'evidence' => 'Acta de entrega',
+                    'confirmed' => true, 'idempotency_key' => 'refund-race-winner',
+                ];
+                $competingRefund = fn () => $this->postJson($refundUrl, [...$refund, 'idempotency_key' => 'refund-race-contender']);
+                DB::transaction(function () use ($refundUrl, $refund, $competingRefund): void {
+                    $this->postJson($refundUrl, $refund)->assertOk()->assertJsonPath('refund_due', '23.47');
+                    try {
+                        DB::usingConnection('correction_contender', $competingRefund);
+                        $this->fail('La segunda devolución debía esperar la operación de entrega.');
+                    } catch (QueryException $exception) {
+                        $this->assertSame('55P03', $exception->errorInfo[0]);
+                        $this->assertStringContainsString('from "route_delivery_batches"', strtolower($exception->getSql()));
+                    }
+                });
+                DB::usingConnection('correction_contender', $competingRefund)->assertUnprocessable()->assertJsonValidationErrors('amount');
+                $this->assertDatabaseCount('sale_refunds', 1);
+                $this->assertDatabaseHas('sales', ['id' => $replacement, 'amount_paid' => 146.94]);
+                $this->assertDatabaseCount('cash_movements', 0);
             });
         } finally {
             DB::purge('correction_contender');
@@ -312,13 +343,13 @@ class RoutePostConversionCollectionEndToEndTest extends TestCase
         $this->assertDatabaseCount('cash_movements', 1);
 
         $extraDue = [
-            ...$payload, 'sale_id' => $entry->refresh()->sale_id, 'idempotency_key' => 'paid-correction-complement-blocked',
+            ...$payload, 'sale_id' => $entry->refresh()->sale_id, 'idempotency_key' => 'paid-correction-complement-missing-confirmation',
             'items' => [['product_id' => $product->id, 'quantity' => 3, 'additional_origin' => 'branch_stock']],
         ];
         $this->postJson($preview, $extraDue)->assertOk()->assertJsonPath('financial.pending_after', '123.47')
-            ->assertJsonPath('financial.blocked_reason', 'Esta entrega ya tiene un cobro completo. Cobrar una diferencia requiere un procedimiento de cobro complementario.');
+            ->assertJsonPath('financial.blocked_reason', null);
         unset($extraDue['quote']);
-        $this->postJson($store, $extraDue)->assertUnprocessable()->assertJsonValidationErrors('financial');
+        $this->postJson($store, [...$extraDue, 'confirm_financial' => false])->assertUnprocessable()->assertJsonValidationErrors('confirm_financial');
         try {
             app(\App\Services\Fiscal\FiscalDocumentIntentService::class)
                 ->createForExistingSale($entry->sale, 'paid-correction-no-fel', $admin->id);
@@ -335,6 +366,134 @@ class RoutePostConversionCollectionEndToEndTest extends TestCase
         $this->postJson($store, [...$payload, 'sale_id' => $entry->sale_id, 'idempotency_key' => 'paid-correction-fel-blocked'])
             ->assertUnprocessable()->assertJsonValidationErrors('sale_id');
         Http::assertNothingSent();
+    }
+
+    public function test_route_commercial_complement_collects_only_the_difference_on_the_same_entry(): void
+    {
+        [$business, , $admin, $seller, , $entry] = $this->correctionEntry();
+        $original = $entry->sale;
+        $product = $original->items()->sole()->product;
+        $service = app(RoutePostConversionCollectionService::class);
+        $first = $service->collect($entry, ['payment_method' => 'cash'], $seller, 'route-b3-initial');
+        $oldPayment = $original->payments()->sole()->getAttributes();
+        $store = route('routes.delivery-entries.commercial-corrections.store', $entry);
+        $payload = [
+            'sale_id' => $original->id, 'reason' => 'Se entregó una unidad adicional',
+            'idempotency_key' => 'route-b3-adjustment', 'confirm_financial' => true,
+            'items' => [['product_id' => $product->id, 'quantity' => 3, 'additional_origin' => 'branch_stock']],
+        ];
+        $replacement = $this->actingAs($admin)->postJson($store, $payload)->assertOk()
+            ->assertJsonPath('financial.pending_after', '123.47')->json('sale_id');
+        $this->assertDatabaseCount('sale_payments', 1);
+        $collect = route('routes.delivery-entries.commercial-corrections.collections.store', $entry);
+        $data = ['payment_method' => 'transfer', 'expected_sale_id' => $replacement, 'amount' => '123.47',
+            'confirmed' => true, 'idempotency_key' => 'route-b3-complement'];
+        $this->actingAs($admin)->postJson($collect, [...$data, 'amount' => '370.41', 'idempotency_key' => 'wrong-complement-amount'])
+            ->assertUnprocessable()->assertJsonValidationErrors('sale_id');
+        $second = $this->postJson($collect, $data)->assertOk()->json('collection_id');
+        $this->assertNotSame($first->resultId, $second);
+        $this->assertDatabaseHas('route_post_conversion_collections', [
+            'id' => $second, 'route_delivery_batch_pre_sale_id' => $entry->id, 'sale_id' => $replacement, 'amount' => 123.47,
+        ]);
+        $this->assertDatabaseHas('sales', ['id' => $replacement, 'payment_status' => 'paid', 'amount_paid' => 370.41]);
+        $this->assertSame($oldPayment, $original->payments()->sole()->getAttributes());
+        $this->postJson($collect, $data)->assertOk()->assertJsonPath('collection_id', $second);
+        $this->assertDatabaseCount('sale_payments', 2);
+        $reversals = app(\App\Services\Routes\RoutePostConversionCollectionReversalService::class);
+        $source = \App\Models\RoutePostConversionCollection::query()->findOrFail($first->resultId);
+        $reverse = ['reason_code' => 'other', 'explanation' => 'El cobro original quedó sin efecto', 'confirmed' => true];
+        $reversals->reverse($source, $reverse, $admin, 'route-b3-reverse-original');
+        $this->assertTrue($reversals->reverse($source, $reverse, $admin, 'route-b3-reverse-original')->replayed);
+        $this->assertDatabaseHas('sales', ['id' => $replacement, 'payment_status' => 'partial', 'amount_paid' => 123.47]);
+        $this->assertDatabaseHas('sales', ['id' => $original->id, 'status' => 'cancelled', 'amount_paid' => 246.94]);
+        $this->postJson($collect, [...$data, 'idempotency_key' => 'route-b3-recollect-original', 'amount' => '246.94'])->assertOk();
+        $this->assertDatabaseHas('sales', ['id' => $replacement, 'payment_status' => 'paid', 'amount_paid' => 370.41]);
+        $this->assertDatabaseCount('sale_payments', 3);
+        $this->assertSame(0, CashMovement::query()->where('business_id', $business->id)->count());
+        DB::statement('SET CONSTRAINTS ALL IMMEDIATE');
+    }
+
+    public function test_route_excess_stays_pending_until_cash_is_returned_from_custody_and_then_from_open_cash(): void
+    {
+        $this->withoutVite();
+        [$business, $branch, $admin, $seller, , $entry] = $this->correctionEntry();
+        $original = $entry->sale;
+        $product = $original->items()->sole()->product;
+        $captured = app(RoutePostConversionCollectionService::class)->collect($entry, ['payment_method' => 'cash'], $seller, 'route-b3-refund-original');
+        $payment = $original->payments()->sole();
+        $originalPayment = $payment->getAttributes();
+        $this->actingAs($admin);
+        $saved = $this->postJson(route('routes.delivery-entries.commercial-corrections.store', $entry), [
+            'sale_id' => $original->id, 'reason' => 'Devolución física de una unidad',
+            'idempotency_key' => 'route-b3-excess', 'confirm_financial' => true,
+            'items' => [['product_id' => $product->id, 'quantity' => 1, 'returned_quantity' => 1]],
+        ])->assertOk()->assertJsonPath('financial.excess', '123.47');
+        $this->assertDatabaseCount('sale_refunds', 0);
+        $this->assertDatabaseCount('cash_movements', 0);
+        $this->get(route('routes.delivery-entries.commercial-corrections.show', $entry))
+            ->assertOk()
+            ->assertInertia(fn ($page) => $page->where('editor.finance.refund_due', '123.47')
+                ->where('editor.finance.refund_options.0.source', 'custody')->where('editor.finance.refund_options.0.available', '246.94'));
+        $refund = [
+            'sale_id' => $saved->json('sale_id'), 'payment_id' => $payment->id,
+            'source' => 'custody', 'amount' => '20.00', 'reason' => 'Devolución parcial recibida',
+            'evidence' => 'Recibido por el cliente, comprobante REF-01', 'confirmed' => true,
+            'idempotency_key' => 'route-b3-custody-refund',
+        ];
+        $url = route('routes.delivery-entries.commercial-corrections.refunds.store', $entry);
+        $this->postJson($url, [...$refund, 'confirmed' => false])->assertUnprocessable()->assertJsonValidationErrors('confirmed');
+        $custody = $this->postJson($url, $refund)->assertOk()->assertJsonPath('refund_due', '103.47');
+        $this->postJson($url, $refund)->assertOk()->assertJsonPath('refund_id', $custody->json('refund_id'));
+        $this->assertDatabaseCount('cash_movements', 0);
+        $eligible = app(RouteCashSettlementEligibility::class)->forCollector($business->id, $branch->id, $seller->id)->sole();
+        $this->assertSame('226.94', $eligible['amount']);
+        $draft = app(RouteCashSettlementDraftService::class)->create($admin, $seller->id, [
+            ['origin' => 'post_conversion_collection', 'collection_id' => $captured->resultId],
+        ], 'route-b3-refund-settlement-draft');
+        $settlement = RouteCashSettlement::query()->findOrFail($draft->resultId);
+        $this->assertSame('226.94', $settlement->expected_amount);
+        app(RouteCashSettlementService::class)->confirm($settlement, $admin, $admin->id, '226.94', null, 'route-b3-refund-settlement-confirm');
+        $settlementAttributes = $settlement->refresh()->getAttributes();
+        try {
+            app(\App\Services\Routes\RouteCashSettlementReversalService::class)->reverse($settlement, [
+                'reason_code' => 'cash_not_received_by_branch', 'explanation' => 'Conciliación de custodia', 'confirm_cash_adjustment' => true,
+            ], $admin, 'route-b3-refund-settlement-reverse');
+            $this->fail('Una liquidación con devoluciones parciales no puede reasignar efectivo a custodia.');
+        } catch (ValidationException $exception) {
+            $this->assertSame('No se puede revertir una liquidación con devoluciones parciales confirmadas.', $exception->errors()['items'][0]);
+        }
+        $this->postJson($url, [...$refund, 'idempotency_key' => 'route-b3-no-custody'])->assertUnprocessable()->assertJsonValidationErrors('source');
+        $originalSession = CashRegisterSession::query()->findOrFail($settlement->cash_register_session_id);
+        $originalSession->update(['status' => 'closed', 'closed_at' => now()]);
+        $cashRefund = [...$refund, 'idempotency_key' => 'route-b3-branch-refund', 'source' => 'branch_cash', 'amount' => '30.00'];
+        $this->postJson($url, $cashRefund)->assertUnprocessable();
+        $newSession = CashRegisterSession::query()->create([
+            'business_id' => $business->id, 'branch_id' => $branch->id, 'opened_by' => $admin->id,
+            'status' => 'open', 'opening_amount' => 75, 'expected_cash' => 75, 'opened_at' => now(),
+        ]);
+        \App\Support\CashRegister::recordMovement($newSession, 'opening', 75, null, null, 'Apertura de prueba', $admin->id);
+        $this->postJson($url, [...$cashRefund, 'idempotency_key' => 'route-b3-actual-branch-refund'])->assertOk()
+            ->assertJsonPath('refund_due', '73.47');
+        DB::statement('SET CONSTRAINTS ALL IMMEDIATE');
+        $this->assertSame($settlementAttributes, $settlement->refresh()->getAttributes());
+        $this->assertSame($originalPayment, $payment->refresh()->getAttributes());
+        $this->assertDatabaseHas('cash_movements', ['cash_register_session_id' => $newSession->id, 'type' => 'sale_refund_cash', 'amount' => -30]);
+        $this->assertDatabaseCount('sale_refunds', 2);
+        $this->assertSame(0, \App\Support\CashRegisterClosingOperations::forSession($originalSession, 'cash', 'refund')['detail_total']);
+        $cashRefunds = \App\Support\CashRegisterClosingOperations::forSession($newSession, 'cash', 'refund');
+        $this->assertSame(1, $cashRefunds['detail_total']);
+        $this->assertSame(-30.0, $cashRefunds['details'][0]['signed_amount']);
+        $next = $this->postJson(route('routes.delivery-entries.commercial-corrections.store', $entry), [
+            'sale_id' => $saved->json('sale_id'), 'idempotency_key' => 'route-b3-after-refunds',
+            'reason' => 'Otra unidad efectivamente entregada', 'confirm_financial' => true,
+            'items' => [['product_id' => $product->id, 'quantity' => 2, 'additional_origin' => 'branch_stock']],
+        ])->assertOk()->assertJsonPath('financial.pending_after', '50.00')->json('sale_id');
+        $this->assertDatabaseHas('sales', ['id' => $next, 'amount_paid' => '196.94', 'payment_status' => 'partial']);
+        TenantModule::query()->updateOrCreate(['business_id' => $business->id, 'module' => 'reports'], ['is_enabled' => true, 'enabled_at' => now()]);
+        $this->get(route('reports.sales'))->assertInertia(fn ($page) => $page->where('summary.0.value', 1)
+            ->where('summary.2.value', 246.94)->where('summary.7.value', 50));
+        $issues = app(\App\Support\SystemIntegrityAuditor::class)->audit(['business' => $business->id, 'section' => 'sales'])['results']['sales'];
+        $this->assertEmpty($issues, json_encode(array_column($issues, 'issue_type')) ?: '');
     }
 
     public function test_route_complement_is_collected_through_authorized_receivables_without_reposting_the_original_cash(): void

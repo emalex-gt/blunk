@@ -14,7 +14,7 @@ class RouteDeliveryCollection extends Model
         'collected_by', 'recorded_by', 'amount', 'payment_method', 'reference', 'details', 'collected_at',
         'cash_custody_policy_snapshot', 'custody_status', 'cash_posting_state',
         'physical_branch_receipt_confirmed_at', 'physical_branch_receipt_confirmed_by',
-        'cash_register_session_id', 'cash_movement_id', 'operation_idempotency_key_id', 'override_reason', 'status',
+        'cash_register_session_id', 'cash_movement_id', 'operation_idempotency_key_id', 'override_reason', 'status', 'is_complementary',
     ];
 
     protected $casts = [

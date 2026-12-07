@@ -305,6 +305,7 @@ class CashRegisterClosingOperations
     {
         return SaleRefund::query()->where('business_id', $session->business_id)->where('branch_id', $session->branch_id)
             ->where('status', 'confirmed')
+            ->whereNotNull('cash_movement_id')
             ->where(function ($query) use ($session, $from, $to) {
                 $query->where('cash_register_session_id', $session->id)
                     ->orWhereBetween('refunded_at', [$from, $to])

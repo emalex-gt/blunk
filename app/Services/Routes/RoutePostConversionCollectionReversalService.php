@@ -4,7 +4,7 @@ namespace App\Services\Routes;
 
 use App\Models\CashMovement;
 use App\Models\OperationIdempotencyKey;
-use App\Models\RouteCashSettlement;
+use App\Models\RouteDeliveryBatch;
 use App\Models\RouteCashSettlementItem;
 use App\Models\RouteDeliveryBatchPreSale;
 use App\Models\RoutePostConversionCollection;
@@ -22,6 +22,8 @@ use Illuminate\Validation\ValidationException;
 class RoutePostConversionCollectionReversalService
 {
     private const REASONS = ['payment_recorded_by_mistake', 'wrong_customer', 'duplicate_collection', 'wrong_amount', 'other'];
+
+    public function __construct(private readonly RouteCommercialCorrectionService $corrections) {}
 
     public function reverse(RoutePostConversionCollection $collection, array $data, User $actor, string $idempotencyKey): IdempotencyResult
     {
@@ -41,6 +43,12 @@ class RoutePostConversionCollectionReversalService
     private function reverseLocked(RoutePostConversionCollection $input, array $data, User $actor, string $key, string $reason): array
     {
         return DB::transaction(function () use ($input, $data, $actor, $key, $reason): array {
+            $entryIdentity = RouteDeliveryBatchPreSale::query()->findOrFail($input->route_delivery_batch_pre_sale_id);
+            RouteDeliveryBatch::query()->where('business_id', $input->business_id)->where('branch_id', $input->branch_id)
+                ->lockForUpdate()->findOrFail($entryIdentity->route_delivery_batch_id);
+            $entry = RouteDeliveryBatchPreSale::query()->lockForUpdate()->findOrFail($entryIdentity->id);
+            $sale = Sale::query()->where('business_id', $input->business_id)->where('branch_id', $input->branch_id)
+                ->lockForUpdate()->findOrFail($entry->sale_id);
             $locked = RoutePostConversionCollection::query()->whereKey($input->id)->lockForUpdate()->firstOrFail();
             $businessId = (int) $locked->business_id;
             $branchId = (int) $locked->branch_id;
@@ -48,21 +56,28 @@ class RoutePostConversionCollectionReversalService
             if ($locked->status !== 'captured') {
                 throw ValidationException::withMessages(['collection' => 'El cobro ya fue reversado.']);
             }
-            $entry = RouteDeliveryBatchPreSale::query()->whereKey($locked->route_delivery_batch_pre_sale_id)->lockForUpdate()->firstOrFail();
-            $sale = Sale::query()->whereKey($locked->sale_id)->where('business_id', $businessId)->where('branch_id', $branchId)->lockForUpdate()->firstOrFail();
-            if ((int) $entry->sale_id !== (int) $sale->id) {
-                throw ValidationException::withMessages(['sale' => 'El cobro pertenece a una venta sustituida y requiere una reversa comercial específica.']);
-            }
-            $payment = SalePayment::query()->where('sale_id', $sale->id)->where('route_post_conversion_collection_id', $locked->id)->lockForUpdate()->firstOrFail();
+            $extended = $sale->commercialCorrection()->where('entry_id', $entry->id)->exists();
+            $payment = SalePayment::query()->where('sale_id', $locked->sale_id)->where('route_post_conversion_collection_id', $locked->id)->lockForUpdate()->firstOrFail();
             if (SaleRefund::query()->where('sale_payment_id', $payment->id)->where('status', 'confirmed')->exists()) {
                 throw ValidationException::withMessages(['payment' => 'Un pago ya reembolsado no puede convertirse después en una corrección de cobro.']);
             }
-            if ($sale->payment_status !== 'paid' || $payment->status !== 'captured' || (string) $sale->amount_paid !== (string) $locked->amount || (string) $sale->total !== (string) $locked->amount) {
+            if ($sale->is_credit_sale || $payment->status !== 'captured' || (! $extended && (
+                (int) $locked->sale_id !== (int) $sale->id || $sale->payment_status !== 'paid'
+                || (string) $sale->amount_paid !== (string) $locked->amount || (string) $sale->total !== (string) $locked->amount))) {
                 throw ValidationException::withMessages(['sale' => 'La venta no es elegible para reversa total.']);
             }
-            $items = RouteCashSettlementItem::query()->where('route_post_conversion_collection_id', $locked->id)->lockForUpdate()->get();
-            $settlements = RouteCashSettlement::query()->whereIn('id', $items->pluck('route_cash_settlement_id'))->lockForUpdate()->get()->keyBy('id');
-            if ($items->contains(fn (RouteCashSettlementItem $item) => $item->is_active && in_array($settlements->get($item->route_cash_settlement_id)?->status, ['draft', 'confirmed'], true))) {
+            $remainingMethod = null;
+            $after = bcsub($sale->amount_paid, $locked->amount, 2);
+            if ($extended) {
+                $financial = $this->corrections->assertReviewable($entry, $entry->preSale()->firstOrFail(), $sale);
+                if (! in_array($payment->id, $financial['payment_ids'] ?? [], true) || bccomp($after, '0', 2) < 0) {
+                    throw ValidationException::withMessages(['sale' => 'El cobro no se puede descontar del saldo vigente.']);
+                }
+                $remainingMethod = SalePayment::query()->whereIn('id', $financial['payment_ids'])->whereKeyNot($payment->id)
+                    ->latest('id')->value('method');
+            }
+            if (RouteCashSettlementItem::query()->where('route_post_conversion_collection_id', $locked->id)->where('is_active', true)
+                ->whereHas('settlement', fn ($query) => $query->whereIn('status', ['draft', 'confirmed']))->exists()) {
                 throw ValidationException::withMessages(['settlement' => 'El cobro está reservado o confirmado en una liquidación.']);
             }
 
@@ -74,6 +89,7 @@ class RoutePostConversionCollectionReversalService
                 'reversed_by' => $actor->id, 'reversed_at' => now()->startOfSecond(),
                 'cash_correction_type' => $cashType === 'current_open_session_adjustment' ? 'none' : $cashType,
                 'operation_idempotency_key_id' => $operationId,
+                ...($extended ? ['applied_sale_id' => $sale->id, 'amount_paid_before' => $sale->amount_paid, 'amount_paid_after' => $after] : []),
             ]);
             if ($cashType === 'current_open_session_adjustment') {
                 $session = CashRegister::requireOpenSession($businessId, 'La sesión original debe seguir siendo la caja abierta actual.', true, $branchId);
@@ -82,8 +98,15 @@ class RoutePostConversionCollectionReversalService
             }
             $locked->update(['status' => 'reversed']);
             $payment->update(['status' => 'reversed']);
-            $sale->update(['payment_status' => 'unpaid', 'amount_paid' => '0.00', 'credit_balance' => '0.00', 'is_credit_sale' => false, 'due_date' => null, 'payment_method' => null]);
-            $entry->update(['payment_method' => $entry->agreed_payment_method_snapshot]);
+            $sale->update([
+                'payment_status' => match (true) {
+                    bccomp($after, '0', 2) === 0 => 'unpaid',
+                    bccomp($after, $sale->total, 2) >= 0 => 'paid',
+                    default => 'partial',
+                },
+                'amount_paid' => $after, 'credit_balance' => '0.00', 'is_credit_sale' => false, 'due_date' => null, 'payment_method' => $remainingMethod,
+            ]);
+            $entry->update(['payment_method' => $remainingMethod ?? $entry->agreed_payment_method_snapshot]);
 
             return ['result_id' => $reversal->id, 'response_payload' => ['reversal_id' => $reversal->id, 'collection_id' => $locked->id]];
         });

@@ -44,6 +44,9 @@ class RoutePostConversionCollectionService
                 'reference' => $data['reference'] ?? null,
                 'collected_by' => $data['collected_by'] ?? $actor->id,
                 'override_reason' => $data['override_reason'] ?? null,
+                ...(! isset($data['expected_sale_id']) ? [] : [
+                    'expected_sale_id' => (int) $data['expected_sale_id'], 'expected_amount' => bcadd($data['amount'], '0', 2),
+                ]),
             ],
             function () use ($entry, $data, $actor, $businessId, $branchId, $idempotencyKey, &$policy): array {
                 return DB::transaction(function () use ($entry, $data, $actor, $businessId, $branchId, $idempotencyKey, $policy): array {
@@ -62,10 +65,21 @@ class RoutePostConversionCollectionService
                     if (! $lockedEntry->matchesCurrentSale($preSale)) {
                         throw ValidationException::withMessages(['collection' => 'La trazabilidad entre preventa y venta es inconsistente.']);
                     }
-                    if ($sale->payment_status !== 'unpaid' || (string) $sale->amount_paid !== '0.00' || (string) $sale->credit_balance !== '0.00' || (bool) $sale->is_credit_sale || $sale->status === 'cancelled') {
+                    $complement = $sale->routeComplementDue();
+                    if (isset($data['expected_sale_id']) && ($sale->id !== (int) $data['expected_sale_id'] || $complement === null
+                        || bccomp($complement, $data['amount'], 2) !== 0)) {
+                        throw ValidationException::withMessages(['sale_id' => 'El saldo pendiente cambió. Actualiza la venta vigente.']);
+                    }
+                    if ($complement !== null && ! isset($data['expected_sale_id'])) {
+                        throw ValidationException::withMessages(['sale' => 'Registra la diferencia desde la liquidación comercial de la entrega.']);
+                    }
+                    if ($complement !== null) {
+                        app(RouteCommercialCorrectionService::class)->assertReviewable($lockedEntry, $preSale, $sale);
+                    }
+                    if ($complement === null && ($sale->payment_status !== 'unpaid' || (string) $sale->amount_paid !== '0.00' || (string) $sale->credit_balance !== '0.00' || (bool) $sale->is_credit_sale || $sale->status === 'cancelled')) {
                         throw ValidationException::withMessages(['sale' => 'La venta no está disponible para cobrar.']);
                     }
-                    if (RoutePostConversionCollection::query()->captured()->where('sale_id', $sale->id)->lockForUpdate()->exists() || $sale->capturedPayments()->lockForUpdate()->exists()) {
+                    if ($complement === null && $sale->capturedPayments()->lockForUpdate()->exists()) {
                         throw ValidationException::withMessages(['collection' => 'La venta ya tiene un cobro activo.']);
                     }
 
@@ -78,7 +92,7 @@ class RoutePostConversionCollectionService
                     if (! $collector) {
                         throw ValidationException::withMessages(['collected_by' => 'El cobrador debe ser un usuario activo de la sucursal.']);
                     }
-                    $amount = (string) $sale->total;
+                    $amount = $complement ?? (string) $sale->total;
                     $custodyPolicy = TenantSetting::query()->where('business_id', $businessId)->value('route_cash_custody_policy') ?? 'collector_custody_until_settlement';
                     $postCash = $method === 'cash' && $custodyPolicy === 'immediate_branch_register';
                     $session = $postCash ? CashRegister::requireOpenSession($businessId, 'Debe existir una caja abierta para recibir efectivo ahora.', true, $branchId) : null;
@@ -95,6 +109,7 @@ class RoutePostConversionCollectionService
                         'cash_posting_state' => $method !== 'cash' ? 'not_applicable' : 'awaiting_physical_receipt',
                         'cash_register_session_id' => null, 'operation_idempotency_key_id' => $operationId,
                         'override_reason' => $data['override_reason'] ?? null, 'status' => 'captured',
+                        'is_complementary' => $complement !== null,
                     ]);
                     if ($postCash) {
                         $movement = CashRegister::recordMovement($session, 'sale_cash', (float) $amount, 'route_post_conversion_collection', $collection->id, "Cobro posterior de ruta #{$lockedEntry->id}", $actor->id);
@@ -109,7 +124,7 @@ class RoutePostConversionCollectionService
                         'details' => $data['details'] ?? null, 'collected_by' => $collector->id, 'collected_at' => $collection->collected_at,
                         'cash_register_session_id' => $session?->id, 'route_post_conversion_collection_id' => $collection->id,
                     ]);
-                    $sale->update(['payment_status' => 'paid', 'amount_paid' => $amount, 'credit_balance' => '0.00', 'is_credit_sale' => false, 'due_date' => null, 'payment_method' => $method]);
+                    $sale->update(['payment_status' => 'paid', 'amount_paid' => bcadd($sale->amount_paid ?? '0.00', $amount, 2), 'credit_balance' => '0.00', 'is_credit_sale' => false, 'due_date' => null, 'payment_method' => $method]);
                     $lockedEntry->update(['payment_method' => $method]);
 
                     return ['result_id' => $collection->id, 'response_payload' => ['collection_id' => $collection->id]];

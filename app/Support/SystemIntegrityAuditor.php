@@ -345,11 +345,15 @@ class SystemIntegrityAuditor
             ->where('business_id', $businessId)
             ->where('reference_type', 'sale')
             ->groupBy('reference_id');
-        $cashRefunds = DB::table('sale_refunds')
-            ->select('sale_id', DB::raw('COALESCE(SUM(amount), 0) as refunded_cash'))
-            ->where('business_id', $businessId)
-            ->where('status', 'confirmed')
-            ->groupBy('sale_id');
+        $cashRefunds = DB::table('sale_refunds as refund')
+            ->leftJoin('sale_payments as paid_origin', 'paid_origin.id', '=', 'refund.sale_payment_id')
+            ->selectRaw("CASE WHEN refund.route_commercial_correction_id IS NULL THEN refund.sale_id ELSE paid_origin.sale_id END as sale_id,
+                SUM(CASE WHEN refund.refund_source = 'custody' THEN 0 ELSE refund.amount END) as refunded_cash,
+                SUM(CASE WHEN refund.refund_source = 'custody' THEN refund.amount ELSE 0 END) as returned_custody,
+                SUM(CASE WHEN refund.refund_source = 'branch_cash' THEN refund.amount ELSE 0 END) as returned_branch")
+            ->where('refund.business_id', $businessId)
+            ->where('refund.status', 'confirmed')
+            ->groupByRaw('CASE WHEN refund.route_commercial_correction_id IS NULL THEN refund.sale_id ELSE paid_origin.sale_id END');
         $cashPayments = DB::table('sale_payments as sp')
             ->leftJoin('route_pre_sale_collections as pre_collection', 'pre_collection.id', '=', 'sp.route_pre_sale_collection_id')
             ->leftJoin('route_delivery_collections as delivery_collection', 'delivery_collection.id', '=', 'sp.route_delivery_collection_id')
@@ -427,6 +431,7 @@ class SystemIntegrityAuditor
             ->tap(fn (Builder $q) => $this->applyDates($q, 's.created_at', $context))
             ->select('s.*', DB::raw('COALESCE(items.item_count, 0) as item_count'), DB::raw('COALESCE(items.expected_total, 0) as expected_total'), DB::raw('COALESCE(cash.cash_in, 0) as cash_in'), DB::raw('COALESCE(cash.cash_cancel, 0) as cash_cancel'), DB::raw('COALESCE(refunds.refunded_cash, 0) as refunded_cash'), DB::raw('COALESCE(payments.cash_paid, 0) as cash_paid'), DB::raw('COALESCE(payments.held_route_cash, 0) as held_route_cash'), DB::raw('COALESCE(route_cash.cash_in, 0) as route_cash_in'), 'c.business_id as customer_business_id', 'b.business_id as branch_business_id')
             ->selectRaw("outgoing.financial_snapshot->>'payment_id' as carried_out_payment, incoming.financial_snapshot->>'payment_id' as carried_in_payment, incoming.financial_snapshot->>'pending_after' as replacement_initial_balance")
+            ->addSelect('refunds.returned_custody', 'refunds.returned_branch')
             ->orderBy('s.id')
             ->cursor();
 
@@ -457,7 +462,7 @@ class SystemIntegrityAuditor
             }
 
             $cashExpected = (float) $sale->cash_paid > 0
-                ? max(0, (float) $sale->cash_paid - (float) $sale->held_route_cash)
+                ? max(0, (float) $sale->cash_paid - (float) $sale->held_route_cash - (float) $sale->returned_custody - (float) $sale->returned_branch)
                 : ($sale->payment_method === 'cash' && ! $sale->is_credit_sale && ! $sale->carried_in_payment ? (float) $sale->total : 0);
             $cashNet = round((float) $sale->cash_in + (float) $sale->route_cash_in + (float) $sale->cash_cancel - (float) $sale->refunded_cash, 2);
 

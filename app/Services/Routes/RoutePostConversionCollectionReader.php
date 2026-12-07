@@ -2,6 +2,8 @@
 
 namespace App\Services\Routes;
 
+use App\Models\SaleRefund;
+
 use App\Models\PreSale;
 use App\Models\RouteCashSettlementItem;
 use App\Models\RouteDeliveryBatchPreSale;
@@ -39,6 +41,7 @@ class RoutePostConversionCollectionReader
                     ->where('status', 'completed')
                     ->orWhereNull('status')))
             ->whereDoesntHave('sale.routePostConversionCollections', fn ($query) => $query->captured())
+            ->whereDoesntHave('sale.commercialCorrection', fn ($query) => $query->whereNotNull('financial_snapshot->payment_id'))
             ->with([
                 'batch:id,business_id,branch_id,route_work_day_id,collection_workflow_mode_snapshot,collection_responsibility_snapshot',
                 'batch.workDay:id,seller_id,work_date',
@@ -82,7 +85,8 @@ class RoutePostConversionCollectionReader
         }
 
         $policy = $this->displayPolicy((int) $preSale->business_id, (int) $preSale->branch_id);
-        $active = $collections->firstWhere('status', 'captured');
+        $active = $collections->first(fn ($collection) => $collection->status === 'captured' && ! $collection->is_complementary)
+            ?? $collections->firstWhere('status', 'captured');
         $history = $collections->map(fn (RoutePostConversionCollection $collection) => [
             'id' => $collection->id,
             'status' => $collection->status,
@@ -108,7 +112,7 @@ class RoutePostConversionCollectionReader
             'payment_policy' => $policy,
             'active_collection' => $active ? $this->activePayload($active) : null,
             'history' => $history,
-            'reversal_context' => $active ? $this->reversalContext($active, (int) $entry->sale_id) : null,
+            'reversal_context' => $active ? $this->reversalContext($active, $entry) : null,
         ];
     }
 
@@ -159,10 +163,15 @@ class RoutePostConversionCollectionReader
     }
 
     /** @return array{state:string,available:bool,message:string,requires_cash_adjustment_confirmation:bool} */
-    private function reversalContext(RoutePostConversionCollection $collection, int $currentSaleId): array
+    private function reversalContext(RoutePostConversionCollection $collection, RouteDeliveryBatchPreSale $entry): array
     {
-        if ((int) $collection->sale_id !== $currentSaleId) {
-            return ['state' => 'superseded_sale', 'available' => false, 'message' => 'Cobro histórico de una venta sustituida. Su reversa requiere un procedimiento comercial específico.', 'requires_cash_adjustment_confirmation' => false];
+        if ($entry->sale->is_credit_sale || ((int) $collection->sale_id !== (int) $entry->sale_id
+            && ! $entry->sale->commercialCorrection()->where('entry_id', $entry->id)->exists())) {
+            return ['state' => 'superseded_sale', 'available' => false, 'message' => 'El cobro requiere conciliación con la venta vigente.', 'requires_cash_adjustment_confirmation' => false];
+        }
+        if (SaleRefund::query()->where('status', 'confirmed')->whereHas('payment', fn ($query) =>
+            $query->where('route_post_conversion_collection_id', $collection->id))->exists()) {
+            return ['state' => 'refund_blocked', 'available' => false, 'message' => 'El cobro tiene una devolución confirmada.', 'requires_cash_adjustment_confirmation' => false];
         }
         $blockedBySettlement = RouteCashSettlementItem::query()
             ->where('route_post_conversion_collection_id', $collection->id)
@@ -184,6 +193,6 @@ class RoutePostConversionCollectionReader
     private function isUnpaidOperationalSale(RouteDeliveryBatchPreSale $entry): bool
     {
         $sale = $entry->sale;
-        return $sale && $sale->payment_status === 'unpaid' && (float) $sale->amount_paid === 0.0 && (float) $sale->credit_balance === 0.0 && ! $sale->is_credit_sale && $sale->status !== 'cancelled';
+        return $sale && $sale->payment_status === 'unpaid' && (float) $sale->amount_paid === 0.0 && (float) $sale->credit_balance === 0.0 && ! $sale->is_credit_sale && $sale->status !== 'cancelled' && $sale->routeComplementDue() === null;
     }
 }

@@ -13,6 +13,7 @@ use App\Models\RouteCashSettlementVarianceResolution;
 use App\Models\RouteDeliveryCollection;
 use App\Models\RoutePostConversionCollection;
 use App\Models\RoutePreSaleCollection;
+use App\Models\SaleRefund;
 use App\Models\User;
 use App\Support\CashRegister;
 use App\Support\IdempotencyResult;
@@ -216,6 +217,11 @@ class RouteCashSettlementReversalService
         $post = RoutePostConversionCollection::query()->whereIn('id', $postIds)->orderBy('id')->lockForUpdate()->get()->keyBy('id');
         if ($pre->count() !== count($preIds) || $delivery->count() !== count($deliveryIds) || $post->count() !== count($postIds)) {
             throw ValidationException::withMessages(['items' => 'Uno de los cobros de la liquidación ya no existe.']);
+        }
+        if (SaleRefund::query()->whereNotNull('route_commercial_correction_id')->where('status', 'confirmed')
+            ->whereHas('payment', fn ($query) => $query->whereIn('route_delivery_collection_id', $deliveryIds)
+                ->orWhereIn('route_post_conversion_collection_id', $postIds))->exists()) {
+            throw ValidationException::withMessages(['items' => 'No se puede revertir una liquidación con devoluciones parciales confirmadas.']);
         }
 
         foreach ($items as $item) {

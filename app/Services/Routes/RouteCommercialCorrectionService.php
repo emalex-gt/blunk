@@ -293,11 +293,11 @@ class RouteCommercialCorrectionService
         $paid = $sale->amount_paid ?? '0.00';
         $due = bcsub($sale->total, $paid, 2);
         $validStatus = $sale->payment_status === match (true) {
-            bccomp($due, '0', 2) === 0 => 'paid',
+            bccomp($due, '0', 2) <= 0 => 'paid',
             bccomp($paid, '0', 2) > 0 => 'partial',
             default => 'unpaid',
         };
-        if (! $validStatus || bccomp($paid, '0', 2) < 0 || bccomp($due, '0', 2) < 0) {
+        if (! $validStatus || bccomp($paid, '0', 2) < 0) {
             throw ValidationException::withMessages(['sale_id' => 'El importe cobrado no coincide con el estado de la venta.']);
         }
         $ledger = CustomerAccountMovement::query()->where('business_id', $sale->business_id)->where('sale_id', $sale->id)->get();
@@ -346,31 +346,42 @@ class RouteCommercialCorrectionService
 
     private function verifiedRoutePayment(Sale $sale, PreSale $preSale, Collection $payments, string $paid): array
     {
-        $payment = $payments->first();
-        $deliveryId = $payment?->route_delivery_collection_id;
-        $postId = $payment?->route_post_conversion_collection_id;
-        $collection = match (true) {
-            $deliveryId && ! $postId => RouteDeliveryCollection::query()->find($deliveryId),
-            $postId && ! $deliveryId => RoutePostConversionCollection::query()->find($postId),
-            default => null,
-        };
-        if ((! $sale->is_credit_sale && $sale->payment_status !== 'paid') || bccomp($paid, '0', 2) <= 0
-            || $payments->count() !== 1 || $payment->status !== 'captured'
-            || ! $collection || $collection->status !== 'captured'
-            || (int) $collection->business_id !== (int) $sale->business_id || (int) $collection->branch_id !== (int) $sale->branch_id
-            || (int) $collection->pre_sale_id !== (int) $preSale->id || (int) $collection->sale_id !== (int) $payment->sale_id
-            || $collection->payment_method !== $payment->method
-            || bccomp($collection->amount, $paid, 2) !== 0 || bccomp($payment->amount, $paid, 2) !== 0
-            || \App\Models\SaleRefund::query()->where('sale_payment_id', $payment->id)->exists()) {
+        $sources = $payments->map(function ($payment) use ($sale, $preSale): array {
+            $deliveryId = $payment->route_delivery_collection_id;
+            $postId = $payment->route_post_conversion_collection_id;
+            $collection = match (true) {
+                $deliveryId && ! $postId => RouteDeliveryCollection::query()->find($deliveryId),
+                $postId && ! $deliveryId => RoutePostConversionCollection::query()->find($postId),
+                default => null,
+            };
+            if (! $collection || $collection->status !== $payment->status
+                || (int) $collection->business_id !== (int) $sale->business_id || (int) $collection->branch_id !== (int) $sale->branch_id
+                || (int) $collection->pre_sale_id !== (int) $preSale->id || (int) $collection->sale_id !== (int) $payment->sale_id
+                || $collection->payment_method !== $payment->method || bccomp($collection->amount, $payment->amount, 2) !== 0) {
+                throw ValidationException::withMessages(['sale_id' => 'El historial de cobros de esta operación requiere conciliación.']);
+            }
+            return ['payment' => $payment, 'collection' => $collection,
+                'source' => $deliveryId ? 'delivery_collection' : 'post_conversion_collection',
+                'settlement_key' => $deliveryId ? 'route_delivery_collection_id' : 'route_post_conversion_collection_id'];
+        })->filter(fn ($row) => $row['payment']->status === 'captured')->values();
+        $paymentIds = $sources->pluck('payment.id');
+        $returned = \App\Models\SaleRefund::query()->whereIn('sale_payment_id', $paymentIds)->where('status', 'confirmed')->sum('amount');
+        $amount = bcsub($sources->reduce(fn ($sum, $row) => bcadd($sum, $row['payment']->amount, 2), '0'), (string) $returned, 2);
+        if ($payments->isEmpty() || bccomp($amount, $paid, 2) !== 0) {
             throw ValidationException::withMessages(['sale_id' => 'El historial de cobros de esta operación requiere conciliación.']);
         }
+        if ($sources->isEmpty()) {
+            return ['source' => 'none'];
+        }
 
+        $first = $sources->first();
         return [
-            'source' => $deliveryId ? 'delivery_collection' : 'post_conversion_collection',
-            'payment_id' => $payment->id, 'collection_id' => $collection->id,
-            'custody_status' => $collection->custody_status,
+            'source' => $first['source'],
+            'payment_id' => $first['payment']->id, 'collection_id' => $first['collection']->id,
+            'payment_ids' => $paymentIds->all(),
+            'custody_status' => $first['collection']->custody_status,
             'settled' => RouteCashSettlementItem::query()->where('is_active', true)
-                ->where($deliveryId ? 'route_delivery_collection_id' : 'route_post_conversion_collection_id', $collection->id)
+                ->where($first['settlement_key'], $first['collection']->id)
                 ->whereHas('settlement', fn ($query) => $query->where('status', 'confirmed'))->exists(),
         ];
     }
@@ -387,17 +398,14 @@ class RouteCommercialCorrectionService
         $canFinanceDifference = $needsComplement && $creditAllowed;
         $creditDifference = $routePayment && ($sale->is_credit_sale || ($canFinanceDifference && $financeDifference));
         $blocked = match (true) {
-            bccomp($due, '0', 2) < 0 => 'El importe definitivo es inferior al ya pagado. El excedente requiere un procedimiento explícito.',
+            bccomp($due, '0', 2) < 0 && ($sale->is_credit_sale || ! $routePayment) => 'El excedente de esta venta requiere conciliación de cartera.',
             $financeDifference && ! $canFinanceDifference => 'La diferencia no está autorizada como crédito para este cliente, negocio u operador.',
             $sale->is_credit_sale && bccomp($due, $before, 2) > 0 && ! $creditAllowed => 'La política vigente no permite aumentar el saldo de crédito.',
-            $canFinanceDifference && ! $financeDifference => 'Autoriza el crédito de la diferencia para continuar.',
-            $needsComplement && ! $creditDifference
-                => 'Esta entrega ya tiene un cobro completo. Cobrar una diferencia requiere un procedimiento de cobro complementario.',
             default => null,
         };
 
         return [
-            'paid' => $paid, 'pending_before' => $before,
+            'paid' => $paid, 'pending_before' => bccomp($before, '0', 2) < 0 ? '0.00' : $before,
             'pending_after' => bccomp($due, '0', 2) < 0 ? '0.00' : $due,
             'excess' => bccomp($due, '0', 2) < 0 ? bcsub('0', $due, 2) : '0.00',
             'blocked_reason' => $blocked, 'requires_confirmation' => bccomp($paid, '0', 2) > 0,
