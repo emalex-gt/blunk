@@ -540,6 +540,30 @@ class DigifactInternalReferenceContractTest extends TestCase
         $this->assertSame($legacyReference, $resolved->internal_reference);
     }
 
+    public function test_legacy_sale_retry_uses_the_original_reference_without_emitting_on_an_empty_lookup(): void
+    {
+        [$business, $sale] = $this->saleFixture();
+        $reference = 'BLUNK-'.$sale->business_id.'-'.$sale->id;
+        $sale->update(['fel_internal_reference' => $reference, 'fel_issued_at' => '2026-09-01 15:30:00']);
+        $reconciliation = Mockery::mock(DigifactReconciliationService::class);
+        $reconciliation->shouldReceive('findByInternalReference')->once()
+            ->withArgs(fn (Business $scope, string $actual, mixed $date) => $scope->is($business)
+                && $actual === $reference && $date->equalTo($sale->fel_issued_at))
+            ->andReturn(['found' => false, 'raw' => []]);
+        $this->app->instance(DigifactReconciliationService::class, $reconciliation);
+        Http::fake();
+
+        try {
+            app(DigifactInvoiceService::class)->retryCertification($sale);
+            $this->fail('A lookup without a DTE must require manual review.');
+        } catch (FelException $exception) {
+            $this->assertStringContainsString('revisión fiscal', $exception->getMessage());
+        }
+        Http::assertNothingSent();
+        $this->assertSame($reference, $sale->fresh()->fel_internal_reference);
+        $this->assertDatabaseHas('fel_certification_attempts', ['sale_id' => $sale->id, 'internal_reference' => $reference, 'status' => 'unknown']);
+    }
+
     public function test_internal_reference_is_unique_within_business_provider_and_environment(): void
     {
         [$business] = $this->saleFixture();

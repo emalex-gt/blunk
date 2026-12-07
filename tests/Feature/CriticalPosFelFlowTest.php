@@ -8618,7 +8618,8 @@ class CriticalPosFelFlowTest extends TestCase
             'created_by' => $user->id, 'country' => 'GT', 'provider' => 'digifact', 'environment' => 'test',
             'document_type' => 'invoice', 'operation_type' => 'certify_existing_sale',
             'internal_reference' => 'FIS-FOUND-'.uniqid(), 'status' => FiscalDocumentIntent::UNKNOWN,
-            'operation_payload' => ['existing_sale_id' => $sale->id], 'fiscal_payload' => [],
+            'operation_payload' => ['existing_sale_id' => $sale->id],
+            'fiscal_payload' => ['Header' => ['IssuedDateTime' => '2026-10-30T15:33:25-06:00']],
         ]);
         $reconciliation = Mockery::mock(DigifactReconciliationService::class);
         $reconciliation->shouldReceive('findByInternalReference')->once()->andReturn([
@@ -8766,12 +8767,11 @@ class CriticalPosFelFlowTest extends TestCase
     {
         $source = file_get_contents(resource_path('js/Pages/SuperAdmin/FelIncidents/Index.tsx'));
 
-        $this->assertStringContainsString("intent.status === 'unknown'", $source);
+        $this->assertStringContainsString('intent.can_reconcile', $source);
         $this->assertStringContainsString('Consultar Digifact ahora', $source);
         $this->assertStringContainsString("intent.status === 'certified'", $source);
         $this->assertStringContainsString('Reintentar finalización local', $source);
-        $this->assertStringContainsString("intent.status === 'retryable'", $source);
-        $this->assertStringContainsString('Reintentar certificación', $source);
+        $this->assertStringNotContainsString('Reintentar certificación', $source);
         $this->assertStringContainsString('Cerrar alerta administrativa', $source);
     }
 
@@ -9295,7 +9295,7 @@ class CriticalPosFelFlowTest extends TestCase
         $this->assertStringContainsString('Nombre del negocio', $routeWorkDaySource.$routeVisitSource);
     }
 
-    public function test_retryable_intent_performs_the_required_final_reconciliation_before_reemitting(): void
+    public function test_legacy_retryable_intent_only_reconciles_the_original_reference(): void
     {
         [$business, $user] = $this->tenant(country: 'GT', modules: ['fel_gt'], allowInvoices: true);
         $branch = BranchInventory::defaultBranchForBusiness($business);
@@ -9312,7 +9312,7 @@ class CriticalPosFelFlowTest extends TestCase
             'idempotency_key' => 'retry-final-check-'.uniqid(),
             'status' => FiscalDocumentIntent::RETRYABLE,
             'operation_payload' => [],
-            'fiscal_payload' => [],
+            'fiscal_payload' => ['Header' => ['IssuedDateTime' => '2026-10-30T15:33:25-06:00']],
             'negative_reconciliation_count' => 3,
         ]);
 
@@ -9322,16 +9322,16 @@ class CriticalPosFelFlowTest extends TestCase
             'raw' => [],
         ]);
         $invoice = Mockery::mock(DigifactInvoiceService::class);
-        $invoice->shouldReceive('certifyIntent')->once()->andThrow(new FelException('Proveedor temporalmente no disponible.'));
+        $invoice->shouldNotReceive('certifyIntent');
 
         $result = (new FiscalDocumentIntentService($invoice, $reconciliation))->retry($intent);
 
         $this->assertSame(FiscalDocumentIntent::UNKNOWN, $result->status);
-        $this->assertSame(4, $result->negative_reconciliation_count);
-        $this->assertSame('certification_ambiguous', $result->last_reconciliation_result['outcome']);
+        $this->assertSame(3, $result->negative_reconciliation_count);
+        $this->assertSame('manual_review_required', $result->last_reconciliation_result['outcome']);
     }
 
-    public function test_three_valid_negative_reconciliations_make_an_unknown_intent_retryable(): void
+    public function test_three_negative_reconciliations_require_manual_review_without_reemission(): void
     {
         [$business, $user] = $this->tenant(country: 'GT', modules: ['fel_gt'], allowInvoices: true);
         $intent = $this->unknownFiscalIntent($business, $user);
@@ -9351,8 +9351,10 @@ class CriticalPosFelFlowTest extends TestCase
         $this->assertSame(2, $intent->negative_reconciliation_count);
         $intent = $service->reconcile($intent);
 
-        $this->assertSame(FiscalDocumentIntent::RETRYABLE, $intent->status);
+        $this->assertSame(FiscalDocumentIntent::UNKNOWN, $intent->status);
         $this->assertSame(3, $intent->negative_reconciliation_count);
+        $this->assertSame('manual_review_required', $intent->last_reconciliation_result['outcome']);
+        $this->assertNull($intent->next_reconciliation_at);
     }
 
     public function test_technical_reconciliation_error_keeps_unknown_without_counting_a_negative(): void
@@ -9372,8 +9374,7 @@ class CriticalPosFelFlowTest extends TestCase
     public function test_only_an_explicit_provider_rejection_marks_a_pending_intent_rejected(): void
     {
         [$business, $user] = $this->tenant(country: 'GT', modules: ['fel_gt'], allowInvoices: true);
-        $intent = $this->unknownFiscalIntent($business, $user);
-        $intent->update(['status' => FiscalDocumentIntent::PENDING]);
+        $intent = $this->unknownFiscalIntent($business, $user, sendReady: true);
         $invoice = Mockery::mock(DigifactInvoiceService::class);
         $invoice->shouldReceive('certifyIntent')->once()->andThrow(new FelProviderRejectedException('Rechazo fiscal explícito.', responsePayload: ['code' => 'REJECTED']));
 
@@ -9647,7 +9648,7 @@ class CriticalPosFelFlowTest extends TestCase
             ->value('stock'));
     }
 
-    private function unknownFiscalIntent(Business $business, User $user): FiscalDocumentIntent
+    private function unknownFiscalIntent(Business $business, User $user, bool $sendReady = false): FiscalDocumentIntent
     {
         return FiscalDocumentIntent::query()->create([
             'business_id' => $business->id,
@@ -9660,9 +9661,10 @@ class CriticalPosFelFlowTest extends TestCase
             'operation_type' => 'sale',
             'internal_reference' => 'FIS-UNKNOWN-'.strtoupper(uniqid()),
             'idempotency_key' => 'unknown-intent-'.uniqid(),
-            'status' => FiscalDocumentIntent::UNKNOWN,
+            'status' => $sendReady ? FiscalDocumentIntent::PENDING : FiscalDocumentIntent::UNKNOWN,
+            'certification_send_ready' => $sendReady,
             'operation_payload' => [],
-            'fiscal_payload' => [],
+            'fiscal_payload' => ['Header' => ['IssuedDateTime' => '2026-10-30T15:33:25-06:00']],
             'next_reconciliation_at' => now()->addMinutes(5),
         ]);
     }

@@ -5,6 +5,7 @@ namespace App\Services\Fel\Providers\Digifact;
 use App\Models\Business;
 use App\Services\Fel\FelException;
 use Illuminate\Support\Carbon;
+use Illuminate\Support\Str;
 
 class DigifactReconciliationService
 {
@@ -31,9 +32,14 @@ class DigifactReconciliationService
 
         $ids = $this->invoiceService->extractCertificationIdentifiers($raw);
         $flat = $this->flatten($raw);
+        $reference = $this->first($flat, ['ReferenciaInterna', 'InternalReference', 'internalReference', 'RESPONSE.0.ReferenciaInterna', 'RESPONSE.0.InternalReference']);
+        if (! Str::isUuid((string) $ids['uuid']) || ($reference && strcasecmp((string) $reference, $internalReference) !== 0)
+            || (is_array($raw['RESPONSE'] ?? null) && array_is_list($raw['RESPONSE']) && count($raw['RESPONSE']) !== 1)) {
+            throw new FelException('La respuesta por referencia no identifica un único DTE verificable.');
+        }
 
         return [
-            'found' => filled($ids['uuid']),
+            'found' => true,
             'authNumber' => $ids['uuid'],
             'serial' => $ids['number'],
             'batch' => $ids['series'],

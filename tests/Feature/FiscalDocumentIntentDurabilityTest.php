@@ -213,8 +213,6 @@ class FiscalDocumentIntentDurabilityTest extends TestCase
 
         Http::fake([
             '*v2/transform/nuc_json*' => function () use ($business, $user, $product, $branch, $key, $observer, &$observed) {
-                $observed = true;
-
                 $this->assertNotSame(DB::connection()->getPdo(), $observer->getPdo());
                 $intent = $observer->table('fiscal_document_intents')
                     ->where('business_id', $business->id)
@@ -222,7 +220,16 @@ class FiscalDocumentIntentDurabilityTest extends TestCase
                     ->first();
 
                 $this->assertNotNull($intent);
-                $this->assertSame(FiscalDocumentIntent::PENDING, $intent->status);
+                $this->assertSame(FiscalDocumentIntent::UNKNOWN, $intent->status);
+                $this->assertNotNull($intent->certification_dispatched_at);
+                $this->assertNotEmpty(json_decode($intent->certification_dispatch, true)['reference']);
+                $this->assertSame(0, DB::connection()->transactionLevel());
+                DB::usingConnection('pgsql_fel_observer', function () use ($intent): void {
+                    $competing = FiscalDocumentIntent::query()->findOrFail($intent->id);
+                    $service = app(FiscalDocumentIntentService::class);
+                    $this->assertSame(FiscalDocumentIntent::UNKNOWN, $service->certify($competing)->status);
+                    $this->assertSame('dispatch_reserved', $service->reconcile($competing)->last_reconciliation_result['outcome']);
+                });
                 $this->assertNotEmpty($intent->fiscal_payload);
                 $this->assertNotEmpty($intent->operation_payload);
                 $this->assertSame(1, $observer->table('operation_idempotency_keys')
@@ -243,6 +250,7 @@ class FiscalDocumentIntentDurabilityTest extends TestCase
                 $this->assertSame(0, $observer->table('sale_payments')->count());
                 $this->assertSame(0, $observer->table('stock_movements')->count());
                 $this->assertSame(0, $observer->table('cash_movements')->count());
+                $observed = true;
 
                 throw new ConnectionException('Simulated Digifact timeout after durable intent commit.');
             },
@@ -263,6 +271,126 @@ class FiscalDocumentIntentDurabilityTest extends TestCase
         $this->assertDatabaseCount('sales', 0);
         $this->assertDatabaseCount('stock_movements', 0);
         $this->assertDatabaseCount('cash_movements', 0);
+    }
+
+    public function test_reserved_dispatch_survives_worker_exit_before_sending_and_historical_pending_is_never_sent(): void
+    {
+        [$business, $user, , $branch] = $this->context();
+        [$pending] = $this->convertedRouteCertificationFixture($business, $user, $branch, status: FiscalDocumentIntent::PENDING, sendReady: true);
+        [$legacy] = $this->convertedRouteCertificationFixture($business, $user, $branch, status: FiscalDocumentIntent::PENDING);
+        Http::fake();
+        $service = app(FiscalDocumentIntentService::class);
+        // Simulate process termination at the committed claim, before entering the HTTP client.
+        $claim = new \ReflectionMethod($service, 'claimForCertification');
+        $this->assertNotNull($claim->invoke($service, $pending)->certification_dispatched_at);
+        $this->travel(6)->minutes();
+        $this->assertSame(FiscalDocumentIntent::UNKNOWN, $service->certify($pending)->status);
+        $this->assertSame('legacy_dispatch_unverified', $service->certify($legacy)->last_reconciliation_result['outcome']);
+        $this->assertNull($legacy->fresh()->certification_dispatched_at);
+        $this->assertSame(0, DB::connection()->transactionLevel());
+        Http::assertNothingSent();
+    }
+
+    public function test_recovery_after_response_persistence_failure_consults_original_reference_and_finalizes_once(): void
+    {
+        [$business, $user, , $branch] = $this->context();
+        [$intent, $sale] = $this->convertedRouteCertificationFixture($business, $user, $branch, status: FiscalDocumentIntent::PENDING, sendReady: true);
+        $uuid = '00000000-0000-4000-8000-000000000042';
+        $invoice = Mockery::mock(DigifactInvoiceService::class)->makePartial();
+        $invoice->shouldReceive('certifyIntent')->once()->andReturn(['response_payload' => ['GUID' => $uuid], 'identifiers' => []]);
+        $reconciliation = Mockery::mock(DigifactReconciliationService::class);
+        $reconciliation->shouldReceive('findByInternalReference')->once()
+            ->withArgs(fn (Business $scope, string $reference, string $date) => $scope->is($business)
+                && $reference === $intent->internal_reference && $date === '2026-10-30T15:33:25-06:00')
+            ->andReturn(['found' => true, 'authNumber' => $uuid, 'raw' => ['GUID' => $uuid]]);
+        $service = new FiscalDocumentIntentService($invoice, $reconciliation);
+
+        DB::statement("ALTER TABLE fiscal_document_intents ADD CONSTRAINT test_no_certification_write CHECK (status <> 'certified') NOT VALID");
+        try {
+            $service->certify($intent);
+            $this->fail('The provider response could not be saved in this scenario.');
+        } catch (QueryException $error) {
+            $this->assertSame('23514', $error->errorInfo[0]);
+        } finally {
+            DB::statement('ALTER TABLE fiscal_document_intents DROP CONSTRAINT test_no_certification_write');
+        }
+
+        $original = $intent->fresh()->certification_dispatch;
+        $this->assertSame($intent->internal_reference, $original['reference']);
+        $this->assertSame(FiscalDocumentIntent::UNKNOWN, $service->certify($intent)->status);
+        $this->app->instance(FiscalDocumentIntentService::class, $service);
+        $this->travel(6)->minutes();
+        $this->artisan('fel:reconcile-unknown-intents')->assertExitCode(0);
+        $this->assertSame(FiscalDocumentIntent::FINALIZED, $intent->fresh()->status);
+        $this->assertSame(FiscalDocumentIntent::FINALIZED, $service->reconcile($intent)->status);
+        $this->assertSame($original, $intent->fresh()->certification_dispatch);
+        $this->assertDatabaseHas('electronic_documents', ['sale_id' => $sale->id, 'uuid' => $uuid]);
+        $this->assertDatabaseCount('electronic_documents', 1);
+        $this->assertDatabaseCount('sales', 1);
+        $this->assertDatabaseCount('stock_movements', 0);
+        $this->assertDatabaseCount('cash_movements', 0);
+    }
+
+    public function test_repeated_negative_reference_lookups_never_authorize_emission(): void
+    {
+        [$business, $user, , $branch] = $this->context();
+        [$intent] = $this->convertedRouteCertificationFixture($business, $user, $branch, status: FiscalDocumentIntent::RETRYABLE);
+        $invoice = Mockery::mock(DigifactInvoiceService::class);
+        $invoice->shouldNotReceive('certifyIntent');
+        $reconciliation = Mockery::mock(DigifactReconciliationService::class);
+        $reconciliation->shouldReceive('findByInternalReference')->times(4)->andReturn(['found' => false, 'raw' => []]);
+        $service = new FiscalDocumentIntentService($invoice, $reconciliation);
+        foreach (range(1, 4) as $round) {
+            $current = $service->retry($intent);
+            $this->assertSame(FiscalDocumentIntent::UNKNOWN, $current->status);
+            $this->assertSame(min($round, 3), $current->negative_reconciliation_count);
+        }
+        $this->assertSame('manual_review_required', $current->last_reconciliation_result['outcome']);
+        $this->assertNull($current->next_reconciliation_at);
+        $this->assertDatabaseCount('electronic_documents', 0);
+    }
+
+    public function test_certification_http_401_does_not_repeat_the_post_and_schedules_reconciliation(): void
+    {
+        [$business, $user, $product] = $this->context();
+        $key = 'pos-fel-unauthorized-'.uniqid();
+        Http::preventStrayRequests();
+        Http::fake(['*v2/transform/nuc_json*' => Http::response(['Codigo' => 401, 'Mensaje' => 'No autorizado'], 401)]);
+        $this->actingAs($user)->from(route('sales.create'))
+            ->post(route('sales.store'), $this->invoicePayload($product, $key))
+            ->assertRedirect(route('sales.create'))->assertSessionHas('warning');
+        Http::assertSentCount(1);
+        $intent = FiscalDocumentIntent::query()->where('business_id', $business->id)->where('idempotency_key', $key)->sole();
+        $this->assertSame(FiscalDocumentIntent::UNKNOWN, $intent->status);
+        $this->assertNotNull($intent->certification_dispatched_at);
+        $this->assertNotNull($intent->next_reconciliation_at);
+        $this->assertSame($intent->provider_response, $intent->certification_dispatch_response);
+        $this->assertDatabaseCount('sales', 0);
+    }
+
+    public function test_initial_certification_records_success_or_explicit_rejection_without_resending(): void
+    {
+        [$business, $user, , $branch] = $this->context();
+        $reconciliation = Mockery::mock(DigifactReconciliationService::class);
+        $reconciliation->shouldNotReceive('findByInternalReference');
+        $uuid = '00000000-0000-4000-8000-000000000042';
+        foreach ([FiscalDocumentIntent::FINALIZED, FiscalDocumentIntent::REJECTED] as $expected) {
+            [$intent] = $this->convertedRouteCertificationFixture($business, $user, $branch, status: FiscalDocumentIntent::PENDING, sendReady: true);
+            $invoice = Mockery::mock(DigifactInvoiceService::class)->makePartial();
+            $response = $invoice->shouldReceive('certifyIntent')->once();
+            if ($expected === FiscalDocumentIntent::FINALIZED) {
+                $response->andReturn(['response_payload' => ['GUID' => $uuid], 'identifiers' => []]);
+            } else {
+                $response->andThrow(new FelProviderRejectedException('Rechazo de datos fiscales', responsePayload: ['Codigo' => 2]));
+            }
+            $service = new FiscalDocumentIntentService($invoice, $reconciliation);
+            $resolved = $service->certify($intent);
+            $this->assertSame($expected, $resolved->status);
+            $this->assertSame($resolved->provider_response, $resolved->certification_dispatch_response);
+            $this->assertSame($expected, $service->certify($intent)->status);
+        }
+        $this->assertDatabaseCount('electronic_documents', 1);
+        $this->assertDatabaseCount('stock_movements', 0);
     }
 
     public function test_explicit_late_rejection_after_provisional_acceptance_preserves_sale_and_creates_a_critical_incident(): void
@@ -310,12 +438,9 @@ class FiscalDocumentIntentDurabilityTest extends TestCase
             'documents' => DB::table('electronic_documents')->count(),
         ];
 
-        $invoice = Mockery::mock(DigifactInvoiceService::class);
-        $invoice->shouldReceive('certifyIntent')->once()
-            ->andThrow(new FelProviderRejectedException('Explicit provider rejection.', responsePayload: ['code' => 'REJECTED']));
-        $accepted->update(['status' => FiscalDocumentIntent::PENDING]);
-        $result = (new FiscalDocumentIntentService($invoice, Mockery::mock(DigifactReconciliationService::class)))
-            ->certify($accepted->fresh());
+        $outcome = new \ReflectionMethod($service, 'recordCertificationFailure');
+        $result = $outcome->invoke($service, $accepted->fresh(),
+            new FelProviderRejectedException('Explicit provider rejection.', responsePayload: ['code' => 'REJECTED']));
 
         $this->assertSame(FiscalDocumentIntent::REJECTED, $result->status);
         $this->assertSame($sale->id, $result->finalized_sale_id);
@@ -459,14 +584,16 @@ class FiscalDocumentIntentDurabilityTest extends TestCase
         $this->assertSame($before['cash'], CashMovement::query()->count());
     }
 
-    public function test_replayed_pending_pos_invoice_never_resends_fel_to_provider(): void
+    public function test_replayed_unconfirmed_pos_invoice_never_resends_fel_to_provider(): void
     {
         [$business, $user, $product] = $this->context();
         $key = 'pos-pending-replay-'.uniqid();
 
-        Http::fake([
-            '*v2/transform/nuc_json*' => fn () => throw new ConnectionException('Simulated original timeout.'),
-        ]);
+        $sent = 0;
+        Http::fake(['*v2/transform/nuc_json*' => function () use (&$sent) {
+            $sent++;
+            throw new ConnectionException('Simulated original timeout.');
+        }]);
 
         $this->actingAs($user)
             ->from(route('sales.create'))
@@ -480,16 +607,13 @@ class FiscalDocumentIntentDurabilityTest extends TestCase
             ->sole();
         $this->assertSame(FiscalDocumentIntent::UNKNOWN, $intent->status);
 
-        // Simulate a pending durable intent whose idempotency key is replayed
-        // while another worker owns its initial provider request.
-        $intent->update(['status' => FiscalDocumentIntent::PENDING]);
-
         $this->actingAs($user)
             ->from(route('sales.create'))
             ->post(route('sales.store'), $this->invoicePayload($product, $key))
-            ->assertSessionHasErrors('document_type');
+            ->assertSessionHas('warning');
 
-        $this->assertSame(FiscalDocumentIntent::PENDING, $intent->fresh()->status);
+        $this->assertSame(1, $sent);
+        $this->assertSame(FiscalDocumentIntent::UNKNOWN, $intent->fresh()->status);
         $this->assertDatabaseCount('sales', 0);
         $this->assertDatabaseCount('sale_payments', 0);
         $this->assertDatabaseCount('stock_movements', 0);
@@ -635,7 +759,7 @@ class FiscalDocumentIntentDurabilityTest extends TestCase
     }
 
     /** Sets up a converted route and a certified DTE, without executing commercial finalization. */
-    private function convertedRouteCertificationFixture(Business $business, User $user, $branch): array
+    private function convertedRouteCertificationFixture(Business $business, User $user, $branch, string $status = FiscalDocumentIntent::CERTIFIED, bool $sendReady = false): array
     {
         $customer = \App\Models\Customer::getOrCreateGenericFinalConsumer($business);
         $reference = 'ROUTE-LINKED-'.uniqid();
@@ -676,11 +800,12 @@ class FiscalDocumentIntentDurabilityTest extends TestCase
             'operation_type' => 'route_pre_sale_invoice',
             'internal_reference' => $reference,
             'idempotency_key' => 'converted-route-'.uniqid(),
-            'status' => FiscalDocumentIntent::CERTIFIED,
+            'status' => $status,
+            'certification_send_ready' => $sendReady,
             'operation_payload' => ['route_pre_sale' => ['pre_sale_id' => $preSale->id]],
-            'fiscal_payload' => ['Header' => ['DocType' => 'FACT']],
-            'provider_response' => ['UUID' => '00000000-0000-4000-8000-000000000042'],
-            'certified_at' => now(),
+            'fiscal_payload' => ['Header' => ['DocType' => 'FACT', 'IssuedDateTime' => '2026-10-30T15:33:25-06:00']],
+            'provider_response' => $status === FiscalDocumentIntent::CERTIFIED ? ['UUID' => '00000000-0000-4000-8000-000000000042'] : null,
+            'certified_at' => $status === FiscalDocumentIntent::CERTIFIED ? now() : null,
         ]);
 
         return [$intent, $sale, $preSale];
@@ -885,7 +1010,7 @@ class FiscalDocumentIntentDurabilityTest extends TestCase
             'idempotency_key' => 'late-finalization-'.uniqid(),
             'status' => FiscalDocumentIntent::UNKNOWN,
             'operation_payload' => $this->operationPayload($business, $branch, $user, $product, $session),
-            'fiscal_payload' => ['Header' => ['DocType' => 'FACT']],
+            'fiscal_payload' => ['Header' => ['DocType' => 'FACT', 'IssuedDateTime' => '2026-10-30T15:33:25-06:00']],
         ]);
 
         StockReservation::query()->create([

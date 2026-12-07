@@ -1381,8 +1381,11 @@ class SaleController extends Controller
             }
 
             if ($intent->status === FiscalDocumentIntent::UNKNOWN) {
+                $message = data_get($intent->last_reconciliation_result, 'outcome') === 'dispatch_reserved'
+                    ? 'La certificación FEL sigue en curso o pendiente de conciliación.'
+                    : 'La certificación FEL está en verificación. Puedes entregar el comprobante provisional no fiscal.';
                 $redirect = redirect()->route('sales.create')
-                    ->with('warning', 'La certificación FEL está en verificación. Puedes entregar el comprobante provisional no fiscal.')
+                    ->with('warning', $message)
                     ->with('fiscal_intent_id', $intent->id);
 
                 return $this->withPosTrace($redirect, $posTraceId);

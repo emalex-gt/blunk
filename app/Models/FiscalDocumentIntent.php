@@ -21,6 +21,7 @@ class FiscalDocumentIntent extends Model
         'provider_response', 'negative_reconciliation_count', 'last_reconciliation_at',
         'next_reconciliation_at', 'last_reconciliation_result', 'last_reconciliation_error', 'last_finalization_error',
         'certified_at', 'finalized_at', 'provisional_accepted_at', 'provisional_accepted_by',
+        'certification_send_ready', 'certification_dispatched_at', 'certification_dispatch', 'certification_dispatch_response',
     ];
 
     protected $casts = [
@@ -35,6 +36,10 @@ class FiscalDocumentIntent extends Model
         'certified_at' => 'datetime',
         'finalized_at' => 'datetime',
         'provisional_accepted_at' => 'datetime',
+        'certification_send_ready' => 'boolean',
+        'certification_dispatched_at' => 'datetime',
+        'certification_dispatch' => 'array',
+        'certification_dispatch_response' => 'array',
     ];
 
     public function business(): BelongsTo { return $this->belongsTo(Business::class); }

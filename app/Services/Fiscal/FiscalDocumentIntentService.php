@@ -6,6 +6,7 @@ use App\Models\Business;
 use App\Models\CreditReceiptLine;
 use App\Models\CreditReceiptLineInvoice;
 use App\Models\ElectronicDocument;
+use App\Models\FelCertificationAttempt;
 use App\Models\FelIncident;
 use App\Models\FiscalDocumentIntent;
 use App\Models\PreSale;
@@ -21,6 +22,7 @@ use App\Services\Credits\CreditReservationInvoicePlanService;
 use App\Services\Fel\FelException;
 use App\Services\Fel\FelProviderRejectedException;
 use App\Services\Fel\Providers\Digifact\DigifactInvoiceService;
+use App\Services\Fel\Providers\Digifact\DigifactNit;
 use App\Services\Fel\Providers\Digifact\DigifactReconciliationService;
 use App\Support\AccountsReceivable;
 use App\Support\BranchInventory;
@@ -34,7 +36,6 @@ use App\Support\OperationsLog;
 use App\Support\PosFelTrace;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Arr;
-use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
 use Illuminate\Validation\ValidationException;
@@ -47,6 +48,8 @@ use Illuminate\Validation\ValidationException;
  */
 class FiscalDocumentIntentService
 {
+    private static array $activeDispatchLocks = [];
+
     public function __construct(
         private readonly DigifactInvoiceService $invoiceService,
         private readonly DigifactReconciliationService $reconciliationService,
@@ -106,6 +109,7 @@ class FiscalDocumentIntentService
                     'idempotency_key' => $idempotencyKey,
                     'operation_fingerprint' => $operationFingerprint,
                     'status' => FiscalDocumentIntent::PENDING,
+                    'certification_send_ready' => true,
                     'operation_payload' => $snapshot,
                     'fiscal_payload' => $fiscalPayload,
                     'next_reconciliation_at' => now()->addMinutes(5),
@@ -175,6 +179,7 @@ class FiscalDocumentIntentService
                 'internal_reference' => $reference,
                 'idempotency_key' => $idempotencyKey,
                 'status' => FiscalDocumentIntent::PENDING,
+                'certification_send_ready' => true,
                 'operation_payload' => $snapshot,
                 'fiscal_payload' => $this->invoiceService->buildIntentPayload($sale, $reference),
                 'next_reconciliation_at' => now()->addMinutes(5),
@@ -198,10 +203,14 @@ class FiscalDocumentIntentService
             $existing = FiscalDocumentIntent::query()
                 ->where('business_id', $sale->business_id)
                 ->where('finalized_sale_id', $sale->id)
-                ->where('operation_type', $operationType)
-                ->first();
+                ->where('document_type', 'invoice')->orderBy('id')->first();
             if ($existing) {
                 return $existing;
+            }
+
+            if ($sale->electronicDocument()->exists() || $sale->fel_uuid || $sale->fel_internal_reference
+                || FelCertificationAttempt::query()->where('sale_id', $sale->id)->whereNotNull('request_payload')->exists()) {
+                throw ValidationException::withMessages(['sale' => 'La venta tiene evidencia fiscal previa. Revisa la referencia original para recuperar la certificación.']);
             }
 
             $reference = $sale->fel_internal_reference ?: Str::uuid()->toString();
@@ -214,12 +223,13 @@ class FiscalDocumentIntentService
                 'created_by' => $userId,
                 'country' => $sale->business?->country ?: 'GT',
                 'provider' => 'digifact',
-                'environment' => (string) ($sale->electronicDocument?->environment ?: 'test'),
+                'environment' => (string) ($sale->electronicDocument?->environment ?: $sale->business?->tenantFelSetting?->environment ?: 'test'),
                 'document_type' => 'invoice',
                 'operation_type' => $operationType,
                 'internal_reference' => $reference,
                 'idempotency_key' => $idempotencyKey,
                 'status' => FiscalDocumentIntent::PENDING,
+                'certification_send_ready' => true,
                 'operation_payload' => ['existing_sale_id' => $sale->id],
                 'fiscal_payload' => $payload,
                 'next_reconciliation_at' => now()->addMinutes(5),
@@ -229,23 +239,12 @@ class FiscalDocumentIntentService
 
     public function certify(FiscalDocumentIntent $intent, bool $allowCommercialFinalization = false, ?string $traceId = null): FiscalDocumentIntent
     {
-        // The status vocabulary intentionally has no transient "retrying" state.
-        // A short distributed lock is therefore the claim that prevents two queue
-        // workers from sending the same pending intent to the provider.
-        $lock = Cache::lock("fiscal-document-intent:certify:{$intent->id}", 180);
-        if (! $lock->get()) {
-            return $intent->refresh();
-        }
-
-        try {
-            $intent = $this->claimForCertification($intent);
-
-            if ($intent->status === FiscalDocumentIntent::FINALIZED) {
-                return $intent;
+        return $this->withProviderLock($intent, function () use ($intent, $allowCommercialFinalization, $traceId) {
+            $claimed = $this->claimForCertification($intent);
+            if (! $claimed) {
+                return $intent->refresh();
             }
-            if ($intent->status !== FiscalDocumentIntent::PENDING) {
-                return $intent;
-            }
+            $intent = $claimed;
 
             OperationsLog::event('fel.certification.started', $intent->business_id, [
                 'branch_id' => $intent->branch_id,
@@ -259,6 +258,7 @@ class FiscalDocumentIntentService
 
             $certificationStarted = microtime(true);
             try {
+                $this->assertProviderIdentity($intent);
                 $certification = $this->invoiceService->certifyIntent($intent, $traceId);
             } catch (FelException $exception) {
                 return $this->recordCertificationFailure($intent, $exception);
@@ -274,9 +274,10 @@ class FiscalDocumentIntentService
             ]);
 
             $persistenceStarted = microtime(true);
-            $intent->update([
+            $intent = $this->persistCertification($intent, [
                 'status' => FiscalDocumentIntent::CERTIFIED,
                 'provider_response' => $certification['response_payload'],
+                'certification_dispatch_response' => $certification['response_payload'],
                 'certified_at' => $certification['identifiers']['certification_date'] ?? now(),
                 'last_reconciliation_error' => null,
             ]);
@@ -298,43 +299,53 @@ class FiscalDocumentIntentService
                 'environment' => $intent->environment,
             ]);
 
-            return $this->finalizeSafely($intent->refresh(), $allowCommercialFinalization, $traceId);
-        } finally {
-            $lock->release();
-        }
+            return $this->finalizeSafely($intent, $allowCommercialFinalization, $traceId);
+        });
     }
 
-    public function reconcile(FiscalDocumentIntent $intent, bool $allowRetryable = false): FiscalDocumentIntent
+    public function reconcile(FiscalDocumentIntent $intent): FiscalDocumentIntent
     {
-        $intent = DB::transaction(function () use ($intent, $allowRetryable) {
-            $locked = FiscalDocumentIntent::query()->lockForUpdate()->findOrFail($intent->id);
+        return $this->withProviderLock($intent, fn () => $this->reconcileLocked($intent->refresh()));
+    }
 
-            if (! in_array($locked->status, $allowRetryable
-                ? [FiscalDocumentIntent::UNKNOWN, FiscalDocumentIntent::RETRYABLE]
-                : [FiscalDocumentIntent::UNKNOWN], true)) {
-                return $locked;
-            }
-
-            return $locked;
-        });
-
-        if (! in_array($intent->status, $allowRetryable
-            ? [FiscalDocumentIntent::UNKNOWN, FiscalDocumentIntent::RETRYABLE]
-            : [FiscalDocumentIntent::UNKNOWN], true)) {
+    private function reconcileLocked(FiscalDocumentIntent $intent): FiscalDocumentIntent
+    {
+        if ($intent->status === FiscalDocumentIntent::PENDING && ! $intent->certification_send_ready) {
+            $intent = $this->markUnknown($intent, 'legacy_dispatch_unverified', 'No existe constancia del envío de esta intención histórica.');
+        }
+        if (! in_array($intent->status, [FiscalDocumentIntent::UNKNOWN, FiscalDocumentIntent::RETRYABLE], true)) {
             return $intent;
         }
 
+        $reference = $intent->certification_dispatch['reference'] ?? $this->providerInternalReference($intent);
+        $issuedDate = $intent->certification_dispatch['issued_date'] ?? data_get($intent->fiscal_payload, 'Header.IssuedDateTime');
+        if (blank($reference) || ! is_string($issuedDate) || blank($issuedDate)) {
+            return $this->requireManualReview($intent, 'Falta la referencia o fecha de emisión original para consultar Digifact.');
+        }
+
         try {
+            $this->assertProviderIdentity($intent);
             $result = $this->reconciliationService->findByInternalReference(
-                $intent->business()->firstOrFail(),
-                $this->providerInternalReference($intent),
-                $this->frozenIssuedDate($intent),
+                $intent->business,
+                $reference,
+                $issuedDate,
             );
         } catch (\Throwable $exception) {
             return $this->markUnknown($intent, 'reconciliation_unavailable', $exception->getMessage());
         }
 
         if (($result['found'] ?? false) === true) {
+            $expectedReceiver = data_get($intent->fiscal_payload, 'Buyer.TaxID');
+            $receivedReceiver = $result['receiverTaxID'] ?? null;
+            $expectedTotal = data_get($intent->fiscal_payload, 'Totals.GrandTotal.InvoiceTotal');
+            $receivedTotal = $result['totalAmount'] ?? null;
+            if (($expectedReceiver && $receivedReceiver
+                && DigifactNit::normalizeIssuerTaxId((string) $expectedReceiver) !== DigifactNit::normalizeIssuerTaxId((string) $receivedReceiver))
+                || ($receivedTotal !== null && is_numeric($expectedTotal)
+                    && (! preg_match('/^\d+(?:\.\d+)?$/D', (string) $receivedTotal) || bccomp((string) $expectedTotal, (string) $receivedTotal, 2) !== 0))) {
+                return $this->markUnknown($intent, 'reconciliation_identity_mismatch',
+                    'El receptor o importe del DTE recuperado difiere del envío original.');
+            }
             if ($this->hasAuthorizationUuidDiscrepancy($intent, (string) ($result['authNumber'] ?? ''))) {
                 return $this->markUnknown(
                     $intent,
@@ -344,7 +355,7 @@ class FiscalDocumentIntentService
                 );
             }
 
-            $intent->update([
+            $intent = $this->persistCertification($intent, [
                 'status' => FiscalDocumentIntent::CERTIFIED,
                 'provider_response' => $result['raw'],
                 'certified_at' => now(),
@@ -353,37 +364,28 @@ class FiscalDocumentIntentService
                 'last_reconciliation_error' => null,
             ]);
 
-            return $this->finalizeSafely($intent->refresh());
+            return $this->finalizeSafely($intent);
         }
 
         return $this->recordValidNegative($intent, $result);
     }
 
-    /** A retry is deliberately a Super Admin action. It always reconciles first. */
+    /** Older clients can still request reconciliation from the former retry URL. */
     public function retry(FiscalDocumentIntent $intent): FiscalDocumentIntent
     {
-        $intent = DB::transaction(function () use ($intent) {
-            $locked = FiscalDocumentIntent::query()->lockForUpdate()->findOrFail($intent->id);
-            if ($locked->status !== FiscalDocumentIntent::RETRYABLE) {
-                throw new \LogicException('La intención fiscal todavía no está disponible para reintento controlado.');
+        return $this->reconcile($intent);
+    }
+
+    private function persistCertification(FiscalDocumentIntent $intent, array $evidence): FiscalDocumentIntent
+    {
+        return DB::transaction(function () use ($intent, $evidence) {
+            $current = FiscalDocumentIntent::query()->lockForUpdate()->findOrFail($intent->id);
+            if (in_array($current->status, [FiscalDocumentIntent::UNKNOWN, FiscalDocumentIntent::RETRYABLE], true)) {
+                $current->update($evidence);
             }
-            return $locked->refresh();
+
+            return $current;
         });
-
-        // A retryable intent must make one last provider query under the
-        // controlled retry path. A late certification wins over re-emission.
-        $reconciled = $this->reconcile($intent, allowRetryable: true);
-        if ($reconciled->status === FiscalDocumentIntent::FINALIZED || $reconciled->status === FiscalDocumentIntent::CERTIFIED) {
-            return $reconciled;
-        }
-
-        if ($reconciled->status !== FiscalDocumentIntent::RETRYABLE) {
-            return $reconciled;
-        }
-
-        $reconciled->update(['status' => FiscalDocumentIntent::PENDING]);
-
-        return $this->certify($reconciled->refresh());
     }
 
     public function finalize(FiscalDocumentIntent $intent, bool $allowCommercialFinalization = false, ?string $traceId = null): FiscalDocumentIntent
@@ -490,7 +492,8 @@ class FiscalDocumentIntentService
                 && $intent->finalized_sale_id) {
                 return $intent;
             }
-            if ($intent->status !== FiscalDocumentIntent::UNKNOWN || $intent->operation_type !== 'sale') {
+            if ($intent->status !== FiscalDocumentIntent::UNKNOWN || $intent->operation_type !== 'sale'
+                || data_get($intent->last_reconciliation_result, 'outcome') === 'dispatch_reserved') {
                 throw \Illuminate\Validation\ValidationException::withMessages([
                     'intent' => 'La constancia provisional sólo puede aceptarse mientras la certificación FEL esté en verificación.',
                 ]);
@@ -550,10 +553,13 @@ class FiscalDocumentIntentService
 
     private function finalizeSafely(FiscalDocumentIntent $intent, bool $allowCommercialFinalization = false, ?string $traceId = null): FiscalDocumentIntent
     {
+        if ($intent->status !== FiscalDocumentIntent::CERTIFIED) {
+            return $intent;
+        }
         try {
             return $this->finalize($intent, $allowCommercialFinalization, $traceId);
         } catch (\Throwable $exception) {
-            FiscalDocumentIntent::query()->whereKey($intent->id)->update([
+            FiscalDocumentIntent::query()->whereKey($intent->id)->where('status', FiscalDocumentIntent::CERTIFIED)->update([
                 'last_finalization_error' => $exception->getMessage(),
             ]);
 
@@ -1546,18 +1552,86 @@ class FiscalDocumentIntentService
         $quotation->update(['status' => Quotation::CONVERTED, 'converted_at' => now()]);
     }
 
-    private function claimForCertification(FiscalDocumentIntent $intent): FiscalDocumentIntent
+    private function withProviderLock(FiscalDocumentIntent $intent, callable $operation): FiscalDocumentIntent
+    {
+        $connection = DB::connection();
+        // RefreshDatabase wraps fixtures in one transaction. Durability tests use committed fixtures instead.
+        $fixtureTransaction = app()->runningUnitTests() && $connection->transactionLevel() === 1
+            && app()->bound('db.transactions')
+            && app('db.transactions') instanceof \Illuminate\Foundation\Testing\DatabaseTransactionsManager;
+        if ($connection->getDriverName() !== 'pgsql' || ($connection->transactionLevel() !== 0 && ! $fixtureTransaction)) {
+            throw new \LogicException('La comunicación FEL requiere PostgreSQL y una intención confirmada localmente.');
+        }
+
+        $pdo = $connection->getPdo();
+        $key = 'fel-certification:'.$intent->id;
+        $localKey = spl_object_id($pdo).':'.$key;
+        $statement = $pdo->prepare('SELECT pg_try_advisory_lock(hashtextextended(?, 0))::int');
+        if (isset(self::$activeDispatchLocks[$localKey]) || ! $statement->execute([$key]) || (int) $statement->fetchColumn() !== 1) {
+            return $intent->refresh();
+        }
+
+        self::$activeDispatchLocks[$localKey] = true;
+        try {
+            return $operation();
+        } finally {
+            unset(self::$activeDispatchLocks[$localKey]);
+            try {
+                $pdo->prepare('SELECT pg_advisory_unlock(hashtextextended(?, 0))')->execute([$key]);
+            } catch (\PDOException) {
+                // PostgreSQL releases session locks when the connection is lost.
+            }
+        }
+    }
+
+    private function claimForCertification(FiscalDocumentIntent $intent): ?FiscalDocumentIntent
     {
         return DB::transaction(function () use ($intent) {
             $locked = FiscalDocumentIntent::query()->lockForUpdate()->findOrFail($intent->id);
-            if ($locked->status === FiscalDocumentIntent::FINALIZED) {
-                return $locked;
-            }
             if ($locked->status !== FiscalDocumentIntent::PENDING) {
-                return $locked;
+                return null;
             }
+            if (! $locked->certification_send_ready) {
+                $this->markUnknown($locked, 'legacy_dispatch_unverified', 'No existe constancia del envío de esta intención histórica.');
+                return null;
+            }
+
+            $reference = $this->providerInternalReference($locked);
+            $date = data_get($locked->fiscal_payload, 'Header.IssuedDateTime');
+            if (blank($reference) || ! is_string($date) || blank($date)) {
+                $this->requireManualReview($locked, 'Falta la referencia o fecha de emisión. La certificación no se envió.');
+                return null;
+            }
+            $locked->update([
+                'status' => FiscalDocumentIntent::UNKNOWN,
+                'certification_send_ready' => false,
+                'certification_dispatched_at' => now(),
+                'certification_dispatch' => [
+                    'provider' => $locked->provider,
+                    'environment' => $locked->environment,
+                    'reference' => $reference,
+                    'issued_date' => $date,
+                    'issuer' => DigifactNit::clean(data_get($locked->fiscal_payload, 'Seller.TaxID')),
+                    'payload_sha256' => hash('sha256', json_encode($locked->fiscal_payload, JSON_THROW_ON_ERROR)),
+                ],
+                'next_reconciliation_at' => now()->addMinutes(5),
+                'last_reconciliation_result' => ['outcome' => 'dispatch_reserved'],
+            ]);
+
             return $locked;
         });
+    }
+
+    private function assertProviderIdentity(FiscalDocumentIntent $intent): void
+    {
+        $settings = $intent->business?->tenantFelSetting;
+        $issuer = $intent->certification_dispatch['issuer'] ?? DigifactNit::clean(data_get($intent->fiscal_payload, 'Seller.TaxID'));
+        if ($intent->provider !== 'digifact' || ($settings && (
+            $intent->provider !== $settings->provider || $intent->environment !== $settings->environment
+            || ($issuer !== '' && DigifactNit::normalizeIssuerTaxId($issuer) !== DigifactNit::normalizeIssuerTaxId($settings->issuer_tax_id))
+        ))) {
+            throw new FelException('El emisor, proveedor o ambiente actual no coincide con la intención fiscal original.');
+        }
     }
 
     private function providerInternalReference(FiscalDocumentIntent $intent): string
@@ -1593,58 +1667,68 @@ class FiscalDocumentIntentService
         // A provider business rejection includes a structured provider response. All
         // transport/protocol/auth ambiguity remains unknown and is reconciled first.
         if ($exception instanceof FelProviderRejectedException) {
-            $intent->update([
-                'status' => FiscalDocumentIntent::REJECTED,
-                'provider_response' => $exception->responsePayload(),
-                'last_reconciliation_error' => $exception->getMessage(),
-            ]);
-            $this->releaseStockReservations($intent);
-
-            // A commercial sale may legitimately have been accepted with a
-            // provisional receipt while the provider response was still
-            // unknown.  Preserve that commercial evidence and expose the
-            // explicit late rejection for controlled fiscal review; never
-            // auto-reverse or retry it from this path.
-            if ($intent->provisional_accepted_at && $intent->finalized_sale_id) {
-                FelIncident::query()->firstOrCreate([
-                    'business_id' => $intent->business_id,
-                    'sale_id' => $intent->finalized_sale_id,
-                    'internal_reference' => $intent->internal_reference,
-                    'type' => 'provisional_certification_rejected',
-                ], [
-                    'severity' => 'critical',
-                    'status' => 'open',
-                    'message' => 'Digifact rechazó una certificación después de aceptar una constancia provisional; requiere revisión fiscal.',
-                    'metadata' => ['intent_id' => $intent->id, 'reason_code' => 'provider_rejected_after_provisional'],
-                    'created_by' => $intent->provisional_accepted_by,
-                ]);
-            }
-
-            OperationsLog::event('fel.certification.rejected', $intent->business_id, [
-                'branch_id' => $intent->branch_id,
-                'intent_id' => $intent->id,
-                'document_type' => $intent->document_type,
-                'operation_type' => $intent->operation_type,
-                'status' => FiscalDocumentIntent::REJECTED,
-                'reason_code' => 'provider_rejected',
-                'provider' => $intent->provider,
-            ]);
-            return $intent->refresh();
+            return DB::transaction(fn () => $this->recordRejection($intent, $exception));
         }
 
-        return $this->markUnknown($intent, 'certification_ambiguous', $exception->getMessage(), $exception->responsePayload());
+        return $this->markUnknown($intent, 'certification_ambiguous', $exception->getMessage(), $exception->responsePayload(), fromDispatch: true);
     }
 
-    private function markUnknown(FiscalDocumentIntent $intent, string $reason, ?string $error, ?array $snapshot = null): FiscalDocumentIntent
+    private function recordRejection(FiscalDocumentIntent $intent, FelProviderRejectedException $exception): FiscalDocumentIntent
     {
-        return DB::transaction(function () use ($intent, $reason, $error, $snapshot) {
+        $intent = FiscalDocumentIntent::query()->lockForUpdate()->findOrFail($intent->id);
+        if ($intent->status !== FiscalDocumentIntent::UNKNOWN) {
+            return $intent;
+        }
+        $intent->update([
+            'status' => FiscalDocumentIntent::REJECTED,
+            'provider_response' => $exception->responsePayload(),
+            ...($intent->certification_dispatched_at ? ['certification_dispatch_response' => $exception->responsePayload()] : []),
+            'last_reconciliation_error' => $exception->getMessage(),
+        ]);
+        $this->releaseStockReservations($intent);
+
+        // A late rejection preserves a sale that has already been accepted with a provisional receipt.
+        if ($intent->provisional_accepted_at && $intent->finalized_sale_id) {
+            FelIncident::query()->firstOrCreate([
+                'business_id' => $intent->business_id,
+                'sale_id' => $intent->finalized_sale_id,
+                'internal_reference' => $intent->internal_reference,
+                'type' => 'provisional_certification_rejected',
+            ], [
+                'severity' => 'critical',
+                'status' => 'open',
+                'message' => 'Digifact rechazó una certificación después de aceptar una constancia provisional; requiere revisión fiscal.',
+                'metadata' => ['intent_id' => $intent->id, 'reason_code' => 'provider_rejected_after_provisional'],
+                'created_by' => $intent->provisional_accepted_by,
+            ]);
+        }
+
+        OperationsLog::event('fel.certification.rejected', $intent->business_id, [
+            'branch_id' => $intent->branch_id,
+            'intent_id' => $intent->id,
+            'document_type' => $intent->document_type,
+            'operation_type' => $intent->operation_type,
+            'status' => FiscalDocumentIntent::REJECTED,
+            'reason_code' => 'provider_rejected',
+            'provider' => $intent->provider,
+        ]);
+        return $intent->refresh();
+    }
+
+    private function markUnknown(FiscalDocumentIntent $intent, string $reason, ?string $error, ?array $snapshot = null, bool $fromDispatch = false): FiscalDocumentIntent
+    {
+        return DB::transaction(function () use ($intent, $reason, $error, $snapshot, $fromDispatch) {
             $intent = FiscalDocumentIntent::query()->lockForUpdate()->findOrFail($intent->id);
+            if (in_array($intent->status, [FiscalDocumentIntent::CERTIFIED, FiscalDocumentIntent::FINALIZED, FiscalDocumentIntent::REJECTED], true)) {
+                return $intent;
+            }
             $intent->update([
                 'status' => FiscalDocumentIntent::UNKNOWN,
                 'next_reconciliation_at' => $this->nextReconciliationAt($intent, $intent->negative_reconciliation_count),
                 'last_reconciliation_error' => $error,
                 'last_reconciliation_result' => ['outcome' => $reason, 'at' => now()->toIso8601String()],
                 'provider_response' => $snapshot ?: $intent->provider_response,
+                ...($fromDispatch && $snapshot && $intent->certification_dispatched_at ? ['certification_dispatch_response' => $snapshot] : []),
             ]);
 
             OperationsLog::event('fel.certification.unknown', $intent->business_id, [
@@ -1691,15 +1775,18 @@ class FiscalDocumentIntentService
     {
         return DB::transaction(function () use ($intent, $result) {
             $intent = FiscalDocumentIntent::query()->lockForUpdate()->findOrFail($intent->id);
-            $count = $intent->negative_reconciliation_count + 1;
+            if (! in_array($intent->status, [FiscalDocumentIntent::UNKNOWN, FiscalDocumentIntent::RETRYABLE], true)) {
+                return $intent;
+            }
+            $count = min(3, $intent->negative_reconciliation_count + 1);
             $next = $this->nextReconciliationAt($intent, $count);
             $intent->update([
-                'status' => $count >= 3 ? FiscalDocumentIntent::RETRYABLE : FiscalDocumentIntent::UNKNOWN,
+                'status' => FiscalDocumentIntent::UNKNOWN,
                 'negative_reconciliation_count' => $count,
                 'last_reconciliation_at' => now(),
                 'next_reconciliation_at' => $next,
-                'last_reconciliation_result' => ['outcome' => 'not_found', 'response' => $result],
-                'last_reconciliation_error' => null,
+                'last_reconciliation_result' => ['outcome' => $count >= 3 ? 'manual_review_required' : 'not_found', 'response' => $result],
+                'last_reconciliation_error' => $count >= 3 ? 'La ausencia por referencia no autoriza reenviar. Se requiere revisión fiscal.' : null,
             ]);
 
             OperationsLog::event('fel.reconciliation.not_found', $intent->business_id, [
@@ -1707,13 +1794,26 @@ class FiscalDocumentIntentService
                 'intent_id' => $intent->id,
                 'document_type' => $intent->document_type,
                 'operation_type' => $intent->operation_type,
-                'status' => $count >= 3 ? FiscalDocumentIntent::RETRYABLE : FiscalDocumentIntent::UNKNOWN,
+                'status' => FiscalDocumentIntent::UNKNOWN,
                 'attempt' => $count,
                 'reason_code' => 'provider_not_found',
             ]);
 
             return $intent->refresh();
         });
+    }
+
+    private function requireManualReview(FiscalDocumentIntent $intent, string $reason): FiscalDocumentIntent
+    {
+        $intent->update([
+            'status' => FiscalDocumentIntent::UNKNOWN,
+            'certification_send_ready' => false,
+            'next_reconciliation_at' => null,
+            'last_reconciliation_result' => ['outcome' => 'manual_review_required'],
+            'last_reconciliation_error' => $reason,
+        ]);
+
+        return $intent->refresh();
     }
 
     private function nextReconciliationAt(FiscalDocumentIntent $intent, int $negativeCount): ?Carbon

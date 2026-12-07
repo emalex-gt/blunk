@@ -69,6 +69,9 @@ class FelIncidentController extends Controller
                 'provider' => $intent->provider,
                 'environment' => $intent->environment,
                 'status' => $intent->status,
+                'certification_dispatched_at' => $this->serializeTimestamp($intent->certification_dispatched_at),
+                'can_reconcile' => in_array($intent->status, [FiscalDocumentIntent::UNKNOWN, FiscalDocumentIntent::RETRYABLE], true)
+                    || ($intent->status === FiscalDocumentIntent::PENDING && ! $intent->certification_send_ready),
                 'negative_reconciliation_count' => $intent->negative_reconciliation_count,
                 'last_reconciliation_at' => $this->serializeTimestamp($intent->last_reconciliation_at),
                 'next_reconciliation_at' => $this->serializeTimestamp($intent->next_reconciliation_at),
@@ -334,7 +337,8 @@ class FelIncidentController extends Controller
 
         if ($intent->status === FiscalDocumentIntent::UNKNOWN) {
             $message = match ($outcome) {
-                'not_found' => "Digifact confirmó que no existe un DTE para la referencia consultada. Negativas válidas: {$intent->negative_reconciliation_count} de 3; la intención sigue en verificación.",
+                'not_found' => 'Digifact aún no devuelve un DTE para la referencia original. La intención sigue en verificación.',
+                'manual_review_required' => 'Digifact aún no devuelve un DTE. La intención requiere revisión fiscal manual antes de autorizar cualquier nueva emisión.',
                 'reconciliation_unavailable' => 'La consulta a Digifact no está disponible o no devolvió una respuesta inequívoca. La intención sigue en verificación y no se reemitió.',
                 default => 'La intención FEL sigue en verificación. No se reemitió ningún documento.',
             };
@@ -343,7 +347,7 @@ class FelIncidentController extends Controller
         }
 
         if ($intent->status === FiscalDocumentIntent::RETRYABLE) {
-            return back()->with('warning', 'Digifact confirmó tres ausencias válidas. La intención queda disponible únicamente para un reintento controlado de Super Admin.');
+            return back()->with('warning', 'La intención histórica requiere conciliación con la referencia original.');
         }
 
         if ($intent->status === FiscalDocumentIntent::FINALIZED) {
@@ -365,7 +369,7 @@ class FelIncidentController extends Controller
             return back()->withErrors(['reconciliation' => $exception->getMessage()]);
         }
 
-        return back()->with('success', "Reintento controlado finalizó en estado {$intent->status}.");
+        return back()->with('warning', "La conciliación de la referencia original terminó en estado {$intent->status}.");
     }
 
     public function finalizeIntent(FiscalDocumentIntent $intent, FiscalDocumentIntentService $service): RedirectResponse

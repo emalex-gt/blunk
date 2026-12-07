@@ -986,7 +986,8 @@ class RouteDeliveryBatchTest extends TestCase
         $this->assertSame(1, \App\Models\SalePayment::query()->where('sale_id', $sale->id)->count());
         $this->assertSame($cashBefore, CashMovement::query()->where('business_id', $business->id)->count());
         $this->assertSame($stockBefore, (float) ProductBranchStock::query()->where('product_id', $product->id)->value('stock'));
-        $this->assertSame(0, StockReservation::query()->where('source_id', $preSale->id)->where('status', 'active')->count());
+        $this->assertSame(0, StockReservation::query()->where('business_id', $business->id)->where('source_type', 'pre_sale')
+            ->where('source_id', $preSale->id)->where('status', 'active')->count());
     }
 
     public function test_automatic_fel_job_marks_failed_without_repeating_receipt_effects(): void
@@ -1001,7 +1002,7 @@ class RouteDeliveryBatchTest extends TestCase
         $cashBefore = CashMovement::query()->where('business_id', $business->id)->count();
 
         $digifact = Mockery::mock(DigifactInvoiceService::class);
-        $digifact->shouldReceive('buildIntentPayload')->once()->andReturn(['Header' => []]);
+        $digifact->shouldReceive('buildIntentPayload')->once()->andReturn(['Header' => ['IssuedDateTime' => '2026-10-30T15:33:25-06:00']]);
         $digifact->shouldReceive('certifyIntent')->once()->andThrow(new FelException('Digifact rechazó la solicitud.'));
         $this->app->instance(DigifactInvoiceService::class, $digifact);
 
@@ -1027,7 +1028,7 @@ class RouteDeliveryBatchTest extends TestCase
         $sale = $preSale->refresh()->convertedSale()->firstOrFail();
 
         $digifact = Mockery::mock(DigifactInvoiceService::class);
-        $digifact->shouldReceive('buildIntentPayload')->once()->andReturn(['Header' => []]);
+        $digifact->shouldReceive('buildIntentPayload')->once()->andReturn(['Header' => ['IssuedDateTime' => '2026-10-30T15:33:25-06:00']]);
         $digifact->shouldReceive('certifyIntent')->once()->andThrow(new FelException('Tiempo de espera agotado.'));
         $this->app->instance(DigifactInvoiceService::class, $digifact);
 
@@ -1295,7 +1296,7 @@ class RouteDeliveryBatchTest extends TestCase
     private function mockRouteIntentCertification(string $uuid): void
     {
         $digifact = Mockery::mock(DigifactInvoiceService::class);
-        $digifact->shouldReceive('buildIntentPayload')->once()->andReturn(['Header' => []]);
+        $digifact->shouldReceive('buildIntentPayload')->once()->andReturn(['Header' => ['IssuedDateTime' => '2026-10-30T15:33:25-06:00']]);
         $digifact->shouldReceive('certifyIntent')->once()->andReturn([
             'request_payload' => [],
             'response_payload' => ['RESPONSE' => [['UUID' => $uuid, 'Serie' => 'A', 'Numero' => '1']]],

@@ -96,6 +96,7 @@ class OperationDraftController extends Controller
                     'fiscal_intent_id' => $intent->id,
                     'can_accept_provisional' => $intent->status === FiscalDocumentIntent::UNKNOWN
                         && $intent->operation_type === 'sale'
+                        && data_get($intent->last_reconciliation_result, 'outcome') !== 'dispatch_reserved'
                         && ! $intent->provisional_accepted_at
                         && ! $intent->finalized_sale_id
                         && Permissions::userHas($request->user(), Permissions::POS_SELL),

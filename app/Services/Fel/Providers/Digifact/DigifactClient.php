@@ -488,11 +488,11 @@ class DigifactClient
             'format' => $format,
         ]);
 
-        return $this->postAuthenticatedWithRetry($this->endpoint('certify_invoice'), $payload, [
+        return $this->postCertification($this->endpoint('certify_invoice'), $payload, [
             'TAXID' => $this->issuerTaxId(),
             'USERNAME' => $this->settings->username,
             'FORMAT' => $format,
-        ], (int) config('digifact.certification_timeout', 20), 'certification_ms');
+        ], (int) config('digifact.certification_timeout', 20));
     }
 
     public function findDocumentByInternalReference(
@@ -751,22 +751,19 @@ class DigifactClient
         ];
     }
 
-    private function postAuthenticatedWithRetry(string $endpoint, array $payload, array $query, int $timeout = 20, string $durationKey = 'request_ms'): array
+    private function postCertification(string $endpoint, array $payload, array $query, int $timeout): array
     {
         $started = microtime(true);
         $url = $this->buildUrl($endpoint);
-        $requestCount = 1;
         $response = $this->authorizedRequest($timeout)->post($url.'?'.http_build_query($query), $payload);
 
         if ($response->status() === 401) {
             $this->settings->forceFill(['token' => null, 'token_expires_at' => null])->save();
-            $requestCount++;
-            $response = $this->authorizedRequest($timeout)->post($url.'?'.http_build_query($query), $payload);
         }
 
-        $requestMs = $this->recordTiming($durationKey, $started);
-        $this->timings[str_replace('_ms', '_http_status', $durationKey)] = $response->status();
-        $this->timings[str_replace('_ms', '_http_request_count', $durationKey)] = $requestCount;
+        $requestMs = $this->recordTiming('certification_ms', $started);
+        $this->timings['certification_http_status'] = $response->status();
+        $this->timings['certification_http_request_count'] = 1;
 
         Log::info('Digifact response received', [
             'business_id' => $this->business->id,
@@ -777,14 +774,15 @@ class DigifactClient
             'http_status' => $response->status(),
             'format_requested' => $query['FORMAT'] ?? null,
             'token_source' => $this->lastTokenSource(),
-            $durationKey => $requestMs,
+            'certification_ms' => $requestMs,
             'parsed_json' => $this->safeLogPayload($this->decodedResponse($response, false)),
         ]);
 
         if (! $response->successful()) {
             $payload = $this->decodedResponse($response, false);
 
-            if (is_array($payload) && $this->hasExplicitCertificationRejection($payload)) {
+            if ($response->clientError() && ! in_array($response->status(), [401, 403, 408, 429], true)
+                && is_array($payload) && $this->hasExplicitCertificationRejection($payload)) {
                 throw new FelProviderRejectedException(
                     $this->readableErrorFromArray($payload) ?: 'Digifact rechazo la solicitud.',
                     responsePayload: $payload,
@@ -804,10 +802,10 @@ class DigifactClient
         }
 
         if (! self::isSuccessfulBusinessResponse($data)) {
-            throw new FelProviderRejectedException(
-                $this->readableErrorFromArray($data) ?: 'Digifact rechazo la solicitud.',
-                responsePayload: $data,
-            );
+            $message = $this->readableErrorFromArray($data) ?: 'Digifact no confirmó el resultado de la certificación.';
+            throw $this->hasExplicitCertificationRejection($data)
+                ? new FelProviderRejectedException($message, responsePayload: $data)
+                : new FelException($message, responsePayload: $data);
         }
 
         return $data;

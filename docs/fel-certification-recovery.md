@@ -1,0 +1,7 @@
+# Recuperación de certificación FEL
+
+Las nuevas intenciones nacen en `pending` con autorización para su primer envío. Antes del POST, PostgreSQL guarda la referencia del proveedor, la fecha de emisión, el emisor, el ambiente y la huella del payload. En esa misma transacción se consume la autorización y la intención queda en `unknown`. Un bloqueo de sesión coordina envío y consulta sin mantener una transacción abierta durante el acceso a Digifact.
+
+El comando `fel:reconcile-unknown-intents` y la consulta desde Super Admin usan `SHARED_GETDTEINFO_BY_INTERNALID` con la referencia y fecha originales. Un DTE verificado se finaliza localmente con la intención original, incluso si se perdió la respuesta del POST. Las intenciones históricas `pending` sin constancia de envío y `retryable` se consultan bajo las mismas reglas.
+
+Una consulta vacía informa lo observable en ese momento. Tras tres consultas negativas se detiene la consulta programada y queda disponible la consulta manual. Si faltan datos originales, el proveedor devuelve evidencia contradictoria o la ausencia persiste, revisar el expediente con Digifact usando el emisor, ambiente, referencia y fecha originales. La integración disponible carece de una respuesta que acredite que el intento anterior terminó sin certificación e impida una confirmación tardía. La pantalla y la antigua ruta de reintento sólo permiten conciliar. Un rechazo explícito queda registrado y preserva su respuesta.

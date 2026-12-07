@@ -37,9 +37,12 @@ Artisan::command('inspire', function () {
 Artisan::command('fel:reconcile-unknown-intents {--limit=100}', function (FiscalDocumentIntentService $service) {
     $processed = 0;
     FiscalDocumentIntent::query()
-        ->where('status', FiscalDocumentIntent::UNKNOWN)
-        ->whereNotNull('next_reconciliation_at')
-        ->where('next_reconciliation_at', '<=', now())
+        ->where(fn ($query) => $query
+            ->where(fn ($due) => $due->where('status', FiscalDocumentIntent::UNKNOWN)
+                ->where('next_reconciliation_at', '<=', now()))
+            ->orWhere('status', FiscalDocumentIntent::RETRYABLE)
+            ->orWhere(fn ($historical) => $historical->where('status', FiscalDocumentIntent::PENDING)
+                ->where('certification_send_ready', false)->where('created_at', '<=', now()->subMinutes(5))))
         ->orderBy('next_reconciliation_at')
         ->limit((int) $this->option('limit'))
         ->get()

@@ -370,7 +370,7 @@ export default function Show({ sale, canCancel, contingencyOffer, paymentConfirm
                                     onClick={retryFelCertification}
                                     className="mt-3 rounded-xl bg-orange-600 px-4 py-2 text-sm font-semibold text-white shadow-sm transition hover:bg-orange-700 disabled:cursor-not-allowed disabled:opacity-60"
                                 >
-                                    {retryForm.processing ? 'Reintentando...' : 'Reintentar certificación'}
+                                    {retryForm.processing ? 'Consultando...' : 'Consultar certificación'}
                                 </button>
                             </div>
                         )}

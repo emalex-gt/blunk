@@ -29,6 +29,12 @@ class DigifactInvoiceService
 
     public function certifySale(Sale $sale, array $requestTimings = []): ElectronicDocument
     {
+        $sale->loadMissing('electronicDocument');
+        if ($sale->fel_uuid || $sale->electronicDocument?->uuid || $sale->electronicDocument?->request_payload
+            || $this->hasCertificationIntent($sale) || FelCertificationAttempt::query()->where('sale_id', $sale->id)
+            ->whereNotNull('request_payload')->exists()) {
+            throw new FelException('La venta ya tiene un intento registrado. Consulta su referencia fiscal antes de cualquier reemisión.');
+        }
         $felStarted = microtime(true);
         $sale->loadMissing(['business', 'customer', 'items.product', 'payments', 'electronicDocument']);
         $business = $sale->business ?: Business::query()->find($sale->business_id);
@@ -64,19 +70,6 @@ class DigifactInvoiceService
         }
 
         $document->update($documentUpdate);
-
-        if (FelCertificationAttempt::query()
-            ->where('sale_id', $sale->id)
-            ->whereNotNull('request_payload')
-            ->whereIn('status', ['pending', 'certified'])
-            ->exists()
-        ) {
-            Log::warning('Duplicate FEL certification request candidate detected', [
-                'business_id' => $sale->business_id,
-                'sale_id' => $sale->id,
-                'internal_reference' => $internalReference,
-            ]);
-        }
 
         $attempt = $this->createAttempt($sale, $document, $settings, $internalReference, $issuedAt, $payload);
 
@@ -328,6 +321,9 @@ class DigifactInvoiceService
         }
 
         $this->validateInvoicePayload($payload, $settings);
+        if (! $intent->certification_dispatched_at || $intent->provider !== $settings->provider || $intent->environment !== $settings->environment) {
+            throw new FelException('Falta el intento persistido o cambió el proveedor o ambiente fiscal.');
+        }
 
         if (
             app()->environment(['local', 'testing'])
@@ -391,22 +387,23 @@ class DigifactInvoiceService
 
     public function retryCertification(Sale $sale): ElectronicDocument
     {
+        if ($this->hasCertificationIntent($sale)) {
+            throw new FelException('Reconcilia la certificación desde su intención fiscal.');
+        }
         $sale->loadMissing(['business', 'customer', 'items.product', 'payments', 'electronicDocument']);
         $business = $sale->business ?: Business::query()->find($sale->business_id);
         $settings = $this->settings($business);
-        $document = $sale->electronicDocument ?: $this->createPendingDocument($sale, $settings);
-        $internalReference = $sale->fel_internal_reference
-            ?: $document->internal_reference
-            ?: $this->payloadBuilder->internalReference($sale);
-        $issuedAt = $sale->fel_issued_at ?: $document->issued_at ?: $sale->created_at;
-
-        if ($sale->fel_internal_reference !== $internalReference) {
-            $sale->forceFill(['fel_internal_reference' => $internalReference])->save();
+        $document = $sale->electronicDocument;
+        $internalReference = data_get($document?->request_payload, 'AdditionalDocumentInfo.AdditionalInfo.0.Code')
+            ?: $document?->internal_reference ?: $sale->fel_internal_reference;
+        $issuedAt = data_get($document?->request_payload, 'Header.IssuedDateTime') ?: $document?->issued_at ?: $sale->fel_issued_at;
+        $issuer = data_get($document?->request_payload, 'Seller.TaxID');
+        if (blank($internalReference) || blank($issuedAt)
+            || ($document && ($document->environment !== $settings->environment || $document->provider !== $settings->provider))
+            || ($issuer && DigifactNit::normalizeIssuerTaxId($issuer) !== DigifactNit::normalizeIssuerTaxId($settings->issuer_tax_id))) {
+            throw new FelException('La referencia, fecha, emisor o ambiente original requiere revisión fiscal.');
         }
-
-        if ($document->internal_reference !== $internalReference) {
-            $document->forceFill(['internal_reference' => $internalReference])->save();
-        }
+        $document ??= $this->createPendingDocument($sale, $settings);
 
         $attempt = FelCertificationAttempt::query()->create([
             'business_id' => $sale->business_id,
@@ -421,16 +418,20 @@ class DigifactInvoiceService
             'created_by' => auth()->id() ?: $sale->created_by,
         ]);
 
-        $this->createIncident($sale, $internalReference, 'Se inició un reintento de certificación FEL.', [
+        $this->createIncident($sale, $internalReference, 'Se inició una consulta de certificación FEL.', [
             'attempt_id' => $attempt->id,
             'previous_status' => $sale->certification_status ?: $document->status,
         ]);
 
         try {
-            $response = DigifactClient::forBusiness($business)
-                ->findDocumentByInternalReference($settings, $internalReference, $issuedAt ?: now('America/Guatemala'));
+            $lookup = app(DigifactReconciliationService::class)->findByInternalReference($business, $internalReference, $issuedAt);
+            $response = $lookup['raw'];
 
             if ($response !== []) {
+                $knownUuid = $document->uuid ?: $sale->fel_uuid;
+                if ($knownUuid && strcasecmp((string) $knownUuid, (string) ($lookup['authNumber'] ?? '')) !== 0) {
+                    throw new FelException('La autorización consultada difiere de la evidencia fiscal de la venta.');
+                }
                 $sanitized = $this->sanitizeProviderResponse($response);
                 $document = $this->applyCertifiedResponse(
                     $sale,
@@ -458,12 +459,12 @@ class DigifactInvoiceService
                 'finished_at' => now(),
             ]);
 
-            $this->createIncident($sale, $internalReference, 'No se pudo conciliar la certificacion FEL antes del reintento.', [
+            $this->createIncident($sale, $internalReference, 'No se pudo consultar la certificación FEL por referencia.', [
                 'attempt_id' => $attempt->id,
                 'error' => $exception->getMessage(),
             ]);
 
-            throw new FelException('No se pudo confirmar la certificacion. Puedes reintentar.', previous: $exception);
+            throw new FelException('La certificación sigue en verificación. Puedes repetir la consulta.', previous: $exception);
         } catch (FelException $exception) {
             $attempt->update([
                 'status' => 'failed',
@@ -474,7 +475,16 @@ class DigifactInvoiceService
             throw $exception;
         }
 
-        return $this->certifySale($sale->refresh());
+        $message = 'La consulta de la referencia no confirma que se pueda volver a emitir. Se requiere revisión fiscal.';
+        $attempt->update(['status' => 'unknown', 'error_message' => $message, 'finished_at' => now()]);
+        $this->createIncident($sale, $internalReference, $message, ['attempt_id' => $attempt->id]);
+        throw new FelException($message);
+    }
+
+    private function hasCertificationIntent(Sale $sale): bool
+    {
+        return FiscalDocumentIntent::query()->where('business_id', $sale->business_id)
+            ->where('finalized_sale_id', $sale->id)->where('document_type', 'invoice')->exists();
     }
 
     public function applyReconciledResponse(Sale $sale, array $response, Carbon|string|null $issuedAt = null): ElectronicDocument
