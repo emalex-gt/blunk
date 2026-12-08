@@ -62,9 +62,7 @@
 <main class="document-page">
     <header class="document-header">
         <div class="document-brand">
-            @if (! empty($company['logo_url']))
-                <img src="{{ $company['logo_url'] }}" alt="Logo" class="logo">
-            @endif
+            @include('print.partials.company-logo')
             <div class="document-company">
                 <h1>{{ $company['name'] ?? $business?->name ?? 'Empresa' }}</h1>
                 @if (! empty($company['address']))

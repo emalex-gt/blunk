@@ -47,9 +47,11 @@ class SaleDuplicateIdempotencyTest extends TestCase
 
     protected function tearDown(): void
     {
-        Mockery::close();
-
-        parent::tearDown();
+        try {
+            Mockery::close();
+        } finally {
+            parent::tearDown();
+        }
     }
 
     public function test_first_sale_request_with_idempotency_key_creates_sale(): void
@@ -704,40 +706,77 @@ class SaleDuplicateIdempotencyTest extends TestCase
 
     public function test_fel_invoice_uses_the_active_branch_location_for_a_customer_without_one(): void
     {
+        \Illuminate\Support\Facades\Http::fake([]);
+        \Illuminate\Support\Facades\Http::preventStrayRequests();
+
         [$business, $user] = $this->tenant();
         $this->enableFelInvoices($business);
+
         BranchInventory::defaultBranchForBusiness($business)->update([
             'department' => 'Guatemala',
-            'municipality' => 'Mixco',
+            'municipality' => 'Guatemala',
+            'fel_establishment_code' => '1',
+            'fel_establishment_name' => 'Casa Matriz',
+            'fel_address' => 'Direccion fiscal de prueba',
+            'fel_postal_code' => '01057',
+            'fel_department' => 'Guatemala',
+            'fel_municipality' => 'Mixco',
+            'fel_country' => 'GT',
         ]);
+
         $product = $this->product($business, stock: 5, salePrice: 100);
         $this->openCashRegister($business, $user);
 
-        $invoice = Mockery::mock(DigifactInvoiceService::class);
-        $invoice->shouldReceive('buildIntentPayload')->once()->withArgs(function (Sale $sale): bool {
-            $this->assertSame('Guatemala', $sale->customer_department);
-            $this->assertSame('Mixco', $sale->customer_municipality);
+        $realInvoice = app(DigifactInvoiceService::class);
 
-            return true;
-        })->andReturn([
-            'Header' => ['IssuedDateTime' => now('America/Guatemala')->format('Y-m-d\\TH:i:sP')],
-        ]);
-        $invoice->shouldReceive('certifyIntent')->once()->andThrow(new FelException('Resultado fiscal incierto.'));
+        $invoice = Mockery::mock(DigifactInvoiceService::class);
+        $invoice->shouldReceive('buildIntentPayload')
+            ->once()
+            ->andReturnUsing(
+                fn (Sale $sale, ...$args) => $realInvoice->buildIntentPayload($sale, ...$args)
+            );
+
+        $invoice->shouldReceive('certifyIntent')
+            ->once()
+            ->andThrow(new FelException('Resultado fiscal incierto.'));
+
         $this->app->instance(DigifactInvoiceService::class, $invoice);
 
         $this->actingAs($user)
+            ->from(route('sales.create'))
             ->post(route('sales.store'), $this->salePayload($product, 'fel-branch-location-fallback', 'invoice', [
                 'name' => 'Consumidor Final',
                 'doc_type' => 'CF',
                 'doc_number' => 'CF',
                 'consumidor_final' => true,
             ]))
+            ->assertRedirect()
             ->assertSessionHasNoErrors();
 
-        $intent = FiscalDocumentIntent::query()->where('business_id', $business->id)->sole();
+        $intent = FiscalDocumentIntent::query()
+            ->where('business_id', $business->id)
+            ->sole();
 
-        $this->assertSame('Guatemala', data_get($intent->operation_payload, 'sale.customer_department'));
-        $this->assertSame('Mixco', data_get($intent->operation_payload, 'sale.customer_municipality'));
+        $snapshot = $intent->operation_payload['sale'];
+
+        $this->assertArrayHasKey('customer_department', $snapshot);
+        $this->assertArrayHasKey('customer_municipality', $snapshot);
+        $this->assertNull($snapshot['customer_department']);
+        $this->assertNull($snapshot['customer_municipality']);
+
+        $this->assertSame('CF', data_get($intent->fiscal_payload, 'Buyer.TaxID'));
+        $this->assertSame('Guatemala', data_get($intent->fiscal_payload, 'Buyer.AddressInfo.State'));
+        $this->assertSame('Mixco', data_get($intent->fiscal_payload, 'Buyer.AddressInfo.District'));
+        $this->assertNotEmpty(data_get($intent->fiscal_payload, 'Buyer.AddressInfo.City'));
+
+        $customer = Customer::query()
+            ->where('business_id', $business->id)
+            ->sole();
+
+        $this->assertNull($customer->department);
+        $this->assertNull($customer->municipality);
+
+        \Illuminate\Support\Facades\Http::assertNothingSent();
     }
 
     public function test_personalized_final_consumer_never_mutates_the_selected_generic_customer(): void
@@ -955,13 +994,15 @@ class SaleDuplicateIdempotencyTest extends TestCase
             'items' => collect($data['items'] ?? [])
                 ->map(fn (array $item) => [
                     'product_id' => (int) ($item['product_id'] ?? 0),
-                    'quantity' => (int) ($item['quantity'] ?? 0),
+                    'quantity' => \App\Support\Inventory\ProductQuantityPolicy::canonicalForIdempotency($item['quantity'] ?? 0),
                     'price_type_id' => $item['price_type_id'] ?? null,
                     'unit_price' => isset($item['unit_price']) ? round((float) $item['unit_price'], 4) : null,
                     'price_source' => $item['price_source'] ?? null,
                     'manual_price' => (bool) ($item['manual_price'] ?? false),
                     'quotation_item_id' => $item['quotation_item_id'] ?? null,
                     'credit_line_id' => $item['credit_line_id'] ?? null,
+                    'line_discount_amount' => isset($item['line_discount_amount']) ? round((float) $item['line_discount_amount'], 2) : null,
+                    'line_discount_reason' => $item['line_discount_reason'] ?? null,
                 ])
                 ->sortBy(fn (array $item) => implode('|', [
                     $item['product_id'],
@@ -970,6 +1011,8 @@ class SaleDuplicateIdempotencyTest extends TestCase
                     $item['price_type_id'] ?? '',
                     $item['unit_price'] ?? '',
                     $item['quantity'],
+                    $item['line_discount_amount'] ?? '',
+                    $item['line_discount_reason'] ?? '',
                 ]))
                 ->values()
                 ->all(),
@@ -1002,7 +1045,7 @@ class SaleDuplicateIdempotencyTest extends TestCase
             'provider' => 'digifact',
             'environment' => 'test',
             'enabled' => true,
-            'issuer_tax_id' => '1234567',
+            'issuer_tax_id' => '1234567', 'issuer_name' => 'Razón Social de Prueba, S.A.',
             'username' => 'TESTUSER',
             'password' => 'secret',
             'test_base_url' => 'https://testnucgt.digifact.com/api',

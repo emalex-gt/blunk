@@ -661,7 +661,7 @@ class DigifactInternalReferenceContractTest extends TestCase
             'provider' => 'digifact',
             'environment' => 'test',
             'enabled' => true,
-            'issuer_tax_id' => '5888492',
+            'issuer_tax_id' => '5888492', 'issuer_name' => 'Razón Social de Prueba, S.A.',
             'username' => 'TESTUSER',
             'password' => 'test-password',
             'token' => 'cached-token',

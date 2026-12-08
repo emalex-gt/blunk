@@ -9,6 +9,7 @@ use App\Models\RouteFelCorrectionPlan;
 use App\Models\User;
 use App\Services\Fel\Providers\Digifact\DigifactCancellationResponse;
 use App\Services\Fel\Providers\Digifact\DigifactInvoiceService;
+use App\Services\Fel\Providers\Digifact\DigifactNucJsonBuilder;
 use App\Support\CashRegister;
 use App\Support\Permissions;
 use Carbon\CarbonImmutable;
@@ -629,20 +630,38 @@ class FelCancellationRequestService
 
     private function buildPayload(FelCancellationRequest $request, ElectronicDocument $document, bool $recovery): array
     {
-        $payload = $this->invoiceService->buildCancellationPayload($document, $request->reason);
-        if ($recovery) {
-            $identity = $this->frozenIdentity($request);
-            foreach (['Taxid', 'Autorizacion', 'IdReceptor', 'FechaEmisionDocumentoAnular'] as $field) {
-                $matches = in_array($field, ['Taxid', 'IdReceptor'], true)
-                    ? $this->taxId($payload[$field]) === $this->taxId($identity[$field])
-                    : strcasecmp($payload[$field], $identity[$field]) === 0;
-                if (! $matches) {
-                    throw new FelException('La identidad del DTE cambió desde el intento original.');
-                }
-            }
+        if (! $request->request_payload && ! $recovery) {
+            return $this->invoiceService->buildCancellationPayload($document, $request->reason);
         }
 
-        return $payload;
+        $identity = $this->frozenIdentity($request);
+        $evidence = FelPrintIdentity::forDocument($document, $request->uuid);
+        if (! in_array($evidence['xml_status'] ?? null, ['unavailable', 'matched'], true)
+            || ($evidence['issue_date_status'] ?? null) === 'invalid') {
+            throw new FelException('La evidencia fiscal del DTE requiere reconciliación antes del envío.');
+        }
+        foreach (['Taxid' => 'nit', 'IdReceptor' => 'receiver'] as $field => $key) {
+            if (filled($evidence[$key] ?? null) && $this->taxId((string) $evidence[$key]) !== $this->taxId($identity[$field])) {
+                throw new FelException('La identidad del DTE cambió desde el intento original.');
+            }
+        }
+        $issuanceEvidence = $evidence['issued_at'] ?? null;
+        if (filled($issuanceEvidence)) {
+            $issued = FelPrintIdentity::parseIssueDate($issuanceEvidence)?->setTimezone('America/Guatemala')->format('Y-m-d\TH:i:s');
+            if ($issued !== $identity['FechaEmisionDocumentoAnular']) {
+                throw new FelException('La fecha fiscal del DTE cambió desde el intento original.');
+            }
+        }
+        $settings = $document->business?->tenantFelSetting;
+        DigifactNucJsonBuilder::assertCancellationIssuer($identity['Taxid'], $settings?->issuer_tax_id);
+        if (! filled($settings?->username)) {
+            throw new FelException('Falta el usuario de autenticación fiscal.');
+        }
+
+        return [
+            ...($request->request_payload ?? ($identity + ['MotivoAnulacion' => $request->reason])),
+            'Username' => $settings->username,
+        ];
     }
 
     private function send(FelCancellationRequest $request, FelCancellationEvent $attempt, PDO $pdo): FelCancellationRequest

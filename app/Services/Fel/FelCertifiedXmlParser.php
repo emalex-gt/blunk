@@ -4,6 +4,55 @@ namespace App\Services\Fel;
 
 class FelCertifiedXmlParser
 {
+    public function parseIdentity(string $xml): array
+    {
+        $document = simplexml_load_string($xml, options: LIBXML_NONET | LIBXML_NOERROR | LIBXML_NOWARNING);
+        if (! $document) {
+            return [];
+        }
+
+        $dte = $document->xpath('//*[local-name()="DTE"]/*[local-name()="DatosDTE"]') ?: [];
+        if (count($dte) !== 1) {
+            return [];
+        }
+        $certification = $dte[0]->xpath('./*[local-name()="Certificacion"]') ?: [];
+        $issuance = $dte[0]->xpath('./*[local-name()="DatosEmision"]') ?: [];
+        if (count($certification) !== 1 || count($issuance) !== 1) {
+            return [];
+        }
+        $read = static function ($node, string $name): ?string {
+            $child = ($node->xpath('./*[local-name()="'.$name.'"]') ?: [])[0] ?? null;
+
+            return $child === null ? null : trim((string) $child);
+        };
+        $attribute = static fn ($node, string $name): ?string => isset($node[$name]) ? (string) $node[$name] : null;
+        $issuer = ($issuance[0]->xpath('./*[local-name()="Emisor"]') ?: [])[0] ?? null;
+        if (! $issuer) {
+            return [];
+        }
+        $address = ($issuer->xpath('./*[local-name()="DireccionEmisor"]') ?: [])[0] ?? null;
+        $receiver = ($issuance[0]->xpath('./*[local-name()="Receptor"]') ?: [])[0] ?? null;
+        $general = ($issuance[0]->xpath('./*[local-name()="DatosGenerales"]') ?: [])[0] ?? null;
+        $total = ($issuance[0]->xpath('./*[local-name()="Totales"]/*[local-name()="GranTotal"]') ?: [])[0] ?? null;
+        $phraseNodes = ($issuance[0]->xpath('./*[local-name()="Frases"]') ?: [])[0] ?? null;
+        $phrases = $phraseNodes === null ? null : array_map(fn ($phrase) => ['phrase_type' => (string) $phrase['TipoFrase'], 'scenario_code' => (string) $phrase['CodigoEscenario'],
+            'resolution_number' => (string) $phrase['NumeroResolucion'], 'resolution_date' => (string) $phrase['FechaResolucion']],
+            $issuance[0]->xpath('./*[local-name()="Frases"]/*[local-name()="Frase"]') ?: []);
+
+        return [
+            'xml_authorization' => $read($certification[0], 'NumeroAutorizacion'),
+            'nit' => $attribute($issuer, 'NITEmisor'), 'issuer_name' => $attribute($issuer, 'NombreEmisor'),
+            'trade_name' => $attribute($issuer, 'NombreComercial'), 'code' => $attribute($issuer, 'CodigoEstablecimiento'),
+            'address' => $address ? $read($address, 'Direccion') : null, 'postal_code' => $address ? $read($address, 'CodigoPostal') : null,
+            'municipality' => $address ? $read($address, 'Municipio') : null, 'department' => $address ? $read($address, 'Departamento') : null,
+            'country' => $address ? $read($address, 'Pais') : null, 'phrases' => $phrases,
+            'certifier_name' => $read($certification[0], 'NombreCertificador'), 'certifier_nit' => $read($certification[0], 'NITCertificador'),
+            'receiver' => $attribute($receiver, 'IDReceptor'), 'document_type' => $attribute($general, 'Tipo'),
+            'issued_at' => $attribute($general, 'FechaHoraEmision'),
+            'total' => $total === null ? null : trim((string) $total),
+        ];
+    }
+
     /**
      * @return array{uuid?: string, series?: string, number?: string, certification_date?: string}
      */

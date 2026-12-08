@@ -15,6 +15,7 @@ class TenantFelSetting extends Model
         'enabled',
         'cancel_contingency_enabled',
         'issuer_tax_id',
+        'issuer_name',
         'username',
         'password',
         'token',
@@ -69,6 +70,16 @@ class TenantFelSetting extends Model
         return $this->environment === 'production'
             ? $this->production_base_url
             : $this->test_base_url;
+    }
+
+    public function requireIssuerName(): string
+    {
+        $name = trim((string) $this->issuer_name);
+        if ($name === '') {
+            throw new \App\Services\Fel\FelException('Configura la razón social del emisor antes de certificar una nueva factura FEL.');
+        }
+
+        return $name;
     }
 
     public function missingConfigurationFields(): array

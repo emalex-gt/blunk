@@ -134,6 +134,8 @@ class DigifactCancellationContractTest extends TestCase
             'issued_at' => '2026-10-01 15:30:00',
             'request_payload' => [
                 'Header' => ['IssuedDateTime' => '2026-10-01T09:30:00-06:00'],
+                'Seller' => ['TaxID' => '5888492'],
+                'Buyer' => ['TaxID' => 'CF'],
             ],
         ]);
 
@@ -415,7 +417,7 @@ class DigifactCancellationContractTest extends TestCase
     public function test_contingency_reverses_commerce_and_promotes_one_incident_without_changing_fiscal_state(string $outcome): void
     {
         [$business, $document] = $this->certifiedDocument();
-        $xml = base64_encode('<DTE>Documento sintético</DTE>');
+        $xml = base64_encode($this->issuerEvidenceXml(self::UUID));
         $document->update(['xml_base64' => $xml]);
         $certification = $document->fresh()->certification_date->toIso8601String();
         $actor = $this->contingencyActor($business);
@@ -944,6 +946,9 @@ class DigifactCancellationContractTest extends TestCase
             ->push(['Codigo' => '1', 'Autorizacion' => self::UUID])]);
         $request = $this->requestCancellation($document);
         $original = $request->response_payload;
+        $frozen = $request->request_payload;
+        $document->sale->update(['customer_doc_number' => '9876543']);
+        $document->update(['xml_base64' => base64_encode($this->issuerEvidenceXml(self::UUID, '2026-10-01T15:30:00Z'))]);
         $service = app(FelCancellationRequestService::class);
         $token = $service->retryToken($request, $service->attemptContext($request));
         $this->assertNotNull($token);
@@ -958,6 +963,9 @@ class DigifactCancellationContractTest extends TestCase
         $request->refresh();
         $this->assertSame(FelCancellationRequest::CONFIRMED, $request->status);
         $this->assertSame($original, $request->response_payload);
+        $this->assertSame($frozen, $request->request_payload);
+        $this->assertSame('2026-10-01T09:30:00', $request->request_payload['FechaEmisionDocumentoAnular']);
+        Http::assertSent(fn (Request $http) => $http->data() === $frozen);
         $this->assertSame('1', $request->recovery_confirmation['response']['Codigo']);
         $attempt = $request->events()->where('kind', 'attempt_started')->latest('id')->firstOrFail();
         $this->assertSame($admin->id, $attempt->actor_id);
@@ -1625,6 +1633,168 @@ class DigifactCancellationContractTest extends TestCase
         $this->assertSame('certified', $document->refresh()->status);
     }
 
+    public function test_cancellation_keeps_historical_issuer_buyer_and_issue_time_after_configuration_changes(): void
+    {
+        [$business, $document] = $this->certifiedDocument();
+        $document->update(['request_payload' => [
+            'Seller' => ['TaxID' => '5888492', 'Name' => 'Emisor original', 'BranchInfo' => ['Name' => 'Local original']],
+            'Buyer' => ['TaxID' => '1234567'], 'Header' => ['IssuedDateTime' => '2026-10-01T09:30:00-06:00'],
+        ]]);
+        $business->tenantFelSetting->update(['issuer_name' => 'Emisor actual']);
+        Branch::findOrFail($document->sale->branch_id)->update(['fel_establishment_name' => 'Local actual']);
+        $buyer = \App\Models\Customer::query()->create([
+            'business_id' => $business->id, 'name' => 'Cliente de prueba', 'country' => 'GT',
+            'doc_type' => 'NIT', 'doc_number' => '1234567',
+        ]);
+        $document->sale->update(['customer_id' => $buyer->id, 'customer_doc_number' => '9999999']);
+        $buyer->update(['doc_number' => '5555555']);
+        Http::fake(['*CancelFelGT' => Http::response(['Codigo' => '1', 'Autorizacion' => self::UUID])]);
+
+        $request = $this->requestCancellation($document);
+        $document->sale->update(['customer_doc_number' => '7777777']);
+        $this->assertSame($request->id, $this->requestCancellation($document)->id);
+        $this->assertSame(FelCancellationRequest::CONFIRMED, $request->status);
+        $this->assertSame('1234567', $request->request_payload['IdReceptor']);
+        Http::assertSent(fn (Request $http) => $http['Taxid'] === '5888492'
+            && $http['IdReceptor'] === '1234567'
+            && $http['FechaEmisionDocumentoAnular'] === '2026-10-01T09:30:00');
+        Http::assertSentCount(1);
+    }
+
+    public function test_cancellation_blocks_incompatible_authentication_and_missing_history_before_dispatch(): void
+    {
+        [$business, $document] = $this->certifiedDocument();
+        $settings = $business->tenantFelSetting;
+        Http::fake();
+        foreach (['incompatible' => 'no coincide con la autenticación', 'missing' => 'faltan datos fiscales originales'] as $case => $reason) {
+            $settings->update(['issuer_tax_id' => $case === 'incompatible' ? '1234567' : '5888492']);
+            if ($case === 'missing') {
+                $document->update(['request_payload' => null]);
+            }
+            try {
+                $this->requestCancellation($document);
+                $this->fail('El envío debe permanecer bloqueado.');
+            } catch (FelException $exception) {
+                $this->assertStringContainsString($reason, $exception->getMessage());
+            }
+        }
+        $this->assertDatabaseCount('fel_cancellation_requests', 0);
+        Http::assertNothingSent();
+    }
+
+    public function test_authorized_fel_identity_reconciliation_appends_immutable_scoped_evidence(): void
+    {
+        [$business, $document] = $this->certifiedDocument();
+        $payload = $document->request_payload;
+        $payload['Seller']['Name'] = 'Nombre del payload sin verificar';
+        $document->update(['request_payload' => $payload]);
+        $original = \App\Services\Fel\FelPrintIdentity::capture($document->request_payload, [], self::UUID, base64_encode('<DTE'));
+        $document->update(['fiscal_identity' => $original]);
+        $admin = User::factory()->create(['is_super_admin' => true, 'is_active' => true]);
+        $tenantUser = User::factory()->create(['business_id' => $business->id, 'is_super_admin' => false]);
+        $xml = $this->issuerEvidenceXml(self::UUID);
+        $this->mock(\App\Services\Fel\Providers\Digifact\DigifactInvoiceService::class)
+            ->shouldReceive('getDocumentContent')->twice()
+            ->withArgs(fn (Sale $sale, string $format) => $sale->id === $document->sale_id && $format === 'XML')
+            ->andReturn(['content' => $xml]);
+        $service = app(\App\Services\Fel\FelFiscalIdentityReconciler::class);
+        try {
+            $service->reconcileFromProvider($business->id, $document->id, $tenantUser);
+            $this->fail('La conciliación requiere autorización de Super Admin.');
+        } catch (\Symfony\Component\HttpKernel\Exception\HttpException $exception) {
+            $this->assertSame(403, $exception->getStatusCode());
+        }
+        try {
+            $service->reconcileFromProvider($business->id + 1, $document->id, $admin);
+            $this->fail('El DTE debe pertenecer al tenant indicado.');
+        } catch (\Illuminate\Database\Eloquent\ModelNotFoundException $exception) {
+            $this->assertSame(ElectronicDocument::class, $exception->getModel());
+        }
+        $evidence = $service->reconcileFromProvider($business->id, $document->id, $admin);
+        $this->assertSame($evidence->id, $service->reconcileFromProvider($business->id, $document->id, $admin)->id);
+        $this->assertSame($admin->id, $evidence->recorded_by);
+        $this->assertEquals($original, $document->fresh()->fiscal_identity);
+        $identity = \App\Services\Fel\FelPrintIdentity::forDocument($document->fresh(), self::UUID);
+        $this->assertSame('matched', $identity['xml_status']);
+        $this->assertSame('Emisor histórico', $identity['issuer_name']);
+        $this->assertSame('certified_xml', $identity['sources']['issuer_name']);
+        $this->assertDatabaseCount('fel_fiscal_identity_evidence', 1);
+        foreach ([
+            fn () => $document->update(['fiscal_identity' => ['authorization' => 'changed']]),
+            fn () => $evidence->delete(),
+        ] as $mutation) {
+            try {
+                DB::transaction($mutation);
+                $this->fail('La evidencia fiscal debe permanecer inmutable.');
+            } catch (QueryException $exception) {
+                $this->assertSame('P0001', $exception->errorInfo[0]);
+            }
+        }
+    }
+
+    public function test_supplemental_fel_evidence_completes_missing_fields_and_preserves_verified_values(): void
+    {
+        [$business, $document] = $this->certifiedDocument();
+        $firstXml = $this->issuerEvidenceXml(self::UUID, '2026-10-01T09:30:00-06:00');
+        $first = \App\Services\Fel\FelPrintIdentity::capture($document->request_payload, [], self::UUID, base64_encode($firstXml));
+        $document->update(['fiscal_identity' => $first]);
+        $admin = User::factory()->create(['is_super_admin' => true, 'is_active' => true]);
+        $compatible = str_replace(
+            ['Emisor histórico', '2026-10-01T09:30:00-06:00', '/><Receptor'],
+            ['Emisor  hist&#243;rico', '2026-10-01T15:30:00Z', '><DireccionEmisor><Direccion>Dirección original</Direccion></DireccionEmisor></Emisor><Receptor'],
+            $firstXml,
+        );
+        $contradictory = str_replace('Dirección original', 'Otra dirección', $compatible);
+        $this->mock(\App\Services\Fel\Providers\Digifact\DigifactInvoiceService::class)
+            ->shouldReceive('getDocumentContent')->times(3)
+            ->andReturn(['content' => $compatible], ['content' => $contradictory], ['content' => $compatible]);
+        $service = app(\App\Services\Fel\FelFiscalIdentityReconciler::class);
+        $included = $service->reconcileFromProvider($business->id, $document->id, $admin);
+        try {
+            $service->reconcileFromProvider($business->id, $document->id, $admin);
+            $this->fail('El XML contradictorio debe quedar en revisión.');
+        } catch (FelException $exception) {
+            $this->assertStringContainsString('contradice evidencia fiscal histórica', $exception->getMessage());
+        }
+        $this->assertSame($included->id, $service->reconcileFromProvider($business->id, $document->id, $admin)->id);
+        $effective = \App\Services\Fel\FelPrintIdentity::forDocument($document->fresh(), self::UUID);
+        $this->assertSame('Dirección original', $effective['address']);
+        $this->assertSame('Emisor histórico', $effective['issuer_name']);
+        $this->assertSame('2026-10-01T09:30:00-06:00', $effective['issued_at']);
+        $this->assertEquals($first, $document->fresh()->fiscal_identity);
+        $this->assertDatabaseCount('fel_fiscal_identity_evidence', 1);
+        $this->assertSame('certified', $document->fresh()->status);
+    }
+
+    public function test_a_conflicting_issue_date_blocks_a_new_fel_cancellation_before_dispatch(): void
+    {
+        [, $document] = $this->certifiedDocument();
+        $document->update([
+            'request_payload' => $document->request_payload + ['Header' => ['IssuedDateTime' => '2026-10-01T09:30:00-06:00']],
+            'xml_base64' => base64_encode($this->issuerEvidenceXml(self::UUID, '2026-10-01T16:30:00Z')),
+        ]);
+        Http::fake();
+        try {
+            $this->requestCancellation($document);
+            $this->fail('La fecha contradictoria debe bloquear el envío.');
+        } catch (FelException $exception) {
+            $this->assertStringContainsString('requiere reconciliación', $exception->getMessage());
+        }
+        $this->assertSame('certified', $document->fresh()->status);
+        $this->assertDatabaseCount('fel_cancellation_requests', 0);
+        Http::assertNothingSent();
+    }
+
+    private function issuerEvidenceXml(string $authorization, ?string $issuedAt = null): string
+    {
+        $date = $issuedAt === null ? '' : ' FechaHoraEmision="'.$issuedAt.'"';
+
+        return '<GTDocumento><DTE><DatosDTE><DatosEmision><DatosGenerales Tipo="FACT"'.$date.'/>'
+            .'<Emisor NITEmisor="5888492" NombreEmisor="Emisor histórico"/><Receptor IDReceptor="CF"/>'
+            .'<Totales><GranTotal>100.00</GranTotal></Totales></DatosEmision>'
+            .'<Certificacion><NumeroAutorizacion>'.$authorization.'</NumeroAutorizacion></Certificacion></DatosDTE></DTE></GTDocumento>';
+    }
+
     private function requestCancellation(ElectronicDocument $document): FelCancellationRequest
     {
         $admin = User::factory()->create(['is_super_admin' => true]);
@@ -1710,6 +1880,7 @@ class DigifactCancellationContractTest extends TestCase
             'uuid' => self::UUID,
             'issued_at' => now('America/Guatemala')->setDate(2026, 10, 1)->setTime(9, 30),
             'certification_date' => now('America/Guatemala'),
+            'request_payload' => ['Seller' => ['TaxID' => '5888492'], 'Buyer' => ['TaxID' => 'CF']],
         ]);
 
         $sale->update(['electronic_document_id' => $document->id]);

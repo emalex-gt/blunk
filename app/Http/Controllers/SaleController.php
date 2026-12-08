@@ -40,6 +40,7 @@ use App\Support\AccountsReceivable;
 use App\Support\BranchInventory;
 use App\Support\BusinessCounter;
 use App\Support\BusinessLogo;
+use App\Support\FelVerificationQr;
 use App\Support\Credits;
 use App\Support\ContextReturn;
 use App\Support\CustomerIdentity;
@@ -47,7 +48,7 @@ use App\Support\CustomerPrintLocation;
 use App\Support\GuatemalaCustomerIdentityPolicy;
 use App\Support\DocumentCompanyHeader;
 use App\Support\DocumentCustomerDisplay;
-use App\Support\FelPhraseRenderer;
+use App\Services\Fel\FelPrintIdentity;
 use App\Support\Inventory\StockPolicy;
 use App\Support\Inventory\ProductQuantityPolicy;
 use App\Support\ManualPricePolicy;
@@ -2060,12 +2061,13 @@ class SaleController extends Controller
 
         $receiptFormat = $settings?->receipt_format === 'document' ? 'document' : 'ticket';
         $printDetails = $this->salePrintDetails($sale);
+        $company = DocumentCompanyHeader::make($business, $sale->branch, $settings, [
+            'show_logo' => $receiptFormat === 'document',
+        ]);
 
         return view("sales.receipt-{$receiptFormat}", [
             'paperSize' => ($business?->country ?? 'GT') === 'AR' ? 'A4' : 'Letter',
-            'company' => DocumentCompanyHeader::make($business, $sale->branch, $settings, [
-                'show_logo' => $receiptFormat === 'document',
-            ]),
+            'company' => array_replace($company, BusinessLogo::printSources($company['logo_url'], $receiptFormat)),
             'customerDisplayName' => DocumentCustomerDisplay::nameOnly($sale->customer, $sale->customer_name, $sale->customer_doc_number),
             'business' => $business,
             'settings' => $settings,
@@ -2123,7 +2125,7 @@ class SaleController extends Controller
 
         $businessId = currentBusinessId();
         $business = Business::query()
-            ->with(['tenantSetting', 'tenantFelSetting.phrases'])
+            ->with(['tenantSetting', 'tenantFelSetting'])
             ->findOrFail($businessId);
         $settings = $business->tenantSetting;
         $felSettings = $business->tenantFelSetting;
@@ -2151,61 +2153,60 @@ class SaleController extends Controller
         ]);
 
         $receiptFormat = $settings?->receipt_format === 'document' ? 'document' : 'ticket';
-        $issuerNit = DigifactNit::cleanIssuerNitForPayload($felSettings?->issuer_tax_id ?: $settings?->company_tax_id);
-        $receiverNit = DigifactNit::cleanReceiverNit($sale->customer_doc_number ?: $sale->customer?->doc_number ?: 'CF');
-        $documentMetadata = $sale->electronicDocument?->metadata ?? [];
-        $establishment = $documentMetadata['fel_establishment'] ?? null;
-
-        if (! is_array($establishment)) {
-            $printBranch = $sale->branch && (int) $sale->branch->business_id === (int) $business->id
-                ? $sale->branch
-                : BranchInventory::defaultBranchForBusiness($business);
-
-            if (! BranchInventory::branchesEnabled($business->id)) {
-                $printBranch = BranchInventory::defaultBranchForBusiness($business);
-            }
-
-            $establishment = [
-                'code' => $printBranch->fel_establishment_code,
-                'name' => $printBranch->fel_establishment_name ?: $printBranch->name,
-                'address' => $printBranch->fel_address ?: $felSettings?->establishment_address ?: $settings?->company_address,
-                'postal_code' => $printBranch->fel_postal_code ?: $felSettings?->establishment_postal_code,
-                'municipality' => $printBranch->fel_municipality ?: $felSettings?->establishment_municipality,
-                'department' => $printBranch->fel_department ?: $felSettings?->establishment_department,
-                'country' => $printBranch->fel_country ?: $felSettings?->establishment_country ?: 'GT',
-            ];
+        $uuid = $sale->fel_uuid ?: $sale->electronicDocument?->uuid;
+        $identity = FelPrintIdentity::forDocument($sale->electronicDocument, (string) $uuid);
+        $identityIssue = match ($identity['xml_status'] ?? null) {
+            'conflict' => 'Hay datos fiscales contradictorios; se requiere reconciliación.',
+            'invalid', 'unclassified' => 'La evidencia XML requiere revisión.',
+            default => null,
+        };
+        if (($identity['issue_date_status'] ?? null) === 'invalid') {
+            $identityIssue ??= 'La fecha de emisión fiscal requiere revisión.';
         }
-
-        $visibleFelPhrases = $documentMetadata['fel_visible_phrases'] ?? null;
-
-        if (! is_array($visibleFelPhrases)) {
-            $visibleFelPhrases = $felSettings
-                ? FelPhraseRenderer::visiblePhrases($felSettings->phrases)
-                : [];
+        if ($identityIssue !== null) {
+            return response()->view('sales.fel-print-unavailable', ['reason' => $identityIssue], 409);
         }
-
+        $issuerNit = DigifactNit::cleanIssuerNitForPayload($identity['nit'] ?? null);
+        [$primaryName, $secondaryName] = FelPrintIdentity::headings($identity, $sale->electronicDocument?->request_payload ?? []);
+        $receiverNit = isset($identity['receiver']) ? DigifactNit::cleanReceiverNit((string) $identity['receiver']) : '';
         $subtotal = round((float) ($sale->subtotal_before_discount ?? $sale->total), 2);
-        $total = round((float) $sale->total, 2);
+        $total = round((float) ($sale->total), 2);
+        $qrTotal = is_numeric($identity['total'] ?? null) ? (float) $identity['total'] : $total;
         $printDetails = $this->salePrintDetails($sale);
         $taxable = round($total / 1.12, 2);
         $iva = round($total - $taxable, 2);
         $verificationUrl = 'https://felpub.c.sat.gob.gt/verificador-web/publico/vistas/verificacionDte.jsf'
-            .'?tipo=autorizacion|numero='.$sale->fel_uuid
+            .'?tipo=autorizacion|numero='.$uuid
             .'|emisor='.$issuerNit
             .'|receptor='.$receiverNit
-            .'|monto='.number_format($total, 2, '.', '');
+            .'|monto='.number_format($qrTotal, 2, '.', '');
+
+        try {
+            $qrDataUri = FelPrintIdentity::usable($identity) ? app(FelVerificationQr::class)->pngDataUri($verificationUrl) : null;
+        } catch (\Throwable $exception) {
+            Log::warning('FEL print QR generation failed', [
+                'business_id' => $businessId,
+                'sale_id' => $sale->id,
+                'exception_type' => $exception::class,
+            ]);
+
+            return response()->view('sales.fel-print-unavailable', ['retryUrl' => $request->getRequestUri()], 503);
+        }
 
         return view("sales.fel-{$receiptFormat}", [
             'paperSize' => 'Letter',
             'company' => [
-                'logo_url' => BusinessLogo::forPrint($business, $sale->branch),
-                'name' => $settings?->company_name ?: $business->name,
-                'tax_id' => $issuerNit,
-                'establishment_name' => $establishment['name'] ?? null,
-                'address' => $establishment['address'] ?? null,
-                'municipality' => $establishment['municipality'] ?? null,
-                'department' => $establishment['department'] ?? null,
-                'phone' => $settings?->company_phone,
+                ...BusinessLogo::printSources(BusinessLogo::forPrint($business, $sale->branch), $receiptFormat),
+                'name' => $primaryName,
+                'establishment_name' => $secondaryName,
+                'tax_id' => $issuerNit ?: 'No disponible',
+                'establishment_code' => $identity['code'] ?? null,
+                'address' => $identity['address'] ?? null,
+                'municipality' => $identity['municipality'] ?? null,
+                'department' => $identity['department'] ?? null,
+                'postal_code' => $identity['postal_code'] ?? null,
+                'country' => $identity['country'] ?? null,
+                'phone' => null,
             ],
             'business' => $business,
             'settings' => $settings,
@@ -2216,13 +2217,13 @@ class SaleController extends Controller
             'delivery' => $printDetails['delivery'],
             'customer' => [
                 'name' => $sale->customer_name ?: $sale->customer?->name ?: 'Consumidor Final',
-                'tax_id' => $receiverNit,
+                'tax_id' => $receiverNit ?: 'No disponible',
                 'address' => $printDetails['customer_location']['display'],
                 'municipality' => $printDetails['customer_location']['municipality'],
                 'department' => $printDetails['customer_location']['department'],
             ],
             'fel' => [
-                'uuid' => $sale->fel_uuid,
+                'uuid' => $uuid,
                 'series' => $sale->fel_series ?: $sale->electronicDocument?->series,
                 'number' => $sale->fel_number ?: $sale->electronicDocument?->number,
                 'certified_at' => ($sale->fel_certified_at ?: $sale->electronicDocument?->certification_date)
@@ -2232,18 +2233,20 @@ class SaleController extends Controller
                 'cancelled_at' => $sale->electronicDocument?->cancelled_at
                     ?->copy()->timezone($timezone)->format('Y-m-d H:i:s'),
                 'cancellation_reason' => $sale->cancellation_reason,
-                'certifier_tax_id' => $felSettings?->certifier_tax_id ?: '-',
-                'certifier_name' => $felSettings?->provider === 'digifact'
-                    ? 'DIGIFACT SERVICIOS, SOCIEDAD ANONIMA'
-                    : strtoupper((string) ($felSettings?->provider ?: 'Certificador FEL')),
-                'qr_url' => 'https://felgtaws.digifact.com.gt/QRService/api/QR?data='
-                    .rawurlencode($verificationUrl).'&size=100x100',
+                'certifier_tax_id' => $identity['certifier_nit'] ?? 'No disponible',
+                'certifier_name' => $identity['certifier_name'] ?? 'No disponible',
+                'qr_url' => $qrDataUri,
+                'qr_unavailable_reason' => blank($identity['nit'] ?? null)
+                    ? 'QR no disponible. Falta el NIT histórico del emisor.'
+                    : 'QR no disponible. El identificador histórico del emisor o receptor requiere revisión.',
             ],
             'subtotal' => $subtotal,
             'discount' => round((float) ($sale->discount_amount ?? 0), 2),
             'iva' => $iva,
             'total' => $total,
-            'visibleFelPhrases' => $visibleFelPhrases,
+            'visibleFelPhrases' => $identity['phrases'] ?? [],
+            'historicalIdentityIncomplete' => (! FelPrintIdentity::usable($identity)) || collect(['nit', 'issuer_name', 'trade_name', 'code', 'address', 'municipality', 'department', 'postal_code', 'country', 'certifier_nit', 'certifier_name', 'phrases'])
+                ->contains(fn ($key) => blank($identity[$key] ?? null)),
             'createdAtLocal' => $sale->created_at?->copy()->timezone($timezone)->format('Y-m-d H:i:s'),
         ]);
     }

@@ -36,6 +36,15 @@ async function downloadPdf(button) {
         throw new Error(`PDF target not found: ${button.dataset.pdfTarget}`);
     }
 
+    await document.fonts?.ready;
+    await waitForImages(target);
+    if (target.hasAttribute('data-requires-fel-qr')) {
+        const qr = target.querySelector('[data-fel-qr]');
+        if (!qr?.complete || qr.naturalWidth === 0) {
+            throw new Error('El QR de verificación FEL no está disponible.');
+        }
+    }
+
     const kind = button.dataset.pdfKind || 'document';
     const marginMm = Number(button.dataset.pdfMarginMm || 0);
     const html2canvas = {
@@ -71,8 +80,6 @@ async function downloadPdf(button) {
         options.pagebreak = { mode: ['css', 'legacy'] };
     }
 
-    await document.fonts?.ready;
-    await waitForImages(target);
     const html2pdfModule = await import('html2pdf.js');
     const html2pdf = html2pdfModule.default ?? html2pdfModule;
     await html2pdf().set(options).from(target).save();

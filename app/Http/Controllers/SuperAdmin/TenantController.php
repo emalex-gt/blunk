@@ -350,6 +350,7 @@ class TenantController extends Controller
             'fel_cancel_contingency_enabled' => ['sometimes', 'boolean'],
             'fel_environment' => ['nullable', 'in:test,production'],
             'fel_issuer_tax_id' => ['nullable', 'string', 'max:50'],
+            'fel_issuer_name' => ['nullable', 'string', 'max:255'],
             'fel_username' => ['nullable', 'string', 'max:255'],
             'fel_password' => ['nullable', 'string', 'max:1000'],
             'fel_test_base_url' => ['nullable', 'url', 'max:255'],
@@ -450,6 +451,7 @@ class TenantController extends Controller
                 'provider' => 'digifact',
                 'environment' => $validated['fel_environment'] ?? 'test',
                 'issuer_tax_id' => $validated['fel_issuer_tax_id'] ?? null,
+                'issuer_name' => $request->has('fel_issuer_name') ? ($validated['fel_issuer_name'] ?? null) : $business?->tenantFelSetting?->issuer_name,
                 'username' => $validated['fel_username'] ?? null,
                 'password' => $validated['fel_password'] ?? null,
                 'test_base_url' => filled($validated['fel_test_base_url'] ?? null)
@@ -618,7 +620,14 @@ class TenantController extends Controller
             $payload['token_expires_at'] = null;
         }
 
+        $previousName = $settings->issuer_name;
         $settings->update($payload);
+        if ($settings->wasChanged('issuer_name')) {
+            \Illuminate\Support\Facades\Log::notice('fel.issuer_name.updated', [
+                'business_id' => $business->id,
+                'actor_id' => auth()->id(), 'previous' => $previousName, 'current' => $settings->issuer_name,
+            ]);
+        }
         $settings->phrases()->delete();
 
         $rows = collect($phrases)
@@ -656,6 +665,7 @@ class TenantController extends Controller
             'provider' => 'digifact',
             'environment' => 'test',
             'issuer_tax_id' => null,
+            'issuer_name' => null,
             'username' => null,
             'test_base_url' => config('digifact.test_base_url'),
             'production_base_url' => config('digifact.production_base_url'),
@@ -683,6 +693,7 @@ class TenantController extends Controller
             'provider' => $settings->provider,
             'environment' => $settings->environment,
             'issuer_tax_id' => $settings->issuer_tax_id,
+            'issuer_name' => $settings->issuer_name,
             'username' => $settings->username,
             'test_base_url' => $settings->test_base_url ?: config('digifact.test_base_url'),
             'production_base_url' => $settings->production_base_url ?: config('digifact.production_base_url'),

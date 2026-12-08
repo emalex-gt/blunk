@@ -295,14 +295,19 @@ class FiscalDocumentIntentDurabilityTest extends TestCase
     {
         [$business, $user, , $branch] = $this->context();
         [$intent, $sale] = $this->convertedRouteCertificationFixture($business, $user, $branch, status: FiscalDocumentIntent::PENDING, sendReady: true);
+        $payload = $intent->fiscal_payload + ['Seller' => ['TaxID' => '5888492', 'Name' => 'Emisor antes del cambio']];
+        $intent->update(['fiscal_payload' => $payload]);
         $uuid = '00000000-0000-4000-8000-000000000042';
+        $xml = base64_encode('<GTDocumento><DTE><DatosDTE><DatosEmision><DatosGenerales Tipo="FACT"/>'
+            .'<Emisor NITEmisor="1234567"/><Receptor IDReceptor="CF"/><Totales><GranTotal>100.00</GranTotal></Totales>'
+            .'</DatosEmision><Certificacion><NumeroAutorizacion>'.$uuid.'</NumeroAutorizacion></Certificacion></DatosDTE></DTE></GTDocumento>');
         $invoice = Mockery::mock(DigifactInvoiceService::class)->makePartial();
-        $invoice->shouldReceive('certifyIntent')->once()->andReturn(['response_payload' => ['GUID' => $uuid], 'identifiers' => []]);
+        $invoice->shouldReceive('certifyIntent')->once()->andReturn(['response_payload' => ['GUID' => $uuid], 'identifiers' => ['uuid' => $uuid, 'xml_base64' => $xml]]);
         $reconciliation = Mockery::mock(DigifactReconciliationService::class);
         $reconciliation->shouldReceive('findByInternalReference')->once()
             ->withArgs(fn (Business $scope, string $reference, string $date) => $scope->is($business)
                 && $reference === $intent->internal_reference && $date === '2026-10-30T15:33:25-06:00')
-            ->andReturn(['found' => true, 'authNumber' => $uuid, 'raw' => ['GUID' => $uuid]]);
+            ->andReturn(['found' => true, 'authNumber' => $uuid, 'raw' => ['GUID' => $uuid, 'ResponseData1' => $xml]]);
         $service = new FiscalDocumentIntentService($invoice, $reconciliation);
 
         DB::statement("ALTER TABLE fiscal_document_intents ADD CONSTRAINT test_no_certification_write CHECK (status <> 'certified') NOT VALID");
@@ -318,6 +323,7 @@ class FiscalDocumentIntentDurabilityTest extends TestCase
         $original = $intent->fresh()->certification_dispatch;
         $this->assertSame($intent->internal_reference, $original['reference']);
         $this->assertSame(FiscalDocumentIntent::UNKNOWN, $service->certify($intent)->status);
+        TenantFelSetting::query()->where('business_id', $business->id)->update(['issuer_name' => null]);
         $this->app->instance(FiscalDocumentIntentService::class, $service);
         $this->travel(6)->minutes();
         $this->artisan('fel:reconcile-unknown-intents')->assertExitCode(0);
@@ -325,6 +331,21 @@ class FiscalDocumentIntentDurabilityTest extends TestCase
         $this->assertSame(FiscalDocumentIntent::FINALIZED, $service->reconcile($intent)->status);
         $this->assertSame($original, $intent->fresh()->certification_dispatch);
         $this->assertDatabaseHas('electronic_documents', ['sale_id' => $sale->id, 'uuid' => $uuid]);
+        $normalize = static function (array $value) use (&$normalize): array {
+            if (! array_is_list($value)) {
+                ksort($value);
+            }
+
+            return array_map(fn ($entry) => is_array($entry) ? $normalize($entry) : $entry, $value);
+        };
+        $this->assertSame($normalize($payload), $normalize($intent->fresh()->fiscal_payload));
+        $this->assertSame('Emisor antes del cambio', $sale->fresh()->electronicDocument->fiscal_identity['issuer_name']);
+        $document = $sale->fresh()->electronicDocument;
+        $this->assertSame('conflict', $document->fiscal_identity['xml_status']);
+        $this->assertSame(['nit'], $document->fiscal_identity['conflicts']);
+        $this->assertSame($xml, $document->xml_base64);
+        $this->assertArrayNotHasKey('xml_base64', $document->toArray());
+        $this->assertSame(FiscalDocumentIntent::FINALIZED, $service->certify($intent)->status);
         $this->assertDatabaseCount('electronic_documents', 1);
         $this->assertDatabaseCount('sales', 1);
         $this->assertDatabaseCount('stock_movements', 0);
@@ -468,16 +489,30 @@ class FiscalDocumentIntentDurabilityTest extends TestCase
         $session = CashRegisterSession::query()->where('business_id', $business->id)->sole();
         $intent = $this->unresolvedSaleIntent($business, $branch, $user, $product, $session);
 
+        $raw = ['UUID' => 'LATE-CERTIFIED-'.uniqid()];
+
         $reconciliation = Mockery::mock(DigifactReconciliationService::class);
         $reconciliation->shouldReceive('findByInternalReference')->once()->andReturn([
             'found' => true,
-            'raw' => ['UUID' => 'LATE-CERTIFIED-'.uniqid()],
+            'raw' => $raw,
         ]);
 
+        $invoice = Mockery::mock(DigifactInvoiceService::class);
+        $invoice->shouldNotReceive('certifyIntent');
+        $invoice->shouldReceive('extractCertificationIdentifiers')
+            ->once()
+            ->with($raw)
+            ->andReturn(['uuid' => $raw['UUID']]);
+
         $result = (new FiscalDocumentIntentService(
-            Mockery::mock(DigifactInvoiceService::class),
+            $invoice,
             $reconciliation,
         ))->reconcile($intent);
+
+        $this->assertSame(
+            $raw['UUID'],
+            data_get($result->fiscal_identity_context, 'snapshot.authorization')
+        );
 
         $this->assertSame(FiscalDocumentIntent::CERTIFIED, $result->status);
         $this->assertNull($result->finalized_sale_id);
@@ -522,16 +557,30 @@ class FiscalDocumentIntentDurabilityTest extends TestCase
         $session = CashRegisterSession::query()->where('business_id', $business->id)->sole();
         $intent = $this->unresolvedSaleIntent($business, $branch, $user, $product, $session, 'route_pre_sale_invoice');
 
+        $raw = ['UUID' => 'ROUTE-LATE-CERTIFIED-'.uniqid()];
+
         $reconciliation = Mockery::mock(DigifactReconciliationService::class);
         $reconciliation->shouldReceive('findByInternalReference')->once()->andReturn([
             'found' => true,
-            'raw' => ['UUID' => 'ROUTE-LATE-CERTIFIED-'.uniqid()],
+            'raw' => $raw,
         ]);
 
+        $invoice = Mockery::mock(DigifactInvoiceService::class);
+        $invoice->shouldNotReceive('certifyIntent');
+        $invoice->shouldReceive('extractCertificationIdentifiers')
+            ->once()
+            ->with($raw)
+            ->andReturn(['uuid' => $raw['UUID']]);
+
         $result = (new FiscalDocumentIntentService(
-            Mockery::mock(DigifactInvoiceService::class),
+            $invoice,
             $reconciliation,
         ))->reconcile($intent);
+
+        $this->assertSame(
+            $raw['UUID'],
+            data_get($result->fiscal_identity_context, 'snapshot.authorization')
+        );
 
         $this->assertSame(FiscalDocumentIntent::CERTIFIED, $result->status);
         $this->assertNull($result->finalized_sale_id);
@@ -879,7 +928,7 @@ class FiscalDocumentIntentDurabilityTest extends TestCase
             'provider' => 'digifact',
             'environment' => 'test',
             'enabled' => true,
-            'issuer_tax_id' => '5888492',
+            'issuer_tax_id' => '5888492', 'issuer_name' => 'Razón Social de Prueba, S.A.',
             'username' => 'TESTUSER',
             'password' => 'secret',
             'test_base_url' => 'https://testnucgt.digifact.com/api',

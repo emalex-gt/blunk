@@ -42,25 +42,33 @@ use App\Models\TenantSetting;
 use App\Models\User;
 use App\Services\Fel\FelCancellationRequestService;
 use App\Services\Fel\FelException;
+use App\Services\Fel\FelPrintIdentity;
 use App\Services\Fel\FelProviderRejectedException;
 use App\Services\Fel\Providers\Digifact\DigifactInvoiceService;
 use App\Services\Fel\Providers\Digifact\DigifactReconciliationService;
 use App\Services\Fel\Providers\Digifact\DigifactNucJsonBuilder;
+use App\Services\BranchAccessService;
 use App\Services\Credits\CreditReservationInvoicePlanService;
 use App\Services\Fiscal\FiscalDocumentIntentService;
 use App\Support\BranchInventory;
+use App\Support\BusinessLogo;
 use App\Support\Credits;
 use App\Support\GuatemalaLocations;
 use App\Support\FelPhraseRenderer;
+use App\Support\FelVerificationQr;
 use App\Support\GuatemalaPostalCodes;
 use App\Support\IdempotencyService;
 use App\Support\ManualPricePolicy;
 use App\Support\Permissions;
 use App\Support\StockAvailability;
+use Endroid\QrCode\QrCodeInterface;
+use Endroid\QrCode\Writer\PngWriter;
+use Endroid\QrCode\Writer\WriterInterface;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Route;
+use Illuminate\Support\Facades\URL;
 use Illuminate\Support\Str;
 use Inertia\Testing\AssertableInertia as Assert;
 use Mockery;
@@ -85,9 +93,11 @@ class CriticalPosFelFlowTest extends TestCase
 
     protected function tearDown(): void
     {
-        Mockery::close();
-
-        parent::tearDown();
+        try {
+            Mockery::close();
+        } finally {
+            parent::tearDown();
+        }
     }
 
     public function test_pos_sale_basic_flow_creates_lines_payment_and_deducts_integer_stock(): void
@@ -646,20 +656,15 @@ class CriticalPosFelFlowTest extends TestCase
         $this->assertDatabaseCount('stock_reservations', 1);
     }
 
-    public function test_every_unresolved_fel_status_blocks_the_same_invoice_with_a_new_key(): void
+    #[\PHPUnit\Framework\Attributes\DataProvider('unresolvedPosFiscalStatuses')]
+    public function test_every_unresolved_fel_status_blocks_the_same_invoice_with_a_new_key(string $status): void
     {
         [$business, $user] = $this->tenant(country: 'GT', modules: ['pos', 'cash_register', 'fel_gt'], allowInvoices: true);
         $this->felSettings($business);
         $product = $this->product($business, stock: 10, salePrice: 100);
         $this->openCashRegister($business, $user);
 
-        $digifact = Mockery::mock(DigifactInvoiceService::class);
-        $digifact->shouldReceive('buildIntentPayload')->once()->andReturn([
-            'Header' => ['IssuedDateTime' => now('America/Guatemala')->format('Y-m-d\\TH:i:sP')],
-        ]);
-        $digifact->shouldReceive('certifyIntent')->once()->andThrow(new FelException('Timeout de certificación simulado.'));
-        $this->app->instance(DigifactInvoiceService::class, $digifact);
-        $this->app->forgetInstance(FiscalDocumentIntentService::class);
+        $this->mockPosFiscalStatus($status);
 
         $payload = $this->salePayload($product, quantity: 1, total: 100, documentType: 'invoice', customer: [
             'name' => 'Consumidor Final',
@@ -672,21 +677,35 @@ class CriticalPosFelFlowTest extends TestCase
         $this->actingAs($user)->from(route('sales.create'))->post(route('sales.store'), $payload)
             ->assertRedirect(route('sales.create'));
 
-        $intent = FiscalDocumentIntent::query()->sole();
-        foreach ([FiscalDocumentIntent::PENDING, FiscalDocumentIntent::CERTIFIED, FiscalDocumentIntent::RETRYABLE] as $status) {
-            $intent->update(['status' => $status]);
-
-            $this->actingAs($user)->from(route('sales.create'))->post(route('sales.store'), [
-                ...$payload,
-                'idempotency_key' => $status.'-lost-draft-'.uniqid(),
-            ])
-                ->assertRedirect(route('sales.create'))
-                ->assertSessionHasErrors(['document_type', 'fiscal_intent_id']);
-        }
+        $this->assertPosFiscalStatus($status, FiscalDocumentIntent::query()->sole());
+        $this->actingAs($user)->from(route('sales.create'))->post(route('sales.store'), [
+            ...$payload,
+            'idempotency_key' => $status.'-lost-draft-'.uniqid(),
+        ])
+            ->assertRedirect(route('sales.create'))
+            ->assertSessionHasErrors(['document_type', 'fiscal_intent_id']);
 
         $this->assertDatabaseCount('fiscal_document_intents', 1);
         $this->assertDatabaseCount('sales', 0);
         $this->assertDatabaseCount('stock_reservations', 1);
+        $this->assertDatabaseCount('stock_movements', 0);
+        $this->assertDatabaseCount('sale_payments', 0);
+        $this->assertDatabaseCount('cash_movements', 0);
+    }
+
+    public static function unresolvedPosFiscalStatuses(): array
+    {
+        return [
+            'pending' => [FiscalDocumentIntent::PENDING],
+            'unknown' => [FiscalDocumentIntent::UNKNOWN],
+            'certified' => [FiscalDocumentIntent::CERTIFIED],
+            'retryable' => [FiscalDocumentIntent::RETRYABLE],
+        ];
+    }
+
+    public static function creditSnapshotFiscalStatuses(): array
+    {
+        return self::unresolvedPosFiscalStatuses() + ['rejected' => [FiscalDocumentIntent::REJECTED]];
     }
 
     public function test_pending_and_certified_fel_intents_remain_unresolved_for_pos_draft_recovery(): void
@@ -4769,8 +4788,11 @@ class CriticalPosFelFlowTest extends TestCase
 
     public function test_fel_print_uses_internal_receipt_format_without_fetching_digifact_document(): void
     {
+        $this->withoutVite();
         [$business, $user] = $this->tenant(country: 'GT', modules: ['pos', 'fel_gt'], role: 'owner');
         $this->felSettings($business);
+        config(['cloudinary.cloud_url' => 'cloudinary://test-key:test-secret@example-cloud']);
+        $business->update(['logo_url' => 'https://res.cloudinary.com/example-cloud/image/upload/v123/blunk/logo.png']);
 
         $sale = Sale::create([
             'business_id' => $business->id,
@@ -4797,6 +4819,13 @@ class CriticalPosFelFlowTest extends TestCase
             'created_by' => $user->id,
         ]);
 
+        $document = ElectronicDocument::create([
+            'business_id' => $business->id, 'sale_id' => $sale->id, 'provider' => 'digifact',
+            'environment' => 'test', 'document_type' => 'invoice', 'status' => 'certified', 'uuid' => $sale->fel_uuid,
+            'request_payload' => ['Seller' => ['TaxID' => '5888492', 'Name' => 'Emisor histórico', 'BranchInfo' => ['Name' => 'Comercio histórico']], 'Buyer' => ['TaxID' => 'CF']],
+        ]);
+        $sale->update(['electronic_document_id' => $document->id]);
+
         $product = $this->product($business, name: 'Descuento FEL', stock: 10, salePrice: 100);
         SaleItem::create([
             'business_id' => $business->id,
@@ -4817,6 +4846,15 @@ class CriticalPosFelFlowTest extends TestCase
         $digifact = Mockery::mock(DigifactInvoiceService::class);
         $digifact->shouldNotReceive('getDocumentContent');
         $this->app->instance(DigifactInvoiceService::class, $digifact);
+        $satUrl = 'https://felpub.c.sat.gob.gt/verificador-web/publico/vistas/verificacionDte.jsf'
+            .'?tipo=autorizacion|numero=851D92FD-166F-4CFE-925C-ADC0ABB4260D|emisor=5888492|receptor=CF|monto=180.00';
+        $writer = Mockery::mock(WriterInterface::class);
+        $writer->shouldReceive('write')->twice()
+            ->with(Mockery::on(fn (QrCodeInterface $qr) => $qr->getData() === $satUrl
+                && $qr->getSize() >= 400 && $qr->getMargin() >= 40))
+            ->andReturnUsing(fn (QrCodeInterface $qr) => (new PngWriter)->write($qr));
+        $this->app->instance(FelVerificationQr::class, new FelVerificationQr($writer));
+        Http::fake();
 
         TenantSetting::query()->where('business_id', $business->id)->update(['receipt_format' => 'document']);
 
@@ -4824,6 +4862,7 @@ class CriticalPosFelFlowTest extends TestCase
             ->get(route('sales.fel-document', $sale))
             ->assertOk()
             ->assertViewIs('sales.fel-document')
+            ->assertViewHas('company', fn ($company) => $company['name'] === 'Comercio histórico' && $company['establishment_name'] === 'Emisor histórico')
             ->assertSee('Documento Tributario Electrónico')
             ->assertSee('Dirección FEL 7, Mixco, Guatemala')
             ->assertDontSee('Municipio:')
@@ -4835,7 +4874,10 @@ class CriticalPosFelFlowTest extends TestCase
             ->assertSee('180.00')
             ->assertDontSee('160.00')
             ->assertSee('851D92FD-166F-4CFE-925C-ADC0ABB4260D')
-            ->assertSee('QRService/api/QR', false);
+            ->assertSee('data:image/png;base64,', false)
+            ->assertSee('/c_limit,w_1000,h_500/v123/blunk/logo.png', false)
+            ->assertSee('data-download-pdf')
+            ->assertDontSee('QRService/api/QR', false);
 
         TenantSetting::query()->where('business_id', $business->id)->update(['receipt_format' => 'ticket']);
 
@@ -4852,7 +4894,294 @@ class CriticalPosFelFlowTest extends TestCase
             ->assertSee('Desc.')
             ->assertSee('20.00')
             ->assertSee('180.00')
-            ->assertDontSee('160.00');
+            ->assertDontSee('160.00')
+            ->assertSee('data:image/png;base64,', false)
+            ->assertSee('/c_limit,w_600,h_300/v123/blunk/logo.png', false)
+            ->assertSee('data-original-src="https://res.cloudinary.com/example-cloud/image/upload/v123/blunk/logo.png"', false)
+            ->assertSee('data-download-pdf');
+        Http::assertNothingSent();
+    }
+
+    public function test_fel_issuer_name_is_editable_only_by_super_admin_for_the_selected_tenant(): void
+    {
+        [$business, $owner] = $this->tenant(modules: ['pos', 'fel_gt'], role: 'owner');
+        [$other] = $this->tenant(modules: ['pos', 'fel_gt']);
+        $settings = $this->felSettings($business);
+        $otherSettings = $this->felSettings($other);
+        $admin = User::factory()->create(['is_super_admin' => true, 'role' => 'super_admin']);
+        $url = route('super-admin.tenants.update', $business);
+        $data = ['name' => $business->name, 'country' => 'GT', 'is_active' => true, 'max_users' => 10,
+            'receipt_format' => 'ticket', 'allow_receipts' => true, 'modules' => ['pos', 'fel_gt'],
+            'fel_issuer_name' => 'Razón fiscal verificada'];
+        $this->actingAs($owner)->put($url, $data)->assertForbidden();
+        $this->actingAs($admin)->put($url, $data)->assertRedirect()->assertSessionHasNoErrors();
+        $this->assertSame('Razón fiscal verificada', $settings->fresh()->issuer_name);
+        $this->assertSame($otherSettings->issuer_name, $otherSettings->fresh()->issuer_name);
+        $this->get(route('super-admin.tenants.edit', $business))->assertInertia(
+            fn (Assert $page) => $page->where('felSettings.issuer_name', 'Razón fiscal verificada')
+        );
+    }
+
+    public function test_fel_new_payload_requires_an_explicit_issuer_name(): void
+    {
+        [$business] = $this->tenant(modules: ['pos', 'fel_gt']);
+        $settings = $this->felSettings($business);
+        $settings->update(['issuer_name' => null]);
+        $sale = Sale::create(['business_id' => $business->id, 'total' => 88, 'payment_method' => 'cash', 'document_type' => 'invoice']);
+        Http::fake();
+        try {
+            app(DigifactInvoiceService::class)->buildIntentPayload($sale, (string) Str::uuid());
+            $this->fail('Se aceptó un payload nuevo sin razón social.');
+        } catch (FelException $exception) {
+            $this->assertStringContainsString('razón social del emisor', $exception->getMessage());
+        }
+        Http::assertNothingSent();
+    }
+
+    public function test_fel_certified_identity_and_historical_qr_survive_changes_to_issuer_and_branch(): void
+    {
+        $this->withoutVite();
+        [$business, $user] = $this->tenant(modules: ['pos', 'fel_gt'], role: 'owner');
+        $settings = $this->felSettings($business);
+        $settings->update(['issuer_tax_id' => '116806982']);
+        $branch = BranchInventory::defaultBranchForBusiness($business);
+        $invoice = app(DigifactInvoiceService::class);
+        Http::fake();
+        $records = [];
+        foreach ([
+            ['851D92FD-166F-4CFE-925C-ADC0ABB4260D', 'Ferrymas', 'Ferrymas Histórico &amp; Centro', 'Dirección histórica', '1'],
+            ['951D92FD-166F-4CFE-925C-ADC0ABB4260D', 'CORPORACIÓN FERRYMAS, SOCIEDAD ANÓNIMA', 'FERRYMAS C&R', 'Dirección nueva', '2'],
+        ] as [$uuid, $name, $trade, $address, $code]) {
+            $settings->update(['issuer_name' => $name]);
+            $branch->update(['fel_establishment_name' => $trade, 'fel_address' => $address, 'fel_establishment_code' => $code]);
+            $sale = Sale::create(['business_id' => $business->id, 'total' => 88, 'payment_method' => 'cash',
+                'branch_id' => $branch->id,
+                'document_type' => 'invoice', 'status' => 'completed', 'fel_internal_reference' => (string) Str::uuid()]);
+            $payload = ['Header' => ['DocType' => 'FACT'], 'Seller' => [
+                'TaxID' => '116806982', 'Name' => $name, 'BranchInfo' => ['Name' => $trade, 'Code' => $code],
+            ], 'Buyer' => ['TaxID' => 'CF'], 'Totals' => ['GrandTotal' => ['InvoiceTotal' => 88]]];
+            $document = ElectronicDocument::create(['business_id' => $business->id, 'sale_id' => $sale->id,
+                'status' => 'pending', 'provider' => 'digifact', 'environment' => 'test', 'document_type' => 'invoice',
+                'request_payload' => $payload, 'internal_reference' => $sale->fel_internal_reference]);
+            $sale->update(['electronic_document_id' => $document->id]);
+            $escapedTrade = htmlspecialchars($trade, ENT_XML1, 'UTF-8');
+            $xml = <<<XML
+                <GTDocumento><SAT><DTE><DatosDTE><DatosEmision><DatosGenerales Tipo="FACT"/>
+                <Emisor NITEmisor="116806982" NombreEmisor="$name" NombreComercial="$escapedTrade" CodigoEstablecimiento="$code">
+                <DireccionEmisor><Direccion>$address</Direccion><CodigoPostal>01001</CodigoPostal><Municipio>Mixco</Municipio><Departamento>Guatemala</Departamento><Pais>GT</Pais></DireccionEmisor>
+                </Emisor><Receptor IDReceptor="CF"/><Frases><Frase TipoFrase="1" CodigoEscenario="2"/></Frases>
+                <Totales><GranTotal>88.00</GranTotal></Totales></DatosEmision><Certificacion>
+                <NumeroAutorizacion>$uuid</NumeroAutorizacion><NITCertificador>1234567</NITCertificador>
+                <NombreCertificador>Certificador de prueba</NombreCertificador></Certificacion></DatosDTE></DTE></SAT></GTDocumento>
+                XML;
+            $result = $invoice->applyReconciledResponse($sale->fresh(), ['GUID' => $uuid, 'ResponseDATA1' => base64_encode($xml)]);
+            $this->assertSame('certified_xml', $result->fiscal_identity['sources']['address']);
+            $this->assertSame('Certificador de prueba', $result->fiscal_identity['certifier_name']);
+            $this->assertEquals($payload, $result->request_payload);
+            $records[] = $sale;
+        }
+        $settings->update(['issuer_tax_id' => '5888492', 'issuer_name' => 'Nombre actual']);
+        $writer = Mockery::mock(WriterInterface::class);
+        $writer->shouldReceive('write')->twice()
+            ->with(Mockery::on(fn (QrCodeInterface $qr) => str_contains($qr->getData(), '|emisor=116806982|')))
+            ->andReturnUsing(fn (QrCodeInterface $qr) => (new PngWriter)->write($qr));
+        $this->app->instance(FelVerificationQr::class, new FelVerificationQr($writer));
+        $this->actingAs($user)->get(route('sales.fel-document', $records[0]))->assertOk()
+            ->assertViewHas('company', fn ($company) => $company['name'] === 'FERRYMAS' && $company['establishment_name'] === 'Ferrymas Histórico &amp; Centro')
+            ->assertSee('Ferrymas Histórico & Centro')
+            ->assertSee('Dirección histórica')->assertDontSee('Dirección nueva');
+        TenantSetting::query()->where('business_id', $business->id)->update(['receipt_format' => 'document']);
+        $this->get(route('sales.fel-document', $records[1]))->assertOk()
+            ->assertViewHas('company', fn ($company) => $company['name'] === 'FERRYMAS C&R' && $company['establishment_name'] === 'CORPORACIÓN FERRYMAS, SOCIEDAD ANÓNIMA')
+            ->assertSee('Dirección nueva')->assertDontSee('Dirección histórica');
+        Http::assertNothingSent();
+    }
+
+    public function test_fel_historical_print_without_evidence_does_not_use_current_configuration(): void
+    {
+        $this->withoutVite();
+        [$business, $user] = $this->tenant(modules: ['pos', 'fel_gt'], role: 'owner');
+        $this->felSettings($business);
+        $sale = Sale::create(['business_id' => $business->id, 'total' => 88, 'payment_method' => 'cash',
+            'document_type' => 'invoice', 'status' => 'completed', 'certification_status' => 'certified',
+            'fel_uuid' => '851D92FD-166F-4CFE-925C-ADC0ABB4260D']);
+        $this->actingAs($user)->get(route('sales.fel-document', $sale))->assertOk()
+            ->assertSee('Identidad fiscal histórica incompleta')->assertSee('Falta el NIT histórico del emisor')
+            ->assertDontSee('5888492')->assertDontSee('data-download-pdf', false)->assertDontSee('data:image/png;base64,', false);
+
+        $document = ElectronicDocument::create([
+            'business_id' => $business->id, 'sale_id' => $sale->id, 'provider' => 'digifact',
+            'environment' => 'test', 'document_type' => 'invoice', 'status' => 'certified', 'uuid' => $sale->fel_uuid,
+            'request_payload' => ['Seller' => ['TaxID' => '5888492'], 'Buyer' => ['TaxID' => 'CF']],
+            'xml_base64' => base64_encode('<GTDocumento><DTE><DatosDTE><DatosEmision><Emisor NITEmisor="1234567"/>'
+                .'</DatosEmision><Certificacion><NumeroAutorizacion>'.$sale->fel_uuid.'</NumeroAutorizacion></Certificacion></DatosDTE></DTE></GTDocumento>'),
+        ]);
+        $sale->update(['electronic_document_id' => $document->id]);
+        $this->get(route('sales.fel-document', $sale))->assertStatus(409)->assertViewIs('sales.fel-print-unavailable')
+            ->assertSee('datos fiscales contradictorios')->assertDontSee('5888492')->assertDontSee('1234567')
+            ->assertDontSee('data-download-pdf', false)->assertDontSee('data:image/png;base64,', false);
+
+        $document->update([
+            'request_payload' => $document->request_payload + ['Header' => ['IssuedDateTime' => '2026-10-01T09:30:00-06:00']],
+            'xml_base64' => base64_encode('<GTDocumento><DTE><DatosDTE><DatosEmision>'
+                .'<DatosGenerales Tipo="FACT" FechaHoraEmision="2026-10-01T16:30:00Z"/><Emisor NITEmisor="5888492"/>'
+                .'<Receptor IDReceptor="CF"/><Totales><GranTotal>88.00</GranTotal></Totales></DatosEmision>'
+                .'<Certificacion><NumeroAutorizacion>'.$sale->fel_uuid.'</NumeroAutorizacion></Certificacion></DatosDTE></DTE></GTDocumento>'),
+        ]);
+        $this->get(route('sales.fel-document', $sale))->assertStatus(409)->assertViewIs('sales.fel-print-unavailable')
+            ->assertSee('datos fiscales contradictorios')->assertDontSee('data-download-pdf', false)->assertDontSee('data:image/png;base64,', false);
+        $this->assertSame('certified', $document->fresh()->status);
+    }
+
+    public function test_fel_print_identity_rejects_xml_with_mismatched_authorization_or_issuer(): void
+    {
+        $payload = ['Header' => ['DocType' => 'FACT'], 'Seller' => ['TaxID' => '116806982', 'Name' => 'Nombre conservado'],
+            'Buyer' => ['TaxID' => 'CF'], 'Totals' => ['GrandTotal' => ['InvoiceTotal' => '80.00']]];
+        $this->assertSame('unavailable', FelPrintIdentity::capture($payload, [], 'expected-authorization')['xml_status']);
+        $this->assertSame('invalid', FelPrintIdentity::capture($payload, [], 'expected-authorization', base64_encode('<DTE'))['xml_status']);
+        foreach ([
+            ['authorization', 'wrong-authorization', '116806982', 'CF', 'FACT', '80.00'],
+            ['nit', 'expected-authorization', '1234567', 'CF', 'FACT', '80.00'],
+            ['receiver', 'expected-authorization', '116806982', '1234567', 'FACT', '80.00'],
+            ['document_type', 'expected-authorization', '116806982', 'CF', 'FCAM', '80.00'],
+            ['total', 'expected-authorization', '116806982', 'CF', 'FACT', '90.00'],
+        ] as [$field, $uuid, $nit, $buyer, $type, $total]) {
+            $xml = '<GTDocumento><DTE><DatosDTE><DatosEmision><DatosGenerales Tipo="'.$type.'"/>'
+                .'<Emisor NITEmisor="'.$nit.'" NombreEmisor="Nombre de otro documento"/><Receptor IDReceptor="'.$buyer.'"/>'
+                .'<Totales><GranTotal>'.$total.'</GranTotal></Totales></DatosEmision>'
+                .'<Certificacion><NumeroAutorizacion>'.$uuid.'</NumeroAutorizacion></Certificacion></DatosDTE></DTE></GTDocumento>';
+            $snapshot = FelPrintIdentity::capture($payload, [], 'expected-authorization', base64_encode($xml));
+            $this->assertSame('Nombre conservado', $snapshot['issuer_name']);
+            $this->assertSame('request_payload', $snapshot['sources']['issuer_name']);
+            $this->assertSame('conflict', $snapshot['xml_status']);
+            $this->assertSame([$field], $snapshot['conflicts']);
+            $this->assertFalse(FelPrintIdentity::usable($snapshot));
+        }
+    }
+
+    public function test_fel_identity_compares_issue_dates_as_instants_and_distinguishes_invalid_and_missing_dates(): void
+    {
+        $xml = static fn (string $attributes) => base64_encode('<GTDocumento><DTE><DatosDTE><DatosEmision>'
+            .'<DatosGenerales Tipo="FACT"'.$attributes.'/><Emisor NITEmisor="5888492"/>'
+            .'<Receptor IDReceptor="CF"/><Totales><GranTotal>88.00</GranTotal></Totales></DatosEmision>'
+            .'<Certificacion><NumeroAutorizacion>auth</NumeroAutorizacion><FechaHoraCertificacion>2026-10-01T16:00:00Z</FechaHoraCertificacion>'
+            .'</Certificacion></DatosDTE></DTE></GTDocumento>');
+        $payload = ['Header' => ['IssuedDateTime' => '2026-10-01T09:30:00-06:00']];
+        $equivalent = FelPrintIdentity::capture($payload, [], 'auth', $xml(' FechaHoraEmision="2026-10-01T15:30:00Z"'));
+        $this->assertSame('matched', $equivalent['xml_status']);
+        $this->assertSame('valid', $equivalent['issue_date_status']);
+        $this->assertSame('certified_xml', $equivalent['sources']['issued_at']);
+        $payloadOnly = FelPrintIdentity::capture($payload, [], 'auth', $xml(''));
+        $this->assertSame('2026-10-01T09:30:00-06:00', $payloadOnly['issued_at']);
+        $this->assertSame('request_payload', $payloadOnly['sources']['issued_at']);
+        $conflict = FelPrintIdentity::capture($payload, [], 'auth', $xml(' FechaHoraEmision="2026-10-01T16:30:00Z"'));
+        $this->assertSame('conflict', $conflict['issue_date_status']);
+        $this->assertSame(['issued_at'], $conflict['conflicts']);
+        $this->assertFalse(FelPrintIdentity::usable($conflict));
+        $missing = FelPrintIdentity::capture([], [], 'auth', $xml(''));
+        $this->assertSame('missing', $missing['issue_date_status']);
+        $this->assertArrayNotHasKey('issued_at', $missing);
+        $this->assertTrue(FelPrintIdentity::usable($missing));
+        $invalid = FelPrintIdentity::capture($payload, [], 'auth', $xml(' FechaHoraEmision="2026-02-31T09:30:00"'));
+        $this->assertSame('invalid', $invalid['issue_date_status']);
+        $this->assertSame('invalid', $invalid['issue_date_sources']['certified_xml']);
+        $this->assertFalse(FelPrintIdentity::usable($invalid));
+        $recovered = FelPrintIdentity::capture(
+            ['Header' => ['IssuedDateTime' => '2026-02-31T09:30:00']], [], 'auth',
+            $xml(' FechaHoraEmision="2026-10-01T15:30:00Z"'),
+        );
+        $this->assertSame('invalid', $recovered['issue_date_sources']['request_payload']);
+        $this->assertSame('valid', $recovered['issue_date_status']);
+        $this->assertSame('certified_xml', $recovered['sources']['issued_at']);
+        $this->assertTrue(FelPrintIdentity::usable($recovered));
+    }
+
+    public function test_fel_qr_failure_blocks_printing_until_retry_without_changing_the_sale(): void
+    {
+        $this->withoutVite();
+        [$business, $user] = $this->tenant(country: 'GT', modules: ['pos', 'fel_gt'], role: 'owner');
+        $this->felSettings($business);
+        $sale = Sale::create([
+            'business_id' => $business->id, 'customer_name' => 'Consumidor Final', 'total' => 80,
+            'payment_method' => 'cash', 'document_type' => 'invoice', 'status' => 'completed',
+            'certification_status' => 'certified', 'fel_uuid' => '851D92FD-166F-4CFE-925C-ADC0ABB4260D',
+        ]);
+        $document = ElectronicDocument::create([
+            'business_id' => $business->id, 'sale_id' => $sale->id, 'provider' => 'digifact',
+            'environment' => 'test', 'document_type' => 'invoice', 'status' => 'certified', 'uuid' => $sale->fel_uuid,
+            'request_payload' => ['Seller' => ['TaxID' => '5888492', 'Name' => 'Emisor histórico'], 'Buyer' => ['TaxID' => 'CF']],
+        ]);
+        $sale->update(['electronic_document_id' => $document->id]);
+
+        $attempts = 0;
+        $writer = Mockery::mock(WriterInterface::class);
+        $writer->shouldReceive('write')->twice()->andReturnUsing(function (QrCodeInterface $qr) use (&$attempts) {
+            if (++$attempts === 1) {
+                throw new \RuntimeException('QR generation unavailable');
+            }
+
+            return (new PngWriter)->write($qr);
+        });
+        $this->app->instance(FelVerificationQr::class, new FelVerificationQr($writer));
+        Http::fake();
+        $url = URL::temporarySignedRoute('sales.fel-document', now()->addMinutes(10), ['sale' => $sale->id, 'trace_id' => (string) Str::uuid()]);
+        $this->actingAs($user)->get($url)->assertStatus(503)
+            ->assertViewIs('sales.fel-print-unavailable')
+            ->assertSee(parse_url($url, PHP_URL_PATH).'?'.parse_url($url, PHP_URL_QUERY))
+            ->assertSee('Reintentar impresión')
+            ->assertDontSee('window.print()', false)
+            ->assertDontSee('data-download-pdf', false);
+        $this->assertSame('completed', $sale->fresh()->status);
+        $this->assertSame('certified', $sale->fresh()->certification_status);
+        $this->get($url)->assertOk()->assertSee('data:image/png;base64,', false);
+        Http::assertNothingSent();
+    }
+
+    public function test_fel_qr_keeps_signed_access_and_tenant_and_branch_isolation(): void
+    {
+        $this->withoutVite();
+        [$business, $user] = $this->tenant(country: 'GT', modules: ['pos', 'fel_gt', 'branches'], role: 'cashier');
+        [$foreignBusiness] = $this->tenant(country: 'GT', modules: ['pos', 'fel_gt']);
+        $this->felSettings($business);
+        TenantSetting::query()->where('business_id', $business->id)->update(['use_branches' => true]);
+        $main = BranchInventory::defaultBranchForBusiness($business);
+        $other = Branch::create(['business_id' => $business->id, 'name' => 'Otra sucursal', 'code' => 'OTHER', 'is_active' => true]);
+        app(BranchAccessService::class)->replaceAccess($user, false, [$main->id], $main->id);
+        $attributes = ['customer_name' => 'Consumidor Final', 'total' => 80, 'payment_method' => 'cash',
+            'document_type' => 'invoice', 'status' => 'completed', 'certification_status' => 'certified'];
+        $allowed = Sale::create($attributes + ['business_id' => $business->id, 'branch_id' => $main->id]);
+        $document = ElectronicDocument::create(['business_id' => $business->id, 'sale_id' => $allowed->id,
+            'status' => 'certified', 'provider' => 'digifact', 'environment' => 'test', 'document_type' => 'FACT',
+            'uuid' => '851D92FD-166F-4CFE-925C-ADC0ABB4260D',
+            'request_payload' => ['Seller' => ['TaxID' => '5888492', 'Name' => 'Emisor histórico'], 'Buyer' => ['TaxID' => 'CF']]]);
+        $allowed->update(['electronic_document_id' => $document->id]);
+        $otherSale = Sale::create($attributes + ['business_id' => $business->id, 'branch_id' => $other->id]);
+        $foreign = Sale::create($attributes + ['business_id' => $foreignBusiness->id]);
+        $writer = Mockery::mock(WriterInterface::class);
+        $writer->shouldReceive('write')->once()->with(Mockery::on(
+            fn (QrCodeInterface $qr) => str_contains($qr->getData(), 'numero='.$document->uuid.'|emisor=')
+        ))->andReturnUsing(fn (QrCodeInterface $qr) => (new PngWriter)->write($qr));
+        $this->app->instance(FelVerificationQr::class, new FelVerificationQr($writer));
+        $signed = fn (Sale $sale) => URL::temporarySignedRoute('sales.fel-document', now()->addMinutes(10), ['sale' => $sale->id]);
+        $this->actingAs($user->refresh())->get(route('sales.fel-document', $allowed))->assertForbidden();
+        $this->get($signed($otherSale))->assertForbidden();
+        $this->get($signed($foreign))->assertForbidden();
+        $this->get($signed($allowed))->assertOk()->assertSee('data:image/png;base64,', false);
+    }
+
+    public function test_business_logo_print_sources_preserve_branch_business_and_setting_precedence(): void
+    {
+        [$business] = $this->tenant(modules: ['pos'], role: 'owner');
+        $branch = BranchInventory::defaultBranchForBusiness($business);
+        $setting = TenantSetting::query()->where('business_id', $business->id)->firstOrFail();
+        $setting->update(['company_logo_url' => 'https://example.test/setting.png']);
+        $branch->update(['logo_url' => 'https://example.test/branch.png']);
+        $this->assertSame($setting->company_logo_url, BusinessLogo::forPrint($business, $branch));
+        $business->update(['logo_url' => 'https://example.test/business.png']);
+        $this->assertSame($business->logo_url, BusinessLogo::forPrint($business, $branch));
+        TenantModule::create(['business_id' => $business->id, 'module' => 'branches', 'is_enabled' => true, 'enabled_at' => now()]);
+        $this->assertSame($branch->logo_url, BusinessLogo::forPrint($business, $branch));
+        $this->assertSame($branch->logo_url, BusinessLogo::printSources(BusinessLogo::forPrint($business, $branch), 'ticket')['logo_original_url']);
     }
 
     public function test_pos_prewarm_refreshes_missing_fel_token_silently(): void
@@ -6417,7 +6746,8 @@ class CriticalPosFelFlowTest extends TestCase
         $this->assertSame('2.6250', $line->fresh()->qty_reserved);
     }
 
-    public function test_unknown_credit_reservation_fel_intent_keeps_its_snapshot_line_exclusive(): void
+    #[\PHPUnit\Framework\Attributes\DataProvider('creditSnapshotFiscalStatuses')]
+    public function test_unknown_credit_reservation_fel_intent_keeps_its_snapshot_line_exclusive(string $status): void
     {
         [$business, $user] = $this->tenant(country: 'GT', modules: ['pos', 'cash_register', 'credits', 'fel_gt'], role: 'owner', allowInvoices: true, enableCredits: true);
         $this->felSettings($business);
@@ -6431,13 +6761,7 @@ class CriticalPosFelFlowTest extends TestCase
         $line = CreditReceiptLine::query()->sole();
         $customer = $line->receipt()->firstOrFail()->customer()->firstOrFail();
         $this->openCashRegister($business, $user);
-        $digifact = Mockery::mock(DigifactInvoiceService::class);
-        $digifact->shouldReceive('buildIntentPayload')->once()->andReturn([
-            'Header' => ['IssuedDateTime' => now('America/Guatemala')->format('Y-m-d\\TH:i:sP')],
-        ]);
-        $digifact->shouldReceive('certifyIntent')->once()->andThrow(new FelException('Timeout de certificación simulado.'));
-        $this->app->instance(DigifactInvoiceService::class, $digifact);
-        $this->app->forgetInstance(FiscalDocumentIntentService::class);
+        $this->mockPosFiscalStatus($status);
 
         $payload = $this->salePayload(
             $product,
@@ -6454,53 +6778,45 @@ class CriticalPosFelFlowTest extends TestCase
             itemOverrides: ['credit_line_id' => $line->id],
         );
 
-        $this->actingAs($user)->from(route('sales.create'))->post(route('sales.store'), $payload)
-            ->assertSessionHasNoErrors()
-            ->assertSessionHas('warning');
+        $initial = $this->actingAs($user)->from(route('sales.create'))->post(route('sales.store'), $payload)
+            ->assertRedirect(route('sales.create'));
+        if (in_array($status, [FiscalDocumentIntent::UNKNOWN, FiscalDocumentIntent::RETRYABLE], true)) {
+            $initial->assertSessionHasNoErrors()->assertSessionHas('warning');
+        } else {
+            $initial->assertSessionHasErrors($status === FiscalDocumentIntent::REJECTED ? 'fiscal_intent_status' : 'document_type');
+        }
+        $this->assertPosFiscalStatus($status, FiscalDocumentIntent::query()->sole());
 
-        $second = $payload;
-        $second['idempotency_key'] = 'credit-snapshot-held-'.uniqid();
-        $this->actingAs($user)->from(route('sales.create'))->post(route('sales.store'), $second)
-            ->assertSessionHasErrors('items');
-
-        $intent = FiscalDocumentIntent::query()->sole();
-        $this->assertSame(FiscalDocumentIntent::UNKNOWN, $intent->status);
-
-        // Regression: durable FEL holds must also block the *ordinary* sale
-        // route, which otherwise sees the unchanged qty_pending after a timeout.
-        foreach ([
-            FiscalDocumentIntent::UNKNOWN,
-            FiscalDocumentIntent::PENDING,
-            FiscalDocumentIntent::CERTIFIED,
-            FiscalDocumentIntent::RETRYABLE,
-        ] as $status) {
-            $intent->update(['status' => $status]);
-            $ordinary = [
-                ...$payload,
-                'document_type' => 'receipt',
-                'idempotency_key' => 'held-credit-ordinary-'.$status.'-'.uniqid(),
-            ];
-            $this->actingAs($user)
-                ->from(route('sales.create'))
-                ->post(route('sales.store'), $ordinary)
+        if ($status !== FiscalDocumentIntent::REJECTED) {
+            $this->post(route('sales.store'), [...$payload, 'idempotency_key' => 'credit-snapshot-held-'.uniqid()])
                 ->assertSessionHasErrors('items');
-
-            $this->assertDatabaseCount('sales', 0);
-            $this->assertDatabaseCount('credit_receipt_line_invoice', 0);
-            $this->assertSame('2.2500', (string) $line->fresh()->qty_pending);
         }
 
+        $this->assertDatabaseCount('sales', 0);
+        $this->assertDatabaseCount('credit_receipt_line_invoice', 0);
         $this->assertDatabaseCount('stock_movements', 0);
+        $this->assertDatabaseCount('sale_payments', 0);
+        $this->assertDatabaseCount('cash_movements', 0);
+        $this->assertSame('2.2500', (string) $line->fresh()->qty_pending);
 
-        // A definitively rejected intent no longer reserves the line. This
-        // simulates an already-proven fiscal rejection without calling Digifact.
-        $intent->update(['status' => FiscalDocumentIntent::REJECTED]);
-        $ordinary['idempotency_key'] = 'released-credit-ordinary-'.uniqid();
-        $this->actingAs($user)
-            ->from(route('sales.create'))
-            ->post(route('sales.store'), $ordinary)
-            ->assertSessionHasNoErrors();
+        $ordinary = $this->from(route('sales.create'))->post(route('sales.store'), [
+            ...$payload,
+            'document_type' => 'receipt',
+            'idempotency_key' => 'credit-ordinary-'.$status.'-'.uniqid(),
+        ]);
+        if ($status !== FiscalDocumentIntent::REJECTED) {
+            $ordinary->assertSessionHasErrors('items');
+            $this->assertDatabaseCount('sales', 0);
+            $this->assertDatabaseCount('credit_receipt_line_invoice', 0);
+            $this->assertDatabaseCount('stock_movements', 0);
+            $this->assertDatabaseCount('sale_payments', 0);
+            $this->assertDatabaseCount('cash_movements', 0);
+            $this->assertSame('2.2500', (string) $line->fresh()->qty_pending);
 
+            return;
+        }
+
+        $ordinary->assertSessionHasNoErrors();
         $this->assertDatabaseCount('sales', 1);
         $this->assertDatabaseCount('credit_receipt_line_invoice', 1);
         $this->assertSame('1.2495', (string) $line->fresh()->qty_pending);
@@ -7390,7 +7706,7 @@ class CriticalPosFelFlowTest extends TestCase
             $settings->refresh(),
         );
 
-        $this->assertSame('Blunk Test', $payload['Seller']['Name']);
+        $this->assertSame('Razón Social de Prueba, S.A.', $payload['Seller']['Name']);
         $this->assertSame('10', $payload['Seller']['BranchInfo']['Code']);
         $this->assertSame('Sucursal Principal FEL', $payload['Seller']['BranchInfo']['Name']);
         $this->assertSame('1 avenida 1-01', $payload['Seller']['BranchInfo']['AddressInfo']['Address']);
@@ -7430,7 +7746,7 @@ class CriticalPosFelFlowTest extends TestCase
         $payload = app(DigifactNucJsonBuilder::class)
             ->buildInvoicePayload($this->invoiceSale($business, $branchB), $settings->refresh());
 
-        $this->assertSame('Blunk Test', $payload['Seller']['Name']);
+        $this->assertSame('Razón Social de Prueba, S.A.', $payload['Seller']['Name']);
         $this->assertSame('2', $payload['Seller']['BranchInfo']['Code']);
         $this->assertSame('Establecimiento B', $payload['Seller']['BranchInfo']['Name']);
         $this->assertSame('Direccion B', $payload['Seller']['BranchInfo']['AddressInfo']['Address']);
@@ -8495,7 +8811,8 @@ class CriticalPosFelFlowTest extends TestCase
             'raw' => ['GUID' => 'FEL-PROVISIONAL-UUID', 'Serie' => 'A', 'Numero' => '1'],
         ]);
         $invoice = Mockery::mock(DigifactInvoiceService::class);
-        $invoice->shouldReceive('extractCertificationIdentifiers')->once()->andReturn([
+        $invoice->shouldNotReceive('certifyIntent');
+        $invoice->shouldReceive('extractCertificationIdentifiers')->twice()->andReturn([
             'uuid' => 'FEL-PROVISIONAL-UUID',
             'series' => 'A',
             'number' => '1',
@@ -8730,6 +9047,7 @@ class CriticalPosFelFlowTest extends TestCase
             'status' => 'certified',
             'uuid' => $sale->fel_uuid,
             'issued_at' => $sale->fel_issued_at,
+            'request_payload' => ['Seller' => ['TaxID' => '5888492'], 'Buyer' => ['TaxID' => $sale->customer_doc_number ?: 'CF']],
         ]);
         $sale->update(['electronic_document_id' => $document->id]);
         config(['digifact.cancel_invoice_enabled' => true]);
@@ -9648,6 +9966,75 @@ class CriticalPosFelFlowTest extends TestCase
             ->value('stock'));
     }
 
+    private function mockPosFiscalStatus(string $status): void
+    {
+        $invoice = Mockery::mock(DigifactInvoiceService::class);
+        $invoice->shouldReceive('buildIntentPayload')->once()->andReturn([
+            'Header' => ['IssuedDateTime' => now('America/Guatemala')->format('Y-m-d\\TH:i:sP')],
+        ]);
+        if ($status === FiscalDocumentIntent::PENDING) {
+            $invoice->shouldNotReceive('certifyIntent');
+        } else {
+            $dispatch = $invoice->shouldReceive('certifyIntent')->once();
+            match ($status) {
+                FiscalDocumentIntent::CERTIFIED => $dispatch->andReturnUsing($this->successfulIntentCertification('FEL-WAITING-LOCAL-FINALIZATION')),
+                FiscalDocumentIntent::REJECTED => $dispatch->andThrow(new FelProviderRejectedException(
+                    'Rechazo fiscal explícito.', responsePayload: ['code' => 'REJECTED'],
+                )),
+                default => $dispatch->andThrow(new FelException('Timeout de certificación simulado.')),
+            };
+        }
+
+        $reconciliation = Mockery::mock(DigifactReconciliationService::class);
+        $reconciliation->shouldNotReceive('findByInternalReference');
+        $service = Mockery::mock(FiscalDocumentIntentService::class, [$invoice, $reconciliation])->makePartial();
+        if ($status === FiscalDocumentIntent::PENDING) {
+            // Pause the checkout between creating its durable hold and claiming the dispatch.
+            $service->shouldReceive('certify')->once()->andReturnUsing(fn (FiscalDocumentIntent $intent) => $intent);
+        } elseif ($status === FiscalDocumentIntent::CERTIFIED) {
+            $service->shouldReceive('finalize')->once()->andThrow(new \RuntimeException('Finalización local interrumpida.'));
+        }
+        $this->app->instance(DigifactInvoiceService::class, $invoice);
+        $this->app->instance(FiscalDocumentIntentService::class, $service);
+    }
+
+    private function assertPosFiscalStatus(string $status, FiscalDocumentIntent $intent): void
+    {
+        if ($status === FiscalDocumentIntent::PENDING) {
+            $this->assertSame($status, $intent->status);
+            $this->assertTrue($intent->certification_send_ready);
+            $this->assertNull($intent->certification_dispatched_at);
+            $this->assertNull($intent->certification_dispatch);
+
+            return;
+        }
+
+        $this->assertFalse($intent->certification_send_ready);
+        $this->assertNotNull($intent->certification_dispatched_at);
+        $dispatch = $intent->certification_dispatch;
+        $this->assertSame($intent->internal_reference, $dispatch['reference']);
+        if ($status === FiscalDocumentIntent::RETRYABLE) {
+            // Model a legacy retryable record without removing the durable dispatch.
+            $this->assertSame(FiscalDocumentIntent::UNKNOWN, $intent->status);
+            $intent->update([
+                'status' => FiscalDocumentIntent::RETRYABLE,
+                'negative_reconciliation_count' => 3,
+                'last_reconciliation_result' => ['outcome' => 'not_found', 'response' => ['found' => false]],
+            ]);
+            $this->assertSame($status, app(FiscalDocumentIntentService::class)->certify($intent)->status);
+            $this->assertSame($dispatch, $intent->fresh()->certification_dispatch);
+        }
+        $this->assertSame($status, $intent->status);
+        $this->assertNull($intent->finalized_sale_id);
+        if ($status === FiscalDocumentIntent::CERTIFIED) {
+            $this->assertNotNull($intent->certified_at);
+            $this->assertSame('FEL-WAITING-LOCAL-FINALIZATION', data_get($intent->certification_dispatch_response, 'RESPONSE.0.UUID'));
+            $this->assertSame('Finalización local interrumpida.', $intent->last_finalization_error);
+        } elseif ($status === FiscalDocumentIntent::REJECTED) {
+            $this->assertSame(['code' => 'REJECTED'], $intent->certification_dispatch_response);
+        }
+    }
+
     private function unknownFiscalIntent(Business $business, User $user, bool $sendReady = false): FiscalDocumentIntent
     {
         return FiscalDocumentIntent::query()->create([
@@ -9690,6 +10077,7 @@ class CriticalPosFelFlowTest extends TestCase
             'status' => 'certified',
             'uuid' => $sale->fel_uuid,
             'issued_at' => $sale->fel_issued_at,
+            'request_payload' => ['Seller' => ['TaxID' => '5888492'], 'Buyer' => ['TaxID' => $sale->customer_doc_number ?: 'CF']],
         ]);
         $sale->update(['electronic_document_id' => $document->id]);
         config(['digifact.cancel_invoice_enabled' => true]);
@@ -9907,7 +10295,7 @@ class CriticalPosFelFlowTest extends TestCase
             'provider' => 'digifact',
             'environment' => 'test',
             'enabled' => $enabled,
-            'issuer_tax_id' => '5888492',
+            'issuer_tax_id' => '5888492', 'issuer_name' => 'Razón Social de Prueba, S.A.',
             'username' => 'TESTUSER',
             'password' => 'secret',
             'test_base_url' => 'https://testnucgt.digifact.com/api',

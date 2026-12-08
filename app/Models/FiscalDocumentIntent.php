@@ -17,16 +17,19 @@ class FiscalDocumentIntent extends Model
     protected $fillable = [
         'business_id', 'branch_id', 'finalized_sale_id', 'cash_register_session_id', 'credit_customer_id', 'credit_hold_amount', 'created_by', 'country', 'provider',
         'environment', 'document_type', 'operation_type', 'internal_reference',
-        'idempotency_key', 'operation_fingerprint', 'status', 'operation_payload', 'fiscal_payload',
+        'idempotency_key', 'operation_fingerprint', 'status', 'operation_payload', 'fiscal_payload', 'fiscal_identity_context',
         'provider_response', 'negative_reconciliation_count', 'last_reconciliation_at',
         'next_reconciliation_at', 'last_reconciliation_result', 'last_reconciliation_error', 'last_finalization_error',
         'certified_at', 'finalized_at', 'provisional_accepted_at', 'provisional_accepted_by',
         'certification_send_ready', 'certification_dispatched_at', 'certification_dispatch', 'certification_dispatch_response',
     ];
 
+    protected $hidden = ['fiscal_identity_context'];
+
     protected $casts = [
         'operation_payload' => 'array',
         'fiscal_payload' => 'array',
+        'fiscal_identity_context' => 'array',
         'provider_response' => 'array',
         'last_reconciliation_result' => 'array',
         'negative_reconciliation_count' => 'integer',

@@ -21,6 +21,7 @@ use App\Services\Credits\CreditReservationCommercialInvoice;
 use App\Services\Credits\CreditReservationInvoiceAllocationService;
 use App\Services\Credits\CreditReservationInvoicePlanService;
 use App\Services\Fel\FelException;
+use App\Services\Fel\FelPrintIdentity;
 use App\Services\Fel\FelProviderRejectedException;
 use App\Services\Fel\Providers\Digifact\DigifactInvoiceService;
 use App\Services\Fel\Providers\Digifact\DigifactNit;
@@ -113,6 +114,7 @@ class FiscalDocumentIntentService
                     'certification_send_ready' => true,
                     'operation_payload' => $snapshot,
                     'fiscal_payload' => $fiscalPayload,
+                    'fiscal_identity_context' => FelPrintIdentity::context($sale->business?->tenantFelSetting),
                     'next_reconciliation_at' => now()->addMinutes(5),
                 ]);
 
@@ -183,6 +185,7 @@ class FiscalDocumentIntentService
                 'certification_send_ready' => true,
                 'operation_payload' => $snapshot,
                 'fiscal_payload' => $this->invoiceService->buildIntentPayload($sale, $reference),
+                'fiscal_identity_context' => FelPrintIdentity::context($sale->business?->tenantFelSetting),
                 'next_reconciliation_at' => now()->addMinutes(5),
             ]);
         });
@@ -234,6 +237,7 @@ class FiscalDocumentIntentService
                 'certification_send_ready' => true,
                 'operation_payload' => ['existing_sale_id' => $sale->id],
                 'fiscal_payload' => $payload,
+                'fiscal_identity_context' => FelPrintIdentity::context($sale->business?->tenantFelSetting),
                 'next_reconciliation_at' => now()->addMinutes(5),
             ]);
         });
@@ -280,6 +284,7 @@ class FiscalDocumentIntentService
                 'status' => FiscalDocumentIntent::CERTIFIED,
                 'provider_response' => $certification['response_payload'],
                 'certification_dispatch_response' => $certification['response_payload'],
+                'fiscal_identity_context' => $this->certifiedIdentityContext($intent, $certification['identifiers'] ?? []),
                 'certified_at' => $certification['identifiers']['certification_date'] ?? now(),
                 'last_reconciliation_error' => null,
             ]);
@@ -360,6 +365,7 @@ class FiscalDocumentIntentService
             $intent = $this->persistCertification($intent, [
                 'status' => FiscalDocumentIntent::CERTIFIED,
                 'provider_response' => $result['raw'],
+                'fiscal_identity_context' => $this->certifiedIdentityContext($intent, $this->invoiceService->extractCertificationIdentifiers($result['raw'])),
                 'certified_at' => now(),
                 'last_reconciliation_at' => now(),
                 'last_reconciliation_result' => ['outcome' => 'found', 'response' => $result],
@@ -376,6 +382,18 @@ class FiscalDocumentIntentService
     public function retry(FiscalDocumentIntent $intent): FiscalDocumentIntent
     {
         return $this->reconcile($intent);
+    }
+
+    private function certifiedIdentityContext(FiscalDocumentIntent $intent, array $identifiers): array
+    {
+        $context = $intent->fiscal_identity_context ?? [];
+        $context['snapshot'] = FelPrintIdentity::capture($intent->fiscal_payload ?? [], $context,
+            (string) ($identifiers['uuid'] ?? ''), $identifiers['xml_base64'] ?? null);
+        if (in_array($context['snapshot']['xml_status'], ['invalid', 'conflict'], true)) {
+            $context['review_xml_base64'] = $identifiers['xml_base64'];
+        }
+
+        return $context;
     }
 
     private function persistCertification(FiscalDocumentIntent $intent, array $evidence): FiscalDocumentIntent
@@ -678,7 +696,9 @@ class FiscalDocumentIntentService
             'number' => $ids['number'] ?? $document->number,
             'certification_date' => $ids['certification_date'] ?? $intent->certified_at,
             'issued_at' => $this->frozenIssuedAt($intent),
-            'request_payload' => $intent->fiscal_payload,
+            'request_payload' => $document->request_payload ?? $intent->fiscal_payload,
+            'fiscal_identity' => $document->fiscal_identity ?? FelPrintIdentity::forIntent($intent, $ids, $document),
+            'xml_base64' => $document->xml_base64 ?? ($intent->fiscal_identity_context['review_xml_base64'] ?? null),
             'response_payload' => $intent->provider_response,
             'error_message' => null,
         ])->save();
@@ -1511,7 +1531,9 @@ class FiscalDocumentIntentService
             'number' => $ids['number'] ?? $document->number,
             'certification_date' => $ids['certification_date'] ?? $intent->certified_at,
             'issued_at' => $this->frozenIssuedAt($intent),
-            'request_payload' => $intent->fiscal_payload,
+            'request_payload' => $document->request_payload ?? $intent->fiscal_payload,
+            'fiscal_identity' => $document->fiscal_identity ?? FelPrintIdentity::forIntent($intent, $ids, $document),
+            'xml_base64' => $document->xml_base64 ?? ($intent->fiscal_identity_context['review_xml_base64'] ?? null),
             'response_payload' => $intent->provider_response,
             'error_message' => null,
         ])->save();

@@ -406,14 +406,52 @@ class RouteFelCommercialCorrectionTest extends TestCase
         $url = route('routes.delivery-entries.commercial-corrections.preview', $entry);
         $item = $sale->items()->sole();
         $payload = ['sale_id' => $sale->id, 'items' => [['product_id' => $item->product_id, 'quantity' => 4]]];
-        $document->update(['request_payload' => ['Header' => ['DocType' => 'FCAM']]]);
+        $original = $document->request_payload;
+        $document->update(['request_payload' => array_replace($original, ['Header' => ['DocType' => 'FCAM']])]);
         $this->actingAs($actor)->postJson($url, $payload)->assertUnprocessable()->assertJsonValidationErrors('sale_id');
-        $document->update(['request_payload' => ['Header' => ['DocType' => 'FACT']]]);
+        $document->update(['request_payload' => $original]);
         $sale->payments()->create(['business_id' => $sale->business_id, 'method' => 'transfer', 'amount' => 60]);
         $sale->update(['payment_status' => 'paid', 'amount_paid' => 60]);
         $this->postJson($url, $payload)->assertUnprocessable()->assertJsonValidationErrors('sale_id');
         $this->assertDatabaseCount('route_fel_correction_plans', 0);
         $this->assertDatabaseCount('fel_cancellation_requests', 0);
+        Http::assertNothingSent();
+    }
+
+    public function test_route_correction_prepares_cancellation_from_historical_issuer_and_buyer(): void
+    {
+        [$actor, , $sale, $document] = $this->certifiedRoute();
+        $settings = TenantFelSetting::query()->where('business_id', $sale->business_id)->sole();
+        $settings->update(['affiliate_type' => 'GEN', 'test_base_url' => 'https://testnucgt.digifact.com/api']);
+        \App\Models\TenantFelPhrase::query()->create([
+            'business_id' => $sale->business_id, 'tenant_fel_setting_id' => $settings->id,
+            'data_identifier' => '1', 'phrase_type' => '1', 'scenario_code' => '2',
+            'type_data' => '1', 'type_value' => '1', 'scenario_data' => '1', 'scenario_value' => '2',
+        ]);
+        $payload = $document->request_payload;
+        $payload['Buyer']['TaxID'] = '1234567';
+        $payload['Header']['IssuedDateTime'] = '2026-10-01T09:30:00-06:00';
+        $document->update(['request_payload' => $payload]);
+        $sale->update(['customer_doc_number' => '9999999']);
+        TenantFelSetting::query()->where('business_id', $sale->business_id)->update(['issuer_name' => 'Emisor actual']);
+        Http::fake();
+
+        $cancellation = app(FelCancellationRequestService::class)
+            ->validateRouteCorrectionOrigin($document->fresh(), $actor, 'Corrección de productos');
+        $this->assertSame('5888492', $cancellation['Taxid']);
+        $this->assertSame('1234567', $cancellation['IdReceptor']);
+        $this->assertSame('2026-10-01T09:30:00', $cancellation['FechaEmisionDocumentoAnular']);
+        $document->update(['xml_base64' => base64_encode('<GTDocumento><DTE><DatosDTE><DatosEmision>'
+            .'<DatosGenerales Tipo="FACT" FechaHoraEmision="2026-10-01T16:30:00Z"/><Emisor NITEmisor="5888492"/>'
+            .'<Receptor IDReceptor="1234567"/><Totales><GranTotal>60.00</GranTotal></Totales></DatosEmision>'
+            .'<Certificacion><NumeroAutorizacion>'.self::ORIGINAL.'</NumeroAutorizacion></Certificacion></DatosDTE></DTE></GTDocumento>')]);
+        try {
+            app(FelCancellationRequestService::class)
+                ->validateRouteCorrectionOrigin($document->fresh(), $actor, 'Corrección de productos');
+            $this->fail('La fecha contradictoria debe bloquear la corrección FEL.');
+        } catch (FelException $exception) {
+            $this->assertStringContainsString('requiere reconciliación', $exception->getMessage());
+        }
         Http::assertNothingSent();
     }
 
@@ -426,12 +464,16 @@ class RouteFelCommercialCorrectionTest extends TestCase
         TenantModule::query()->create(['business_id' => $business->id, 'module' => 'fel_gt', 'is_enabled' => true, 'enabled_at' => now()]);
         TenantFelSetting::query()->create([
             'business_id' => $business->id, 'enabled' => true, 'provider' => 'digifact', 'environment' => 'test',
-            'issuer_tax_id' => '5888492', 'username' => 'demo', 'password' => 'demo', 'cancel_contingency_enabled' => true,
+            'issuer_tax_id' => '5888492', 'issuer_name' => 'Razón Social de Prueba, S.A.', 'username' => 'demo', 'password' => 'demo', 'cancel_contingency_enabled' => true,
         ]);
         $document = ElectronicDocument::query()->create([
             'business_id' => $business->id, 'sale_id' => $sale->id, 'provider' => 'digifact', 'environment' => 'test',
             'document_type' => 'invoice', 'uuid' => self::ORIGINAL, 'status' => 'certified', 'issued_at' => '2026-10-01 15:30:00',
-            'request_payload' => ['Header' => ['DocType' => 'FACT']],
+            'request_payload' => [
+                'Header' => ['DocType' => 'FACT', 'IssuedDateTime' => '2026-10-01T09:30:00-06:00'],
+                'Seller' => ['TaxID' => '5888492'],
+                'Buyer' => ['TaxID' => 'CF'],
+            ],
         ]);
         $sale->update(['document_type' => 'invoice', 'certification_status' => 'certified', 'fel_status' => 'CERTIFIED',
             'fel_uuid' => self::ORIGINAL, 'electronic_document_id' => $document->id]);

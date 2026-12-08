@@ -25,6 +25,7 @@ class ElectronicDocument extends Model
         'request_payload',
         'response_payload',
         'metadata',
+        'fiscal_identity',
         'xml_base64',
         'pdf_base64',
         'html',
@@ -36,12 +37,15 @@ class ElectronicDocument extends Model
         'created_by',
     ];
 
+    protected $hidden = ['xml_base64'];
+
     protected $casts = [
         'certification_date' => 'datetime',
         'issued_at' => 'datetime',
         'request_payload' => 'array',
         'response_payload' => 'array',
         'metadata' => 'array',
+        'fiscal_identity' => 'array',
         'cancelled_at' => 'datetime',
         'cancellation_request_payload' => 'array',
         'cancellation_response_payload' => 'array',
@@ -66,6 +70,11 @@ class ElectronicDocument extends Model
     public function attempts(): HasMany
     {
         return $this->hasMany(FelCertificationAttempt::class);
+    }
+
+    public function fiscalIdentityEvidence(): HasMany
+    {
+        return $this->hasMany(FelFiscalIdentityEvidence::class);
     }
 
     public function cancellationRequest(): HasOne

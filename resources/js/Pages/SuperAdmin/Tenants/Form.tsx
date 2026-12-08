@@ -30,6 +30,7 @@ type FelSettings = {
     cancel_contingency_enabled?: boolean;
     environment: 'test' | 'production';
     issuer_tax_id: string | null;
+    issuer_name: string | null;
     username: string | null;
     test_base_url: string | null;
     production_base_url: string | null;
@@ -167,6 +168,7 @@ export default function Form({
         fel_cancel_contingency_enabled: felSettings.cancel_contingency_enabled ?? false,
         fel_environment: felSettings.environment ?? 'test',
         fel_issuer_tax_id: felSettings.issuer_tax_id ?? '',
+        fel_issuer_name: felSettings.issuer_name ?? '',
         fel_username: felSettings.username ?? '',
         fel_password: '',
         fel_test_base_url: felSettings.test_base_url ?? 'https://testnucgt.digifact.com/api',
@@ -831,6 +833,9 @@ export default function Form({
                                     <option value="test">Test</option>
                                     <option value="production">Producción</option>
                                 </select>
+                            </Field>
+                            <Field label="Razón social del emisor" error={errors.fel_issuer_name}>
+                                <TextInput className={inputClass} value={data.fel_issuer_name} onChange={(e) => setData('fel_issuer_name', e.target.value)} />
                             </Field>
                             <Field label="NIT emisor" error={errors.fel_issuer_tax_id}>
                                 <TextInput className={inputClass} value={data.fel_issuer_tax_id} onChange={(e) => setData('fel_issuer_tax_id', e.target.value)} />

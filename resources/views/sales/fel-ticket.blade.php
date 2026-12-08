@@ -24,7 +24,10 @@
             gap: 6px;
         }
         .money { white-space: nowrap; }
-        .qr { display: block; height: 80px; margin: 6px auto; width: 80px; }
+        .qr { display: block; height: 34mm; margin: 6px auto; width: 34mm; image-rendering: pixelated; }
+        @if (blank($fel['qr_url']))
+        @media print { body { display: none; } }
+        @endif
     </style>
 </head>
 <body>
@@ -56,11 +59,16 @@
 @endphp
 <div class="toolbar no-print">
     <button type="button" onclick="window.close()">Cerrar</button>
-    @include('print.partials.pdf-download-button', ['target' => '.ticket', 'filename' => 'factura-fel-'.$fel['series'].'-'.$fel['number'].'.pdf', 'kind' => 'ticket', 'widthMm' => 80, 'marginMm' => 4])
+    @if (filled($fel['qr_url']))
+        @include('print.partials.pdf-download-button', ['target' => '.ticket', 'filename' => 'factura-fel-'.$fel['series'].'-'.$fel['number'].'.pdf', 'kind' => 'ticket', 'widthMm' => 80, 'marginMm' => 4])
+    @endif
     @include('print.partials.delivery-print-toggle', ['delivery' => $delivery])
-    <button type="button" onclick="window.print()">Imprimir</button>
+    <button type="button" data-fel-print disabled>Imprimir</button>
 </div>
-<main class="ticket">
+<main class="ticket" data-requires-fel-qr>
+    @if ($historicalIdentityIncomplete ?? false)
+        <p class="center">Identidad fiscal histórica incompleta o pendiente de revisión.</p>
+    @endif
     @if (($fel['status'] ?? null) === 'cancelled')
         <div class="center" style="margin-bottom: 8px; color: #b91c1c; font-weight: bold;">FACTURA FEL ANULADA</div>
         <div class="center">Fecha de anulación: {{ $fel['cancelled_at'] ?: '-' }}</div>
@@ -72,9 +80,7 @@
         <div class="center" style="margin-bottom: 8px; font-weight: bold;">{{ $fel['cancellation_label'] }}</div>
     @endif
     <header class="center">
-        @if (! empty($company['logo_url']))
-            <img src="{{ $company['logo_url'] }}" alt="Logo" class="logo">
-        @endif
+        @include('print.partials.company-logo')
         <div class="fel-name">DOCUMENTO TRIBUTARIO ELECTRÓNICO</div>
         <div class="center"><strong>FACTURA ELECTRÓNICA FEL</strong></div>
         <p>Serie: {{ $fel['series'] ?: '-' }} &nbsp; No. {{ $fel['number'] ?: '-' }}</p>
@@ -90,9 +96,10 @@
         <div class="center">{{ html_entity_decode($company['establishment_name'], ENT_QUOTES | ENT_HTML5, 'UTF-8') }}</div>
     @endif
     <div class="center">NIT: {{ $company['tax_id'] }}</div>
-    <div class="center">{{ $company['address'] ?: 'Ciudad' }}</div>
+    @if (filled($company['establishment_code'] ?? null)) <div class="center">Establecimiento: {{ $company['establishment_code'] }}</div> @endif
+    <div class="center">{{ $company['address'] ?: 'Dirección fiscal no disponible' }}</div>
     @if (! empty($company['municipality']) || ! empty($company['department']))
-        <div class="center">{{ $company['municipality'] }} {{ $company['department'] }}</div>
+        <div class="center">{{ $company['municipality'] }} {{ $company['department'] }} {{ $company['postal_code'] ?? '' }} {{ $company['country'] ?? '' }}</div>
     @endif
 
     <div class="separator"></div>
@@ -160,17 +167,19 @@
 
     <div class="separator"></div>
     <div class="center">
-        <img class="qr" src="{{ $fel['qr_url'] }}" alt="Verificación FEL">
+        @if (filled($fel['qr_url']))
+            <img class="qr" data-fel-qr src="{{ $fel['qr_url'] }}" alt="Verificación FEL">
+        @else
+            <p>{{ $fel['qr_unavailable_reason'] }}</p>
+        @endif
         <strong>DATOS DEL GFACE</strong>
         <p>Certificador NIT {{ $fel['certifier_tax_id'] }}</p>
         <p>{{ $fel['certifier_name'] }}</p>
         <p>Fecha Hora Certificación: {{ $fel['certified_at'] ?: '-' }}</p>
     </div>
 </main>
-<script>
-window.addEventListener('load', function () {
-  setTimeout(function () { window.print(); }, 300);
-});
-</script>
+@if (filled($fel['qr_url']))
+    @include('sales.partials.fel-print-guard')
+@endif
 </body>
 </html>

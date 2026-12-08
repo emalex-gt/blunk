@@ -159,6 +159,7 @@ class FelCancellationRecoveryConcurrencyTest extends TestCase
             $document = ElectronicDocument::query()->create([
                 'business_id' => $business->id, 'sale_id' => $sale->id, 'provider' => 'digifact', 'environment' => 'test',
                 'status' => 'certified', 'document_type' => 'invoice', 'uuid' => $uuid, 'issued_at' => now(),
+                'request_payload' => ['Seller' => ['TaxID' => '5888492'], 'Buyer' => ['TaxID' => 'CF']],
             ]);
             $sale->update(['electronic_document_id' => $document->id]);
             $service = app(FelCancellationRequestService::class);

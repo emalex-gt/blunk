@@ -9,6 +9,7 @@ use App\Models\Customer;
 use App\Models\CustomerAccountMovement;
 use App\Models\ElectronicDocument;
 use App\Models\FelReconciliationRequest;
+use App\Models\FiscalDocumentIntent;
 use App\Models\PreSale;
 use App\Models\PreSaleItem;
 use App\Models\PriceType;
@@ -28,6 +29,7 @@ use App\Models\TenantSetting;
 use App\Models\User;
 use App\Services\Fel\FelException;
 use App\Services\Fel\Providers\Digifact\DigifactInvoiceService;
+use App\Services\Fiscal\FiscalDocumentIntentService;
 use App\Services\Routes\RoutePreSaleFelEligibilityService;
 use App\Services\Routes\RoutePreSaleInvoiceService;
 use App\Support\BranchInventory;
@@ -88,7 +90,7 @@ class RoutePreSaleInvoiceTest extends TestCase
 
         $this->assertSame('receipt', $sale->document_type);
         $this->assertSame('paid', $sale->payment_status);
-        $this->assertSame(2, $line->quantity);
+        $this->assertSame('2.0000', $line->quantity);
         $this->assertSame(100.0, (float) $line->unit_price);
         $this->assertSame(190.0, (float) $sale->total);
         $this->assertSame(190.0, (float) $line->total);
@@ -839,6 +841,72 @@ class RoutePreSaleInvoiceTest extends TestCase
         $this->assertSame(PreSale::STATUS_CONVERTED, $preSale->refresh()->status);
     }
 
+    #[\PHPUnit\Framework\Attributes\TestWith(['invalid'])]
+    #[\PHPUnit\Framework\Attributes\TestWith(['conflict'])]
+    public function test_route_pre_sale_fiscal_finalizer_preserves_frozen_identity_and_disputed_xml(string $xmlStatus): void
+    {
+        [$business, $admin, $branch] = $this->tenant(allowInvoices: true);
+        $this->felSettings($business, $branch);
+        $settings = TenantFelSetting::query()->where('business_id', $business->id)->sole();
+        $settings->update(['certifier_tax_id' => '1234567']);
+        $product = $this->product($business, $branch, stock: 10, price: 100);
+        $preSale = $this->pickedPreSale($business, $branch, $admin, $product);
+        $item = $preSale->items()->sole();
+        $draft = new Sale([
+            'business_id' => $business->id, 'branch_id' => $branch->id, 'created_by' => $admin->id,
+            'document_type' => 'invoice', 'total' => 100, 'payment_method' => 'cash', 'payment_status' => 'unpaid',
+        ]);
+        $draft->setRelation('items', $draft->items()->getRelated()->newCollection([
+            new SaleItem([
+                'product_id' => $product->id, 'product_name' => $product->name, 'quantity' => '1.0000',
+                'unit_price' => 100, 'unit_cost' => 50, 'total' => 100,
+            ]),
+        ]));
+
+        $uuid = '00000000-0000-4000-8000-000000000075';
+        $payload = [
+            'Header' => ['DocType' => 'FACT', 'IssuedDateTime' => '2026-10-01T09:30:00-06:00'],
+            'Seller' => ['TaxID' => '5888492', 'Name' => 'Emisor original'],
+            'Buyer' => ['TaxID' => 'CF'], 'Totals' => ['GrandTotal' => ['InvoiceTotal' => '100.00']],
+        ];
+        $xml = base64_encode($xmlStatus === 'invalid' ? '<DTE' : '<GTDocumento><DTE><DatosDTE><DatosEmision>'
+            .'<DatosGenerales Tipo="FACT"/><Emisor NITEmisor="9999999"/><Receptor IDReceptor="CF"/>'
+            .'<Totales><GranTotal>100.00</GranTotal></Totales></DatosEmision>'
+            .'<Certificacion><NumeroAutorizacion>'.$uuid.'</NumeroAutorizacion></Certificacion></DatosDTE></DTE></GTDocumento>');
+        $invoice = Mockery::mock(DigifactInvoiceService::class);
+        $invoice->shouldReceive('buildIntentPayload')->once()->andReturn($payload);
+        $invoice->shouldReceive('certifyIntent')->once()->andReturnUsing(function () use ($uuid, $xml, $settings) {
+            $settings->update(['issuer_name' => 'Emisor actual', 'certifier_tax_id' => '7654321']);
+
+            return ['response_payload' => ['GUID' => $uuid], 'identifiers' => ['uuid' => $uuid, 'xml_base64' => $xml]];
+        });
+        $invoice->shouldReceive('extractCertificationIdentifiers')->once()->with(['GUID' => $uuid])->andReturn(['uuid' => $uuid]);
+        $this->app->instance(DigifactInvoiceService::class, $invoice);
+        $service = app(FiscalDocumentIntentService::class);
+        $intent = $service->createForRoutePreSaleInvoice($draft, [
+            'route_pre_sale' => [
+                'pre_sale_id' => $preSale->id,
+                'stock_deduction_timing' => 'invoice',
+                'items' => [['pre_sale_item_id' => $item->id, 'product_id' => $product->id, 'quantity' => '1.0000']],
+            ],
+        ], 'route-pre-sale-fiscal-evidence', $admin->id);
+
+        $result = $service->certify($intent, allowCommercialFinalization: true);
+        $this->assertSame(FiscalDocumentIntent::FINALIZED, $result->status);
+        $document = $result->finalizedSale->electronicDocument;
+        $this->assertSame('certified', $document->status);
+        $this->assertSame($uuid, $document->uuid);
+        $this->assertEquals($result->fiscal_identity_context['snapshot'], $document->fiscal_identity);
+        $this->assertSame('Emisor original', $document->fiscal_identity['issuer_name']);
+        $this->assertSame('1234567', $document->fiscal_identity['certifier_nit']);
+        $this->assertSame($xmlStatus, $document->fiscal_identity['xml_status']);
+        $this->assertSame($xml, $document->xml_base64);
+        $this->assertSame($result->finalized_sale_id, $service->certify($intent)->finalized_sale_id);
+        $this->assertDatabaseCount('sales', 1);
+        $this->assertDatabaseCount('stock_movements', 1);
+        $this->assertDatabaseCount('electronic_documents', 1);
+    }
+
     public function test_a_different_idempotency_key_cannot_convert_an_already_converted_pre_sale(): void
     {
         [$business, $admin, $branch] = $this->tenant();
@@ -1065,7 +1133,7 @@ class RoutePreSaleInvoiceTest extends TestCase
             'provider' => 'digifact',
             'environment' => 'test',
             'enabled' => true,
-            'issuer_tax_id' => '5888492',
+            'issuer_tax_id' => '5888492', 'issuer_name' => 'Razón Social de Prueba, S.A.',
             'username' => 'TESTUSER',
             'password' => 'secret',
             'test_base_url' => 'https://testnucgt.digifact.com/api',

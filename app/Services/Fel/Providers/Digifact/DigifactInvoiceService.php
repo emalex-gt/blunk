@@ -11,6 +11,7 @@ use App\Models\Sale;
 use App\Support\PosFelTrace;
 use App\Models\TenantFelSetting;
 use App\Services\Fel\FelException;
+use App\Services\Fel\FelPrintIdentity;
 use App\Services\Fel\FelCancellationRequestService;
 use App\Services\Fel\FelProviderRejectedException;
 use Illuminate\Http\Client\ConnectionException;
@@ -39,6 +40,7 @@ class DigifactInvoiceService
         $sale->loadMissing(['business', 'customer', 'items.product', 'payments', 'electronicDocument']);
         $business = $sale->business ?: Business::query()->find($sale->business_id);
         $settings = $this->settings($business);
+        $settings->requireIssuerName();
         $internalReference = $sale->fel_internal_reference ?: $this->payloadBuilder->internalReference($sale);
 
         if ($sale->fel_internal_reference !== $internalReference) {
@@ -47,7 +49,7 @@ class DigifactInvoiceService
 
         $document = $sale->electronicDocument ?: $this->createPendingDocument($sale, $settings);
         $payload = $this->payloadBuilder->buildInvoicePayload($sale, $settings);
-        $felMetadata = $this->payloadBuilder->felMetadataFromPayload($payload, $settings);
+        $felMetadata = $this->payloadBuilder->felMetadataFromPayload($payload, $settings) + FelPrintIdentity::context($settings);
         $this->validateInvoicePayload($payload, $settings);
         $issuedAtRaw = (string) ($payload['Header']['IssuedDateTime'] ?? now('America/Guatemala')->format('Y-m-d\TH:i:sP'));
         $issuedAt = $this->parseIssuedAt($issuedAtRaw);
@@ -105,6 +107,9 @@ class DigifactInvoiceService
             if (filled($normalized['xml_base64'])) {
                 $xml = base64_decode((string) $normalized['xml_base64'], true);
                 $xmlData = $xml ? app(\App\Services\Fel\FelCertifiedXmlParser::class)->parse($xml) : [];
+                if (filled($normalized['uuid']) && strcasecmp((string) ($xmlData['uuid'] ?? ''), $normalized['uuid']) !== 0) {
+                    $xmlData = [];
+                }
                 $normalized['uuid'] = $xmlData['uuid'] ?? $normalized['uuid'];
                 $normalized['series'] = $xmlData['series'] ?? $normalized['series'];
                 $normalized['number'] = $xmlData['number'] ?? $normalized['number'];
@@ -131,8 +136,10 @@ class DigifactInvoiceService
                 );
             }
 
+            $fiscalIdentity = FelPrintIdentity::capture($payload, $felMetadata, (string) $normalized['uuid'], $normalized['xml_base64'] ?? $document->xml_base64);
             $certifiedDocumentUpdate = [
                 'status' => 'certified',
+                'fiscal_identity' => $document->fiscal_identity ?? $fiscalIdentity,
                 'internal_reference' => $internalReference,
                 'issued_at' => $issuedAt,
                 'uuid' => $normalized['uuid'],
@@ -140,7 +147,7 @@ class DigifactInvoiceService
                 'number' => $normalized['number'],
                 'certification_date' => $normalized['certification_date'],
                 'response_payload' => $sanitizedResponse,
-                'xml_base64' => null,
+                'xml_base64' => $document->xml_base64 ?? (in_array($fiscalIdentity['xml_status'], ['invalid', 'conflict'], true) ? $normalized['xml_base64'] : null),
                 'pdf_base64' => null,
                 'html' => null,
                 'error_message' => null,
@@ -560,6 +567,10 @@ class DigifactInvoiceService
         $document->loadMissing(['business', 'sale']);
         $business = $document->business;
         $settings = $this->settings($business);
+        if ($settings->provider !== $document->provider || $settings->environment !== $document->environment) {
+            throw new FelException('La configuración fiscal no coincide con el proveedor y ambiente originales.');
+        }
+        DigifactNucJsonBuilder::assertCancellationIssuer((string) ($payload['Taxid'] ?? ''), $settings->issuer_tax_id);
 
         Log::info('Digifact cancellation start', [
             'business_id' => $business->id,
@@ -568,7 +579,7 @@ class DigifactInvoiceService
             'environment' => $settings->environment,
         ]);
 
-        $response = DigifactClient::forBusiness($business)->cancel($payload, $diagnostics);
+        $response = DigifactClient::forBusiness($business, $settings)->cancel($payload, $diagnostics);
         $this->assertCancellationConfirmed($document, $response);
 
         Log::info('Digifact cancellation confirmed', [
@@ -673,6 +684,9 @@ class DigifactInvoiceService
         if (filled($normalized['xml_base64'])) {
             $xml = base64_decode((string) $normalized['xml_base64'], true);
             $xmlData = $xml ? app(\App\Services\Fel\FelCertifiedXmlParser::class)->parse($xml) : [];
+            if (filled($normalized['uuid']) && strcasecmp((string) ($xmlData['uuid'] ?? ''), $normalized['uuid']) !== 0) {
+                $xmlData = [];
+            }
             $normalized['uuid'] = $xmlData['uuid'] ?? $normalized['uuid'];
             $normalized['series'] = $xmlData['series'] ?? $normalized['series'];
             $normalized['number'] = $xmlData['number'] ?? $normalized['number'];
@@ -693,8 +707,11 @@ class DigifactInvoiceService
             ? $issuedAt
             : ($issuedAt ? $this->parseIssuedAt((string) $issuedAt) : $normalized['issued_at']);
 
+        $fiscalIdentity = FelPrintIdentity::capture($document->request_payload ?? [], $document->metadata ?? [],
+            (string) $normalized['uuid'], $normalized['xml_base64'] ?? $document->xml_base64);
         $document->update([
             'status' => 'certified',
+            'fiscal_identity' => $document->fiscal_identity ?? $fiscalIdentity,
             'internal_reference' => $internalReference,
             'issued_at' => $issuedAtValue,
             'uuid' => $normalized['uuid'],
@@ -702,7 +719,7 @@ class DigifactInvoiceService
             'number' => $normalized['number'],
             'certification_date' => $normalized['certification_date'],
             'response_payload' => $sanitizedResponse,
-            'xml_base64' => null,
+            'xml_base64' => $document->xml_base64 ?? (in_array($fiscalIdentity['xml_status'], ['invalid', 'conflict'], true) ? $normalized['xml_base64'] : null),
             'pdf_base64' => null,
             'html' => null,
             'error_message' => null,

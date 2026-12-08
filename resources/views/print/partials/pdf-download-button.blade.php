@@ -11,5 +11,5 @@
 >Descargar PDF</button>
 
 @once
-    @vite('resources/js/print-pdf.js')
+    {{ (clone app(\Illuminate\Foundation\Vite::class))->usePrefetchStrategy(null)('resources/js/print-pdf.js') }}
 @endonce

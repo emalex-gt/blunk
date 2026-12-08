@@ -17,6 +17,7 @@ use App\Support\CashRegister;
 use App\Support\Inventory\ProductQuantityPolicy;
 use App\Support\Inventory\StockReservationService;
 use App\Support\RouteWorkDayCompletion;
+use App\Services\Fel\FelPrintIdentity;
 use App\Services\Fel\Providers\Digifact\DigifactInvoiceService;
 use Illuminate\Support\Carbon;
 use Illuminate\Validation\ValidationException;
@@ -158,6 +159,7 @@ class RoutePreSaleInvoiceFiscalFinalizer
         }
 
         $ids = app(DigifactInvoiceService::class)->extractCertificationIdentifiers($intent->provider_response ?? []);
+        $identity = FelPrintIdentity::forIntent($intent, $ids);
         $document = ElectronicDocument::query()->create([
             'business_id' => $intent->business_id,
             'sale_id' => $sale->id,
@@ -172,6 +174,10 @@ class RoutePreSaleInvoiceFiscalFinalizer
             'certification_date' => $ids['certification_date'] ?? $intent->certified_at,
             'issued_at' => $this->frozenIssuedAt($intent),
             'request_payload' => $intent->fiscal_payload,
+            'fiscal_identity' => $identity,
+            'xml_base64' => in_array($identity['xml_status'] ?? null, ['invalid', 'conflict'], true)
+                ? ($intent->fiscal_identity_context['review_xml_base64'] ?? $ids['xml_base64'] ?? null)
+                : null,
             'response_payload' => $intent->provider_response,
             'created_by' => $intent->created_by,
         ]);

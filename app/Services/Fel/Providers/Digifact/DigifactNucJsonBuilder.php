@@ -30,8 +30,7 @@ class DigifactNucJsonBuilder
         if (! $this->isProviderInternalReference($internalReference)) {
             throw new FelException('La referencia interna FEL debe ser un UUID válido de 36 caracteres.');
         }
-        $companySettings = $sale->business?->tenantSetting
-            ?: TenantSetting::query()->where('business_id', $sale->business_id)->first();
+        $issuerName = $settings->requireIssuerName();
         $felBranch = $this->felBranch($sale);
         $this->validateFelBranch($felBranch);
         $customer = $sale->customer;
@@ -173,9 +172,7 @@ class DigifactNucJsonBuilder
                     ],
                 ],
                 'AdditionlInfo' => $this->buildSellerAdditionlInfo($settings),
-                'Name' => $companySettings?->company_name
-                    ?: $sale->business?->name
-                    ?: 'Empresa',
+                'Name' => $issuerName,
                 'BranchInfo' => [
                     'Code' => (string) $felBranch->fel_establishment_code,
                     'Name' => $felBranch->fel_establishment_name ?: $felBranch->name,
@@ -434,43 +431,44 @@ class DigifactNucJsonBuilder
 
     public function buildCancellationPayload(ElectronicDocument $document, string $reason): array
     {
-        $document->loadMissing(['sale.customer', 'business.tenantFelSetting']);
+        $document->loadMissing(['sale', 'business.tenantFelSetting']);
         $settings = $document->business?->tenantFelSetting;
         $sale = $document->sale;
-        $customer = $sale?->customer;
-        $issuedAt = $this->originalIssuedAtForCancellation($document, $sale);
-        $issuerTaxId = DigifactNit::cleanIssuerNitForPayload($settings?->issuer_tax_id);
-        $receiverTaxId = DigifactNit::cleanReceiverNit($sale?->customer_doc_number ?: $customer?->doc_number);
+        $identity = \App\Services\Fel\FelPrintIdentity::forDocument($document, (string) $document->uuid);
+        if (in_array($identity['xml_status'] ?? null, ['invalid', 'conflict', 'unclassified'], true)
+            || ($identity['issue_date_status'] ?? null) === 'invalid') {
+            throw new FelException('La evidencia fiscal del DTE requiere reconciliación antes del envío.');
+        }
+        $issuedAt = isset($identity['issued_at'])
+            ? \App\Services\Fel\FelPrintIdentity::parseIssueDate($identity['issued_at'])
+            : $this->originalIssuedAtForCancellation($document, $sale);
 
-        if (! filled($document->uuid) || ! filled($issuerTaxId) || ! $issuedAt || ! filled($settings?->username)) {
+        if (! filled($document->uuid) || ! \App\Services\Fel\FelPrintIdentity::usable($identity) || ! $issuedAt || ! filled($settings?->username)) {
             throw new FelException('No se puede preparar la anulación FEL porque faltan datos fiscales originales.');
         }
+        $issuerTaxId = DigifactNit::cleanIssuerNitForPayload((string) $identity['nit']);
+        self::assertCancellationIssuer($issuerTaxId, $settings?->issuer_tax_id);
 
         return [
             'Taxid' => $issuerTaxId,
             'Autorizacion' => $document->uuid,
-            'IdReceptor' => $receiverTaxId,
+            'IdReceptor' => DigifactNit::cleanReceiverNit((string) $identity['receiver']),
             'FechaEmisionDocumentoAnular' => $issuedAt->copy()->timezone('America/Guatemala')->format('Y-m-d\TH:i:s'),
             'MotivoAnulacion' => $reason,
             'Username' => $settings->username,
         ];
     }
 
+    public static function assertCancellationIssuer(string $issuer, ?string $authenticationIssuer): void
+    {
+        if (blank($issuer) || blank($authenticationIssuer)
+            || DigifactNit::normalizeIssuerTaxId($issuer) !== DigifactNit::normalizeIssuerTaxId($authenticationIssuer)) {
+            throw new FelException('El emisor histórico del DTE no coincide con la autenticación fiscal actual. Requiere revisión.');
+        }
+    }
+
     private function originalIssuedAtForCancellation(ElectronicDocument $document, ?Sale $sale): ?Carbon
     {
-        $requestPayload = $document->request_payload;
-        $payloadIssuedAt = is_array($requestPayload)
-            ? ($requestPayload['Header']['IssuedDateTime'] ?? null)
-            : null;
-
-        if (filled($payloadIssuedAt)) {
-            try {
-                return Carbon::parse((string) $payloadIssuedAt);
-            } catch (\Throwable) {
-                return null;
-            }
-        }
-
         foreach ([[$document, 'issued_at'], [$sale, 'fel_issued_at']] as [$model, $attribute]) {
             if (! $model) {
                 continue;
