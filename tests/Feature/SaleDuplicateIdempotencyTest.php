@@ -242,9 +242,15 @@ class SaleDuplicateIdempotencyTest extends TestCase
         config(['pos.json_checkout' => true]);
         [$business, $user] = $this->tenant();
         $product = $this->product($business);
-        $payload = $this->salePayload($product, 'json-pos-in-flight') + ['branch_id' => BranchInventory::defaultBranch($business->id)->id];
+        $payload = $this->salePayload($product, 'json-pos-in-flight') + [
+            'branch_id' => BranchInventory::defaultBranch($business->id)->id,
+            'checkout_context' => ['business_id' => $business->id, 'user_id' => $user->id],
+            'checkout_expected_total' => '100.00',
+        ];
         $payload['payments'] = [];
-        $headers = ['X-POS-Checkout' => '1'];
+        $headers = ['X-POS-Checkout' => '1', 'X-POS-Checkout-Sealed' => '1'];
+        $this->actingAs($user)->postJson(route('sales.checkout.prepare'), $payload, $headers)->assertNoContent();
+        config(['pos.json_checkout' => false]);
         $lock = "pos-checkout:{$business->id}:{$user->id}:{$payload['idempotency_key']}";
         config(['database.connections.pos_checkout_peer' => config('database.connections.'.DB::getDefaultConnection())]);
         $peer = DB::connection('pos_checkout_peer');
@@ -260,6 +266,91 @@ class SaleDuplicateIdempotencyTest extends TestCase
         }
         $this->postJson(route('sales.store'), $payload, $headers)->assertUnprocessable()->assertJsonPath('safe_to_edit', true);
         $this->assertDatabaseCount('sales', 0);
+    }
+
+    public function test_pos_recovery_reuses_prepared_bytes_after_session_loss_and_checkout_is_disabled(): void
+    {
+        config(['pos.json_checkout' => true]);
+        [$business, $user] = $this->tenant();
+        $product = $this->product($business);
+        $branch = BranchInventory::defaultBranch($business->id);
+        $this->openCashRegister($business, $user);
+        $payload = $this->salePayload($product, 'pos-prepared-recovery-key') + [
+            'branch_id' => $branch->id, 'checkout_expected_total' => '100.00',
+            'checkout_context' => ['business_id' => $business->id, 'user_id' => $user->id],
+        ];
+        $payload['items'][0]['unit_price'] = 100;
+        $headers = ['X-POS-Checkout' => '1', 'X-POS-Checkout-Sealed' => '1'];
+        $prepare = route('sales.checkout.prepare');
+        $submit = route('sales.store');
+        $status = route('operation-drafts.pos-sale-status', [
+            'branch_id' => $branch->id, 'idempotency_key' => $payload['idempotency_key'],
+        ]);
+        $this->actingAs($user)->postJson($prepare, $payload, $headers)->assertNoContent();
+        $this->getJson($status)->assertJsonPath('status', 'not_found');
+        $this->assertDatabaseCount('sales', 0);
+
+        $this->app['auth']->guard('web')->logout();
+        $this->app['auth']->forgetGuards();
+        $this->postJson($submit, $payload, $headers)->assertUnauthorized();
+        config(['pos.json_checkout' => false]);
+        $this->actingAs($user)->post($submit, $payload)->assertConflict();
+        $this->postJson($prepare, $payload, $headers)->assertNoContent();
+        $mutated = $payload;
+        $mutated['items'][0]['quantity'] = 2;
+        $this->postJson($prepare, $mutated, $headers)->assertConflict()->assertJsonPath('kind', 'payload_mismatch');
+        $this->postJson($submit, $mutated, $headers)->assertConflict()->assertJsonPath('kind', 'payload_mismatch');
+
+        $peer = User::factory()->create(['business_id' => $business->id, 'is_active' => true]);
+        Permissions::assignRole($peer, 'cashier');
+        $this->actingAs($peer)->postJson($submit, $payload, $headers)->assertForbidden();
+        [, $foreign] = $this->tenant();
+        $this->actingAs($foreign)->postJson($submit, $payload, $headers)->assertForbidden();
+        $this->assertDatabaseCount('sales', 0);
+
+        $this->actingAs($user)->postJson($submit, $payload, $headers)->assertOk()->assertJsonPath('replayed', false);
+        $sale = Sale::query()->sole();
+        $this->getJson($status)->assertJsonPath('status', 'finalized')->assertJsonPath('sale_id', $sale->id);
+        $this->postJson($submit, $payload, $headers)->assertOk()->assertJsonPath('replayed', true);
+        OperationIdempotencyKey::query()->where('idempotency_key', $payload['idempotency_key'])->delete();
+        $this->postJson($submit, $payload, $headers)->assertAccepted()->assertJsonPath('status', 'verification_required');
+        $this->assertDatabaseCount('sales', 1);
+        $this->assertDatabaseCount('sale_payments', 1);
+        $this->assertDatabaseCount('stock_movements', 1);
+        $this->assertDatabaseCount('cash_movements', 1);
+        $this->assertDatabaseCount('customer_account_movements', 0);
+    }
+
+    public function test_prepared_pos_checkout_rechecks_branch_and_rejects_price_drift(): void
+    {
+        config(['pos.json_checkout' => true]);
+        [$business, $user] = $this->tenant();
+        $product = $this->product($business);
+        $branch = BranchInventory::defaultBranch($business->id);
+        $this->openCashRegister($business, $user);
+        $payload = $this->salePayload($product, 'pos-prepared-price-drift') + [
+            'branch_id' => $branch->id, 'checkout_expected_total' => '100.00',
+            'checkout_context' => ['business_id' => $business->id, 'user_id' => $user->id],
+        ];
+        $payload['items'][0]['unit_price'] = 100;
+        $headers = ['X-POS-Checkout' => '1', 'X-POS-Checkout-Sealed' => '1'];
+        $this->actingAs($user)->postJson(route('sales.checkout.prepare'), $payload, $headers)->assertNoContent();
+        $other = \App\Models\Branch::query()->create(['business_id' => $business->id, 'name' => 'Sucursal de prueba', 'code' => 'OTHER', 'is_active' => true]);
+        TenantModule::query()->create(['business_id' => $business->id, 'module' => 'branches', 'is_enabled' => true, 'enabled_at' => now()]);
+        $business->tenantSetting()->update(['use_branches' => true]);
+        app(\App\Services\BranchAccessService::class)->replaceAccess($user, false, [$branch->id, $other->id], $other->id);
+        $this->actingAs($user->fresh())->withSession(['active_branch_id' => $other->id])
+            ->postJson(route('sales.store'), $payload, $headers)->assertForbidden();
+
+        ProductPrice::query()->where('product_id', $product->id)->update(['price' => 101]);
+        $product->update(['sale_price' => 101]);
+        $this->withSession(['active_branch_id' => $branch->id])->postJson(route('sales.store'), $payload, $headers)
+            ->assertUnprocessable()->assertJsonPath('safe_to_edit', true)->assertJsonValidationErrors('items.0.unit_price');
+        $this->assertDatabaseCount('sales', 0);
+        $this->assertDatabaseCount('stock_movements', 0);
+        $this->assertDatabaseCount('cash_movements', 0);
+        $this->assertDatabaseCount('customer_account_movements', 0);
+        $this->assertNull(DB::table('pos_checkout_submissions')->value('result_recorded_at'));
     }
 
     public function test_pos_trace_accepts_individual_and_batched_events_with_scope_and_limits(): void

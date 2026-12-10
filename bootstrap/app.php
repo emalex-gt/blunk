@@ -65,7 +65,7 @@ return Application::configure(basePath: dirname(__DIR__))
         });
 
         $exceptions->render(function (IdempotencyConflictException $exception, Request $request) {
-            if ($request->routeIs('sales.store') && config('pos.json_checkout') && $request->expectsJson()
+            if ($request->routeIs('sales.store', 'sales.checkout.prepare') && $request->expectsJson()
                 && $request->header('X-POS-Checkout') === '1' && ! $request->header('X-Inertia')) {
                 return response()->json(['status' => 'idempotency_conflict', 'kind' => $exception->kind, 'message' => $exception->getMessage()], 409);
             }

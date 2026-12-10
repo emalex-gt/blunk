@@ -353,19 +353,92 @@ class SaleController extends Controller
     public function store(Request $request): RedirectResponse|JsonResponse
     {
         $enabled = config('pos.json_checkout');
-        $jsonCheckout = $enabled && $request->header('X-POS-Checkout') === '1'
+        $wantsJson = $request->header('X-POS-Checkout') === '1'
             && $request->expectsJson() && ! $request->header('X-Inertia');
         $key = $request->input('idempotency_key');
-        if (! $enabled || ! is_string($key) || mb_strlen($key) < 8 || mb_strlen($key) > 120) {
-            return $this->respondToPosCheckout($request, $jsonCheckout);
+        if (! is_string($key) || mb_strlen($key) < 8 || mb_strlen($key) > 120) {
+            return $this->respondToPosCheckout($request, $enabled && $wantsJson);
         }
 
         $businessId = (int) currentBusinessId();
         $userId = (int) $request->user()->id;
         // Share the lock with conventional checkout, including changes of active branch.
         // This is a session lock. Fiscal network calls remain outside DB transactions.
-        return app(IdempotencyService::class)->withPosCheckoutLock($businessId, $userId, $key,
-            fn () => $this->respondToPosCheckout($request, $jsonCheckout, $key));
+        return app(IdempotencyService::class)->withPosCheckoutLock($businessId, $userId, $key, function () use ($request, $key, $businessId, $userId, $enabled, $wantsJson) {
+            $keyHash = hash('sha256', $key);
+            $prepared = DB::table('pos_checkout_submissions')->where('key_hash', $keyHash)->first();
+            if ($prepared) {
+                if (! $wantsJson) {
+                    throw new IdempotencyConflictException(IdempotencyConflictException::PROCESSING, 'Recupera el envío original en el POS.');
+                }
+                $branchId = (int) BranchInventory::activeBranch($businessId)->id;
+                $this->assertPreparedPosCheckout($prepared, $request, $businessId, $userId, $branchId);
+                if ($prepared->result_recorded_at && ! DB::table('operation_idempotency_keys')
+                    ->where(['business_id' => $businessId, 'user_id' => $userId, 'branch_id' => $branchId,
+                        'operation_type' => 'pos_sale', 'idempotency_key' => $key, 'status' => IdempotencyService::STATUS_COMPLETED])
+                    ->whereNotNull('result_id')->exists()) {
+                    return response()->json(['status' => 'verification_required'], 202);
+                }
+                $request->attributes->set('pos.sealed_key', $keyHash);
+
+                return $this->respondToPosCheckout($request, true, $key);
+            }
+            if ($request->hasHeader('X-POS-Checkout-Sealed')) {
+                throw new IdempotencyConflictException(IdempotencyConflictException::PROCESSING, 'Falta preparar el envío original.');
+            }
+
+            return $this->respondToPosCheckout($request, $enabled && $wantsJson, $key);
+        });
+    }
+
+    public function preparePosCheckout(Request $request): JsonResponse
+    {
+        abort_unless($request->isJson() && $request->expectsJson() && ! $request->header('X-Inertia'), 406);
+        abort_if(strlen($request->getContent()) > 262144, 413);
+        $data = $request->validate([
+            'idempotency_key' => ['required', 'string', 'min:8', 'max:120'],
+            'branch_id' => ['required', 'integer'],
+            'checkout_context' => ['required', 'array:business_id,user_id', 'required_array_keys:business_id,user_id'],
+            'checkout_context.business_id' => ['required', 'integer'],
+            'checkout_context.user_id' => ['required', 'integer'],
+            'checkout_expected_total' => ['required', 'numeric', 'decimal:0,2', 'min:0'],
+        ]);
+        $businessId = (int) currentBusinessId();
+        $userId = (int) $request->user()->id;
+        $branchId = (int) BranchInventory::activeBranch($businessId)->id;
+        abort_unless((int) $data['checkout_context']['business_id'] === $businessId
+            && (int) $data['checkout_context']['user_id'] === $userId && (int) $data['branch_id'] === $branchId, 403);
+
+        return app(IdempotencyService::class)->withPosCheckoutLock($businessId, $userId, $data['idempotency_key'],
+            function () use ($request, $data, $businessId, $userId, $branchId) {
+                $keyHash = hash('sha256', $data['idempotency_key']);
+                $query = DB::table('pos_checkout_submissions')->where('key_hash', $keyHash);
+                if (! $query->exists()) {
+                    abort_unless(config('pos.json_checkout'), 403);
+                    if (DB::table('operation_idempotency_keys')->where(['business_id' => $businessId, 'user_id' => $userId,
+                        'operation_type' => 'pos_sale', 'idempotency_key' => $data['idempotency_key']])->exists()) {
+                        throw new IdempotencyConflictException(IdempotencyConflictException::PROCESSING, 'La clave ya tiene una operación. Consulta su estado.');
+                    }
+                    DB::table('pos_checkout_submissions')->insertOrIgnore([
+                        'key_hash' => $keyHash, 'business_id' => $businessId, 'user_id' => $userId, 'branch_id' => $branchId,
+                        'body_hash' => hash('sha256', $request->getContent()), 'created_at' => now(),
+                    ]);
+                }
+                $prepared = $query->first();
+                abort_unless($prepared, 409);
+                $this->assertPreparedPosCheckout($prepared, $request, $businessId, $userId, $branchId);
+
+                return response()->json(null, 204);
+            });
+    }
+
+    private function assertPreparedPosCheckout(object $prepared, Request $request, int $businessId, int $userId, int $branchId): void
+    {
+        abort_unless((int) $prepared->business_id === $businessId && (int) $prepared->user_id === $userId
+            && (int) $prepared->branch_id === $branchId, 403);
+        if (! hash_equals($prepared->body_hash, hash('sha256', $request->getContent()))) {
+            throw new IdempotencyConflictException(IdempotencyConflictException::PAYLOAD_MISMATCH, 'El envío no coincide con la operación original.');
+        }
     }
 
     private function respondToPosCheckout(Request $request, bool $jsonCheckout, ?string $key = null): RedirectResponse|JsonResponse
@@ -700,6 +773,10 @@ class SaleController extends Controller
             return DB::transaction(function () use ($request, $data, $business, $felSettings, $activeBranch, $isCreditSale, $creditCustomerId, $usesResilientFiscalIntent, $hasCreditReservationLine, $commercialV2, $saleRequestStarted, $saleTransactionStarted, $posTraceId, &$certifiedDocument, &$pendingFelReconciliation) {
             $businessId = currentBusinessId();
             $branch = $activeBranch;
+            $sealedKey = $request->attributes->get('pos.sealed_key');
+            if ($sealedKey) {
+                DB::table('pos_checkout_submissions')->where('key_hash', $sealedKey)->update(['result_recorded_at' => now()]);
+            }
             if ($commercialV2) {
                 $this->authorizeReservationCommercialRequest($request, $data);
             }
@@ -734,6 +811,15 @@ class SaleController extends Controller
             $cashAmount = $isCreditSale ? 0 : CashRegister::cashAmountFromPayments($data['payments'] ?? []);
             $customer = $this->resolveCustomer($request, $data['customer'] ?? null, $usesResilientFiscalIntent);
             $customerSnapshot = $this->saleCustomerSnapshot($customer, $data['customer'] ?? null, $usesResilientFiscalIntent);
+            if ($sealedKey) {
+                $originalCustomerId = $request->input('customer.id');
+                $originalCustomerDocument = $request->input('customer.doc_number');
+                if ((filled($originalCustomerId) && (int) $originalCustomerId !== (int) $customer?->id)
+                    || (filled($originalCustomerDocument) && $this->normalizeDocument($originalCustomerDocument)
+                        !== $this->normalizeDocument($customerSnapshot['customer_doc_number'] ?? null))) {
+                    throw ValidationException::withMessages(['customer.id' => 'El cliente vigente difiere del envío original.']);
+                }
+            }
 
             if ($isCreditSale) {
                 $isGenericFinalConsumer = $customer?->is_final_consumer
@@ -934,6 +1020,10 @@ class SaleController extends Controller
                         : $this->resolveLinePrice($request, $product, $item, $customer, $branch->id, $creditLine)));
 
                 $unitPrice = $resolvedPrice['unit_price'];
+                if ($sealedKey && ! $commercialV2 && (! isset($item['unit_price'])
+                    || round($unitPrice, 2) !== round((float) $item['unit_price'], 2))) {
+                    throw ValidationException::withMessages(["items.{$itemIndex}.unit_price" => 'El precio vigente difiere del envío original.']);
+                }
                 $lineTotal = $commercial ? (float) $commercial['terms']['gross'] : ($creditPlanLine && $creditPlanLine['commercial_mode'] === 'snapshot'
                     ? (float) $creditPlanLine['gross']
                     : $this->quantityLineAmount($unitPrice, $quantity));
@@ -1044,6 +1134,9 @@ class SaleController extends Controller
                     }
                 }
                 $total = round($subtotalAfterLineDiscount - $snapshotGeneralDiscount - $discount['amount'], 2);
+            }
+            if ($sealedKey && round($total, 2) !== round((float) $request->input('checkout_expected_total'), 2)) {
+                throw ValidationException::withMessages(['items' => 'El total vigente difiere del envío original.']);
             }
             $isCfInvoice = $this->isFinalConsumerSaleData($data['customer'] ?? null, $customer, $customerSnapshot);
             $shouldBlockCfLimit = $business->country === 'GT'

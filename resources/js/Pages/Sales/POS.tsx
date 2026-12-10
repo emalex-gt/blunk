@@ -7,6 +7,7 @@ import { evaluateAssistantPricing } from '@/lib/assistantPricing';
 import { useToast } from '@/hooks/useToast';
 import { t } from '@/lib/i18n';
 import { clearDraft, loadDraft, makeDraftKey, saveDraft } from '@/lib/draftStorage';
+import { forgetPosCheckout, persistPosCheckout, readPosCheckout, type FrozenPosCheckout } from '@/lib/posCheckoutStorage';
 import { reservationInvoiceContract } from '@/lib/reservationInvoiceContract';
 import { discardOperationDraft, formatOperationDraftUpdatedAt, listOperationDrafts, OperationDraftRecord, saveOperationDraft } from '@/lib/operationDrafts';
 import { formatCurrency } from '@/utils/currency';
@@ -675,6 +676,24 @@ function posCsrfHeaders(): Record<string, string> {
     return token ? { 'X-CSRF-TOKEN': token } : {};
 }
 
+async function sendFrozenPosCheckout(envelope: FrozenPosCheckout, signal: AbortSignal, isCurrent: () => boolean) {
+    const options = () => ({
+        method: 'POST', credentials: 'same-origin' as const, redirect: 'error' as const, signal,
+        headers: {
+            Accept: 'application/json', 'Content-Type': 'application/json', 'X-POS-Checkout': '1',
+            'X-POS-Checkout-Sealed': '1', ...posCsrfHeaders(),
+        },
+        body: envelope.body,
+    });
+    const prepared = await fetch(route('sales.checkout.prepare'), options());
+    if (prepared.status !== 204) {
+        const error = await prepared.json().catch(() => null);
+        throw new Error(error?.message ?? 'No se pudo preparar el envío original. Revisa la sesión y la operación.');
+    }
+    if (!isCurrent()) throw new DOMException('El contexto de la venta cambió.', 'AbortError');
+    return fetch(route('sales.store'), options());
+}
+
 function cleanPaymentDetails(method: string, details: PaymentDetails): Partial<PaymentDetails> {
     const allowed: Record<string, (keyof PaymentDetails)[]> = {
         card: ['authorization'],
@@ -1139,6 +1158,23 @@ export default function POS({
         [country],
     );
     const draftKey = useMemo(() => makeDraftKey('pos', businessId, userId, activeBranchId), [activeBranchId, businessId, userId]);
+    const checkoutStorageKey = `${draftKey}:original-checkout`;
+    const checkoutIdentity = { businessId: Number(businessId), userId: Number(userId), branchId: Number(activeBranchId) };
+    const [frozenCheckoutPending, setFrozenCheckoutPending] = useState(false);
+    const [checkoutRecoveryMessage, setCheckoutRecoveryMessage] = useState('');
+    useEffect(() => {
+        const refresh = () => {
+            try {
+                setFrozenCheckoutPending(localStorage.getItem(checkoutStorageKey) !== null);
+            } catch {
+                // New JSON sales still require durable storage before sending.
+            }
+        };
+        refresh();
+        setCheckoutRecoveryMessage('');
+        window.addEventListener('storage', refresh);
+        return () => window.removeEventListener('storage', refresh);
+    }, [checkoutStorageKey]);
     // Computed during render: do not autosave an old cart using a new branch key.
     const initializedDraftScopeRef = useRef(draftKey);
     const draftScopeIsChanging = initializedDraftScopeRef.current !== draftKey;
@@ -1214,6 +1250,8 @@ export default function POS({
     const [recoveredCompletedSale, setRecoveredCompletedSale] = useState<PosDraftRecoveryStatus | null>(null);
     const [fiscalRecoveryState, setFiscalRecoveryState] = useState<PosFiscalRecoveryState | null>(null);
     const [idempotencyKey, setIdempotencyKey] = useState(makeOperationKey);
+    const checkoutOperationKeyRef = useRef(idempotencyKey);
+    checkoutOperationKeyRef.current = idempotencyKey;
     const [failedSubmission, setFailedSubmission] = useState(false);
     const [draftReady, setDraftReady] = useState(false);
     const [readySourceKey, setReadySourceKey] = useState<string | null>(null);
@@ -2153,7 +2191,7 @@ export default function POS({
         const preview = creditInvoicePreviews[creditLineId];
         return preview?.status === 'ready' && preview.quantity === quantity ? preview.commercial : null;
     }, [creditInvoiceContracts, creditInvoiceContractsVerified, creditInvoicePreviews]);
-    const reservationFiscalLocked = pendingV2SubmissionKeyRef.current === idempotencyKey
+    const reservationFiscalLocked = frozenCheckoutPending || pendingV2SubmissionKeyRef.current === idempotencyKey
         || ((useReservationV2 || hasV2Draft) && (fiscalDraftRecoveryBlocked || activeDraftRecoveryStatus?.status === 'finalized'));
     const isSnapshotItem = (item: CartItem) => item.credit_line_id != null
         && creditInvoiceContracts[item.credit_line_id]?.snapshot_version === 1;
@@ -2821,7 +2859,7 @@ export default function POS({
         clearFiscalRecoveryState();
     }
 
-    async function posSaleStatusForKey(operationKey: string, branchId = activeBranchId): Promise<PosDraftRecoveryStatus> {
+    async function posSaleStatusForKey(operationKey: string, branchId = activeBranchId, signal?: AbortSignal): Promise<PosDraftRecoveryStatus> {
         if (!operationKey || !branchId) {
             return { status: 'not_found' };
         }
@@ -2832,6 +2870,7 @@ export default function POS({
         }), {
             headers: { Accept: 'application/json' },
             credentials: 'same-origin',
+            signal,
         });
 
         if (!response.ok) {
@@ -2839,6 +2878,88 @@ export default function POS({
         }
 
         return await response.json() as PosDraftRecoveryStatus;
+    }
+
+    async function recoverOriginalPosCheckout() {
+        if (saleSubmitLockedRef.current || processing) return;
+        const isCurrent = () => checkoutScopeRef.current === checkoutScope;
+        const controller = new AbortController();
+        const timeout = window.setTimeout(() => controller.abort(), 60_000);
+        saleSubmitLockedRef.current = true;
+        setJsonCheckoutProcessing(true);
+        setCheckoutRecoveryMessage('');
+        try {
+            const original = await readPosCheckout(checkoutStorageKey, checkoutIdentity);
+            if (!original || !isCurrent()) return;
+
+            let status = await posSaleStatusForKey(original.key, original.scope.branchId, controller.signal);
+            if (!isCurrent()) return;
+            if (status.status === 'not_found') {
+                // Absence permits only this explicit replay of the preserved bytes and key.
+                const response = await sendFrozenPosCheckout(original, controller.signal, isCurrent);
+                const result = await response.json().catch(() => null);
+                if (!isCurrent()) return;
+                if (response.ok && result?.status === 'finalized' && result.document_type === original.documentType
+                    && Number.isSafeInteger(result.sale_id) && result.sale_id > 0) {
+                    const printUrl = typeof result.print_url === 'string'
+                        && new URL(result.print_url, window.location.href).origin === window.location.origin ? result.print_url : undefined;
+                    status = { status: 'finalized', sale_id: result.sale_id, document_type: result.document_type,
+                        ...(original.documentType === 'invoice' ? { document_url: printUrl } : { receipt_url: printUrl }) };
+                } else if (response.status === 422 && result?.safe_to_edit === true
+                    && ['validation_failed', 'fiscal_rejected'].includes(result.status)) {
+                    status = { status: result.status === 'fiscal_rejected' ? 'fiscal_rejected' : 'failed', safe_to_edit: true };
+                } else if (response.status === 202 || response.status === 409) {
+                    status = await posSaleStatusForKey(original.key, original.scope.branchId, controller.signal);
+                } else {
+                    throw new Error(result?.message ?? 'No se pudo confirmar el envío original. Revisa la sesión y consulta de nuevo.');
+                }
+            }
+            if (!isCurrent()) return;
+
+            if (status.status === 'finalized' || status.status === 'failed'
+                || (status.status === 'fiscal_rejected' && status.safe_to_edit === true)) {
+                const cleared = await forgetPosCheckout(checkoutStorageKey, original);
+                if (!isCurrent()) return;
+                setFrozenCheckoutPending(!cleared);
+                if (status.status === 'finalized') {
+                    if (checkoutOperationKeyRef.current === original.key) clearPosDraftAndState();
+                    else if (loadDraft<PosDraft>(draftKey)?.idempotency_key === original.key) clearDraft(draftKey);
+                    setRecoveredCompletedSale(status);
+                    productCacheRevisionRef.current++;
+                    productSearchRequestRef.current++;
+                    customerSearchRequestRef.current++;
+                    recentProductFetchKeyRef.current = null;
+                    setLoadedProducts([]);
+                    setProductSearchResults([]);
+                    setCustomerSearchResults([]);
+                } else {
+                    if (checkoutOperationKeyRef.current === original.key) {
+                        persistV2Submission(false);
+                        setFailedSubmission(true);
+                    } else {
+                        const saved = loadDraft<PosDraft>(draftKey);
+                        if (saved?.idempotency_key === original.key) {
+                            saveDraft(draftKey, { ...saved, failed_submission: true, pending_json_checkout: false });
+                        }
+                    }
+                    showMessage('El servidor confirmó que la operación quedó sin efecto. Revisa los datos antes de continuar.');
+                }
+                return;
+            }
+
+            applyFiscalStatus(status, original.key, original.scope.branchId);
+            setCheckoutRecoveryMessage(status.status === 'fiscal_certified'
+                ? `La intención ${status.fiscal_intent_id ?? ''} requiere finalización local por Super Admin.`
+                : 'La operación sigue sin resolución. Conserva el envío original para consultar de nuevo.');
+        } catch (error) {
+            if (isCurrent()) {
+                setCheckoutRecoveryMessage(error instanceof Error ? error.message : 'El envío original requiere revisión.');
+            }
+        } finally {
+            window.clearTimeout(timeout);
+            saleSubmitLockedRef.current = false;
+            setJsonCheckoutProcessing(false);
+        }
     }
 
     function normalizedDraftBranchId(draft: PosDraft): number | null {
@@ -4236,7 +4357,7 @@ export default function POS({
     function openCheckout(event?: FormEvent) {
         event?.preventDefault();
 
-        if (cart.length === 0 || processing || creditProcessing) {
+        if (cart.length === 0 || processing || creditProcessing || frozenCheckoutPending) {
             focusSearch();
             return;
         }
@@ -4327,7 +4448,18 @@ export default function POS({
             return;
         }
 
-        if (pendingV2SubmissionKeyRef.current === idempotencyKey) return;
+        if (frozenCheckoutPending || pendingJsonCheckoutRef.current || pendingV2SubmissionKeyRef.current === idempotencyKey) return;
+        try {
+            if (localStorage.getItem(checkoutStorageKey) !== null) {
+                setFrozenCheckoutPending(true);
+                return;
+            }
+        } catch {
+            if (json_checkout) {
+                showError('No se pudo acceder al almacenamiento de recuperación del POS.');
+                return;
+            }
+        }
 
         if (fiscalDraftRecoveryBlocked || draftVerificationUnavailable) {
             const message = draftVerificationUnavailable
@@ -4563,7 +4695,7 @@ export default function POS({
         beginOperationSubmit();
         lastSubmittedReservationFingerprint.current = reservationPreview?.fingerprint ?? null;
         if (hasReservationCartLines && !useReservationV2) setClassicReservationCheckout(true);
-        if (useReservationV2 || json_checkout) persistV2Submission(true, json_checkout);
+        if (useReservationV2 && !json_checkout) persistV2Submission(true, json_checkout);
         const submission = {
             idempotency_key: idempotencyKey,
             ...(useReservationV2 && reservationPreview ? {
@@ -4573,7 +4705,11 @@ export default function POS({
             } : {}),
             trace_id: posTrace?.id ?? null,
             note: data.note,
-            branch_id: activeBranchId,
+            branch_id: json_checkout ? checkoutIdentity.branchId : activeBranchId,
+            ...(json_checkout ? {
+                checkout_context: { business_id: checkoutIdentity.businessId, user_id: checkoutIdentity.userId },
+                checkout_expected_total: total.toFixed(2),
+            } : {}),
             draft_id: activeOperationDraftId,
             quotation_id: quotation_source?.id ?? null,
             quotation_expired_confirmed: Boolean(quotation_source?.expired_confirmed),
@@ -4832,19 +4968,20 @@ export default function POS({
         setJsonCheckoutProcessing(true);
         const controller = new AbortController();
         const timeout = window.setTimeout(() => controller.abort(), 60_000);
-        void fetch(route('sales.store'), {
-            method: 'POST', credentials: 'same-origin', redirect: 'error', signal: controller.signal,
-            headers: {
-                Accept: 'application/json', 'Content-Type': 'application/json', 'X-POS-Checkout': '1',
-                ...posCsrfHeaders(),
-            },
-            body: JSON.stringify(submission),
+        let frozen: FrozenPosCheckout | null = null;
+        const isCurrent = () => checkoutScopeRef.current === checkoutScope && checkoutOperationKeyRef.current === idempotencyKey;
+        void persistPosCheckout(checkoutStorageKey, checkoutIdentity, JSON.stringify(submission)).then((original) => {
+            frozen = original;
+            if (!isCurrent()) throw new DOMException('El contexto de la venta cambió.', 'AbortError');
+            setFrozenCheckoutPending(true);
+            persistV2Submission(true, json_checkout);
+            return sendFrozenPosCheckout(original, controller.signal, isCurrent);
         }).then(async (response) => {
             const result = await response.json().catch(() => null) as {
                 status?: string; sale_id?: number; document_type?: string; print_url?: string | null;
                 replayed?: boolean; trace_id?: string; message?: string; safe_to_edit?: boolean; errors?: Record<string, string[]>;
             } | null;
-            if (checkoutScopeRef.current !== checkoutScope) {
+            if (!isCurrent()) {
                 popup?.close();
                 return;
             }
@@ -4852,6 +4989,9 @@ export default function POS({
                 && Number.isSafeInteger(result.sale_id) && result.sale_id > 0 && result.document_type === effectiveDocumentType
                 && typeof result.replayed === 'boolean' && (result.print_url === null
                     || (typeof result.print_url === 'string' && new URL(result.print_url, window.location.href).origin === window.location.origin))) {
+                const cleared = frozen ? await forgetPosCheckout(checkoutStorageKey, frozen) : false;
+                if (!isCurrent()) { popup?.close(); return; }
+                setFrozenCheckoutPending(!cleared);
                 tracePosSale('json_on_success');
                 requestAnimationFrame(() => tracePosSale('destination_first_frame'));
                 completeCheckout({
@@ -4867,6 +5007,9 @@ export default function POS({
                     .filter(([, value]) => Array.isArray(value) && typeof value[0] === 'string')
                     .map(([field, value]) => [field, value[0]]));
                 if (Object.keys(fieldErrors).length) {
+                    const cleared = frozen ? await forgetPosCheckout(checkoutStorageKey, frozen) : false;
+                    if (!isCurrent()) { popup?.close(); return; }
+                    setFrozenCheckoutPending(!cleared);
                     popup?.close();
                     tracePosSale('json_on_error');
                     persistV2Submission(false);
@@ -4879,9 +5022,13 @@ export default function POS({
         }).catch((failure: unknown) => {
             if (latestSubmitSucceededRef.current) return;
             popup?.close();
-            if (checkoutScopeRef.current !== checkoutScope) return;
+            if (!isCurrent()) return;
             tracePosSale('json_on_error');
             latestSubmitFailureHandledRef.current = true;
+            if (!frozen) {
+                showError('No se pudo guardar el envío original. La venta no se envió.');
+                return;
+            }
             setFailedSubmission(true);
             showError(failure instanceof Error && failure.name !== 'AbortError' && failure.message
                 ? failure.message : 'El resultado sigue sin confirmarse. Consulta la operación original.');
@@ -4890,7 +5037,7 @@ export default function POS({
             window.clearTimeout(timeout);
             tracePosSale('json_on_finish');
             setJsonCheckoutProcessing(false);
-            if (checkoutScopeRef.current === checkoutScope) finishCheckout();
+            if (isCurrent()) finishCheckout();
             else saleSubmitLockedRef.current = false;
         });
     }
@@ -5650,6 +5797,15 @@ export default function POS({
                                     Editando cotización {quotation_edit_source.number}. Los cambios actualizarán esta misma cotización.
                                 </div>
                             )}
+                            {frozenCheckoutPending && (
+                                <div className="mb-4 rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-900" role="status">
+                                    <p>{checkoutRecoveryMessage || 'Hay una venta pendiente de verificar en esta sucursal.'}</p>
+                                    <button type="button" className="mt-2 font-semibold underline" disabled={processing}
+                                        onClick={() => void recoverOriginalPosCheckout()}>
+                                        Recuperar o reintentar el envío original
+                                    </button>
+                                </div>
+                            )}
                             {recoveredCompletedSale && (
                                 <div className="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-900" role="status">
                                     <span className="font-semibold">La operación anterior ya fue registrada. El carrito no se recuperó para evitar una duplicación.</span>
@@ -5671,7 +5827,9 @@ export default function POS({
                                 <div className="mb-4 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm font-semibold text-amber-900" role="alert">
                                     {draftVerificationUnavailable
                                         ? 'No se pudo verificar el estado del trabajo pendiente. Se conserva el carrito, pero no confirmes una nueva venta hasta verificar la operación anterior.'
-                                        : felStatusMessage || 'Esta operación requiere verificación. El carrito sigue disponible.'}
+                                        : felStatusMessage || (pendingJsonCheckoutRef.current && !frozenCheckoutPending
+                                            ? 'El borrador histórico requiere revisión. El envío original completo no está disponible.'
+                                            : 'Esta operación requiere verificación. El carrito sigue disponible.')}
                                     {pendingJsonCheckoutRef.current && reservationFiscalLocked && (
                                         <button type="button" className="ml-3 underline" disabled={checkingFelStatus}
                                             onClick={() => void consultFelStatus()}>

@@ -720,7 +720,12 @@ class CriticalPosFelFlowTest extends TestCase
         $payload = $this->salePayload($product, 1, 100, 'invoice', [
             'name' => 'Consumidor Final', 'doc_type' => 'CF', 'doc_number' => 'CF', 'country' => 'GT', 'consumidor_final' => true,
         ]);
-        $headers = ['X-POS-Checkout' => '1'];
+        $payload['branch_id'] = BranchInventory::defaultBranchForBusiness($business)->id;
+        $payload['items'][0]['unit_price'] = 100;
+        $payload['checkout_context'] = ['business_id' => $business->id, 'user_id' => $user->id];
+        $payload['checkout_expected_total'] = '100.00';
+        $headers = ['X-POS-Checkout' => '1', 'X-POS-Checkout-Sealed' => '1'];
+        $this->actingAs($user)->postJson(route('sales.checkout.prepare'), $payload, $headers)->assertNoContent();
         $first = $this->actingAs($user)->postJson(route('sales.store'), $payload, $headers);
         $replay = $this->postJson(route('sales.store'), $payload, $headers);
         $intent = FiscalDocumentIntent::query()->sole();
@@ -3459,7 +3464,7 @@ class CriticalPosFelFlowTest extends TestCase
         $checkoutErrors = Str::before(Str::after($source, 'const handleCheckoutErrors ='), 'const finishCheckout =');
         $this->assertStringContainsString("handleOperationSubmitError(errors, 'No se pudo completar la venta. Revisa los datos.')", $checkoutErrors);
         $this->assertMatchesRegularExpression('/onError: \(errors\) => \{[^}]*handleCheckoutErrors\(errors as Record<string, string>\);/s', $source);
-        $json = Str::before(Str::after($source, "void fetch(route('sales.store'),"), 'useEffect(() =>');
+        $json = Str::before(Str::after($source, 'void persistPosCheckout('), 'useEffect(() =>');
         $this->assertMatchesRegularExpression('/response\.status === 422 && result\?\.safe_to_edit === true.*?persistV2Submission\(false\);.*?handleCheckoutErrors\(fieldErrors, true\);/s', $json);
         $this->assertStringNotContainsString('setIdempotencyKey(makeOperationKey())', $json);
         $this->assertStringContainsString('function updateManualPrice(lineId: string, value: string)', $source);
@@ -3979,7 +3984,8 @@ class CriticalPosFelFlowTest extends TestCase
         $verify = Str::before(Str::after($source, 'const verifyOperationOutcome = () => {'), 'const posTrace');
         $draftStatus = Str::before(Str::after($source, 'async function posSaleStatusForDraft('), 'function hasVerifiableDraftOperation(');
 
-        $this->assertStringContainsString('if (useReservationV2 || json_checkout) persistV2Submission(true, json_checkout);', $source);
+        $this->assertStringContainsString('if (useReservationV2 && !json_checkout) persistV2Submission(true, json_checkout);', $source);
+        $this->assertMatchesRegularExpression('/void persistPosCheckout\(.*?persistV2Submission\(true, json_checkout\);\s*return sendFrozenPosCheckout\(original,/s', $source);
         $this->assertStringContainsString('if (useReservationV2 || json_checkout)', $verify);
         $this->assertStringNotContainsString('effectiveDocumentType', $verify);
         $this->assertStringContainsString('consultFelStatus(idempotencyKey, submittedBranchId)', $verify);
@@ -3993,6 +3999,46 @@ class CriticalPosFelFlowTest extends TestCase
         $this->assertStringContainsString('verifyOperationOutcome();', $jsonFailure);
         $this->assertStringNotContainsString('persistV2Submission(false)', $jsonFailure);
         $this->assertStringNotContainsString("post(route('sales.store')", $jsonFailure);
+    }
+
+    public function test_pos_conventional_checkout_keeps_storage_optional_without_pending_json_evidence(): void
+    {
+        $source = file_get_contents(resource_path('js/Pages/Sales/POS.tsx'));
+        $submit = Str::after($source, 'function submitSale()');
+        $guard = Str::before($submit, 'if (fiscalDraftRecoveryBlocked || draftVerificationUnavailable)');
+        $dispatch = Str::after($submit, "tracePosSale('post_started');");
+        $conventional = Str::before($dispatch, 'let popup:');
+
+        $this->assertMatchesRegularExpression('/if \(frozenCheckoutPending \|\| pendingJsonCheckoutRef\.current \|\| pendingV2SubmissionKeyRef\.current === idempotencyKey\) return;\s*try \{/', $guard);
+        $this->assertMatchesRegularExpression('/if \(localStorage\.getItem\(checkoutStorageKey\) !== null\) \{\s*setFrozenCheckoutPending\(true\);\s*return;\s*\}/', $guard);
+        $this->assertMatchesRegularExpression('/catch \{\s*if \(json_checkout\) \{\s*showError\([^\n]*\);\s*return;\s*\}\s*\}\s*$/', $guard);
+        $this->assertStringContainsString('if (!json_checkout)', $conventional);
+        $this->assertStringContainsString("post(route('sales.store')", $conventional);
+        $this->assertMatchesRegularExpression('/return;\s*\}\s*$/', $conventional);
+        $this->assertStringNotContainsString('persistPosCheckout', $conventional);
+        $this->assertStringNotContainsString('navigator.locks', $conventional);
+        $this->assertStringNotContainsString('crypto.subtle', $conventional);
+        $this->assertMatchesRegularExpression('/persistPosCheckout\(.*?\.then\(\(original\) => \{.*?return sendFrozenPosCheckout\(original,/s', $dispatch);
+    }
+
+    public function test_pos_recovery_loads_the_frozen_payload_and_never_uses_the_current_cart(): void
+    {
+        $source = file_get_contents(resource_path('js/Pages/Sales/POS.tsx'));
+        $recovery = Str::before(Str::after($source, 'async function recoverOriginalPosCheckout()'), 'function normalizedDraftBranchId(');
+        $sender = Str::before(Str::after($source, 'async function sendFrozenPosCheckout('), 'function cleanPaymentDetails(');
+        $storage = file_get_contents(resource_path('js/lib/posCheckoutStorage.ts'));
+
+        $this->assertStringContainsString('readPosCheckout(checkoutStorageKey, checkoutIdentity)', $recovery);
+        $this->assertMatchesRegularExpression("/status\.status === 'not_found'.*?sendFrozenPosCheckout\(original,/s", $recovery);
+        $this->assertStringContainsString("status.status === 'fiscal_rejected' && status.safe_to_edit === true", $recovery);
+        $this->assertStringNotContainsString('makeOperationKey()', $recovery);
+        $this->assertStringNotContainsString('buildDraft()', $recovery);
+        $this->assertStringContainsString('body: envelope.body', $sender);
+        $this->assertStringContainsString('...posCsrfHeaders()', $sender);
+        $this->assertStringContainsString("if (prepared.status !== 204)", $sender);
+        $this->assertStringNotContainsString('posCsrfHeaders', $storage);
+        $this->assertMatchesRegularExpression('/localStorage\.setItem\(storageKey, serialized\);\s*if \(localStorage\.getItem\(storageKey\) !== serialized\) throw/', $storage);
+        $this->assertStringContainsString('await digestBody(envelope.body) !== envelope.digest', $storage);
     }
 
     public function test_cannot_create_product_with_duplicate_code_in_same_business(): void
@@ -8186,8 +8232,14 @@ class CriticalPosFelFlowTest extends TestCase
         $this->actingAs($user);
         if ($json) {
             config(['pos.json_checkout' => true]);
-            $this->postJson(route('sales.store'), $payload, ['X-POS-Checkout' => '1'])->assertOk()->assertJsonPath('status', 'finalized');
-            $this->postJson(route('sales.store'), $payload, ['X-POS-Checkout' => '1'])->assertOk()->assertJsonPath('replayed', true);
+            $payload['branch_id'] = BranchInventory::defaultBranchForBusiness($business)->id;
+            $payload['items'][0]['unit_price'] = 100;
+            $payload['checkout_context'] = ['business_id' => $business->id, 'user_id' => $user->id];
+            $payload['checkout_expected_total'] = '200.00';
+            $headers = ['X-POS-Checkout' => '1', 'X-POS-Checkout-Sealed' => '1'];
+            $this->postJson(route('sales.checkout.prepare'), $payload, $headers)->assertNoContent();
+            $this->postJson(route('sales.store'), $payload, $headers)->assertOk()->assertJsonPath('status', 'finalized');
+            $this->postJson(route('sales.store'), $payload, $headers)->assertOk()->assertJsonPath('replayed', true);
             $this->assertDatabaseCount('customer_account_movements', 1);
         } else {
             $this->post(route('sales.store'), $payload)->assertSessionHasNoErrors();
@@ -9997,7 +10049,7 @@ class CriticalPosFelFlowTest extends TestCase
         $this->assertStringContainsString("route('sales.trace.timing')", $source);
         $this->assertStringContainsString("if (effectiveDocumentType === 'invoice' && !felPrintSaleId)", $source);
         $traceBuffer = Str::before(Str::after($source, 'function createPosTraceBuffer('), 'function observePosPrintLoad(');
-        $jsonHeaders = Str::before(Str::after($source, "void fetch(route('sales.store'),"), 'body: JSON.stringify(submission)');
+        $jsonHeaders = Str::before(Str::after($source, 'async function sendFrozenPosCheckout('), 'body: envelope.body');
         $csrf = Str::before(Str::after($source, 'function posCsrfHeaders()'), 'function cleanPaymentDetails(');
         $this->assertStringContainsString('...posCsrfHeaders()', $traceBuffer);
         $this->assertStringContainsString('...posCsrfHeaders()', $jsonHeaders);

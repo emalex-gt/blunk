@@ -221,6 +221,8 @@ Route::middleware('auth')->group(function () {
         Route::post('/pos/trace/timing', [SaleController::class, 'recordTraceTiming'])
             ->middleware(['module:pos', 'permission:pos.sell', 'throttle:120,1'])
             ->name('sales.trace.timing');
+        Route::post('/sales/checkout/prepare', [SaleController::class, 'preparePosCheckout'])
+            ->middleware(['module:pos', 'permission:pos.sell', 'throttle:120,1'])->name('sales.checkout.prepare');
         Route::post('/sales', [SaleController::class, 'store'])->middleware(['module:pos', 'permission:pos.sell'])->name('sales.store');
         Route::get('/manual-billing-controls', [ManualBillingControlController::class, 'index'])->middleware(['module:pos', 'permission:manual_billing.view'])->name('manual-billing.index');
         Route::get('/manual-billing-controls/export', [ManualBillingControlController::class, 'export'])->middleware(['module:pos', 'permission:manual_billing.view'])->name('manual-billing.export');
