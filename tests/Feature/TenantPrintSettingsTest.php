@@ -259,6 +259,7 @@ class TenantPrintSettingsTest extends TestCase
     {
         return view("credits.receipt-{$format}", [
             'receipt' => $receipt,
+            'issuedIdentity' => $receipt->issued_identity,
             'logoUrl' => null,
             'number' => 'CR-000001',
             'previousPending' => 0,

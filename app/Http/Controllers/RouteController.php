@@ -938,9 +938,9 @@ class RouteController extends Controller
                 'user_id' => $request->user()->id,
                 'operation_type' => 'pre_sale_pick',
                 'pre_sale_id' => $preSale->id,
-                'items' => collect($data['items'])->map(fn (array $item) => [
+                'items' => collect($data['items'])->map(fn (array $item, int|string $index) => [
                     ...$item,
-                    'picked_quantity' => ProductQuantityPolicy::canonicalForIdempotency($item['picked_quantity']),
+                    'picked_quantity' => $this->canonicalRouteItemQuantity($item['picked_quantity'], "items.{$index}.picked_quantity"),
                 ])->all(),
             ],
             function () use ($request, $preSale, $data, $preparation) {
@@ -1509,9 +1509,9 @@ class RouteController extends Controller
                 'visit_id' => $visit->id,
                 'data' => [
                     ...$data,
-                    'items' => collect($data['items'])->map(fn (array $item) => [
+                    'items' => collect($data['items'])->map(fn (array $item, int|string $index) => [
                         ...$item,
-                        'quantity' => ProductQuantityPolicy::canonicalForIdempotency($item['quantity']),
+                        'quantity' => $this->canonicalRouteItemQuantity($item['quantity'], "items.{$index}.quantity"),
                     ])->all(),
                 ],
             ],
@@ -2246,6 +2246,15 @@ class RouteController extends Controller
         }
 
         return $products;
+    }
+
+    private function canonicalRouteItemQuantity(mixed $quantity, string $field): int|string
+    {
+        try {
+            return ProductQuantityPolicy::canonicalForIdempotency($quantity);
+        } catch (ValidationException $exception) {
+            throw ValidationException::withMessages([$field => $exception->errors()['quantity']]);
+        }
     }
 
     /**

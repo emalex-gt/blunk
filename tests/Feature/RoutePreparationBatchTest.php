@@ -26,6 +26,7 @@ use App\Models\TenantModule;
 use App\Models\User;
 use App\Services\Routes\RoutePreparationBatchService;
 use App\Services\Routes\RoutePreparationDocuments;
+use App\Services\Routes\RoutePreparationDocumentSnapshot;
 use App\Services\Routes\RouteGlobalOperationsService;
 use App\Services\BranchAccessService;
 use App\Services\Routes\RoutePreSalePreparationService;
@@ -433,25 +434,75 @@ class RoutePreparationBatchTest extends TestCase
         $this->assertSame(1, StockReservation::query()->where('source_id', $preSale->id)->where('status', 'consumed')->count());
     }
 
-    public function test_prepare_all_is_atomic_when_one_pre_sale_has_an_invalid_reservation(): void
+    public function test_prepare_all_leaves_no_writes_when_all_reservations_are_invalid(): void
     {
         [$business, $branch, $user, $first] = $this->preSale('picking');
         [, , , $second] = $this->preSale('picking', $business, $branch, $user);
         $second->update(['route_work_day_id' => $first->route_work_day_id, 'route_zone_id' => $first->route_zone_id]);
-        StockReservation::query()->where('source_id', $second->id)->update(['quantity' => 0]);
+        StockReservation::query()->where('source_type', 'pre_sale')->whereIn('source_id', [$first->id, $second->id])->update(['quantity' => 0]);
 
         $this->actingAs($user);
 
         try {
             app(RoutePreparationBatchService::class)->prepareAll($first->workDay, $user, 'route-prepare-all-invalid-key');
             $this->fail('Expected preparation validation to fail.');
-        } catch (ValidationException) {
-            // Expected: the entire database transaction must be rolled back.
+        } catch (ValidationException $exception) {
+            $this->assertArrayHasKey('pre_sales', $exception->errors());
         }
 
         $this->assertSame(PreSale::STATUS_SUBMITTED, $first->refresh()->status);
         $this->assertSame(PreSale::STATUS_SUBMITTED, $second->refresh()->status);
         $this->assertSame(10.0, (float) ProductBranchStock::query()->where('business_id', $business->id)->where('branch_id', $branch->id)->value('stock'));
+        $this->assertDatabaseCount('route_preparation_batches', 0);
+        $this->assertDatabaseCount('route_preparation_batch_pre_sales', 0);
+        $this->assertDatabaseCount('stock_movements', 0);
+    }
+
+    public function test_prepare_all_reports_invalid_reservations_and_only_prepares_eligible_orders(): void
+    {
+        [$business, $branch, $user, $first, , $firstProduct] = $this->preSale('picking');
+        [, , , $second, $secondItem, $secondProduct] = $this->preSale('picking', $business, $branch, $user);
+        $second->update(['route_work_day_id' => $first->route_work_day_id, 'route_zone_id' => $first->route_zone_id]);
+        StockReservation::query()->where('source_type', 'pre_sale')->where('source_item_id', $secondItem->id)->update(['quantity' => 0]);
+        $this->actingAs($user);
+
+        $result = app(RoutePreparationBatchService::class)->prepareAll($first->workDay, $user, 'route-prepare-all-partly-invalid-key');
+
+        $this->assertSame(1, $result->responsePayload['total_pre_sales']);
+        $this->assertSame([$second->id], array_column($result->responsePayload['blocked_pre_sales'], 'pre_sale_id'));
+        $this->assertSame('items', $result->responsePayload['blocked_pre_sales'][0]['reason_code']);
+        $this->assertSame(PreSale::STATUS_PICKED, $first->refresh()->status);
+        $this->assertSame(PreSale::STATUS_SUBMITTED, $second->refresh()->status);
+        $this->assertNull($secondItem->refresh()->picked_quantity);
+        $this->assertDatabaseHas('route_preparation_batch_pre_sales', ['route_preparation_batch_id' => $result->resultId, 'pre_sale_id' => $first->id]);
+        $this->assertDatabaseCount('route_preparation_batch_pre_sales', 1);
+        $stocks = ProductBranchStock::query()->where('branch_id', $branch->id)->pluck('stock', 'product_id');
+        $this->assertSame('7.0000', $stocks[$firstProduct->id]);
+        $this->assertSame('10.0000', $stocks[$secondProduct->id]);
+        $this->assertDatabaseCount('stock_movements', 1);
+    }
+
+    public function test_prepare_all_rolls_back_eligible_orders_if_the_batch_cannot_be_completed(): void
+    {
+        [$business, $branch, $user, $first] = $this->preSale('picking');
+        [, , , $second] = $this->preSale('picking', $business, $branch, $user);
+        $second->update(['route_work_day_id' => $first->route_work_day_id, 'route_zone_id' => $first->route_zone_id]);
+        $this->actingAs($user);
+        $this->mock(RoutePreparationDocumentSnapshot::class)->shouldReceive('capture')->once()
+            ->andThrow(new \RuntimeException('No se pudo guardar el documento de prueba.'));
+
+        try {
+            app(RoutePreparationBatchService::class)->prepareAll($first->workDay, $user, 'route-prepare-all-snapshot-error');
+            $this->fail('Expected batch finalization to fail.');
+        } catch (\RuntimeException $exception) {
+            $this->assertSame('No se pudo guardar el documento de prueba.', $exception->getMessage());
+        }
+
+        foreach ([$first, $second] as $preSale) {
+            $this->assertSame(PreSale::STATUS_SUBMITTED, $preSale->refresh()->status);
+            $this->assertNull($preSale->items()->sole()->picked_quantity);
+        }
+        $this->assertSame(['10.0000', '10.0000'], ProductBranchStock::query()->where('branch_id', $branch->id)->orderBy('id')->pluck('stock')->all());
         $this->assertDatabaseCount('route_preparation_batches', 0);
         $this->assertDatabaseCount('route_preparation_batch_pre_sales', 0);
         $this->assertDatabaseCount('stock_movements', 0);

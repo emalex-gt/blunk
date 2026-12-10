@@ -34,12 +34,19 @@ class SaleRefundPersistenceTest extends TestCase
                 'sale_payments_route_provenance_check',
                 'sale_refunds_state_check',
                 'sale_refunds_route_return_unique',
-                'sale_refunds_payment_unique',
+                'sale_refunds_route_origin_check',
                 'sale_refunds_cash_movement_unique',
                 'sale_refunds_idempotency_unique',
             ])
             ->pluck('conname');
         $this->assertCount(6, $constraints);
+
+        $index = DB::selectOne("select pg_get_indexdef(indexrelid) as definition, pg_get_expr(indpred, indrelid) as predicate
+            from pg_index where indrelid = 'sale_refunds'::regclass and indisunique
+            and indexrelid = to_regclass('sale_refunds_legacy_payment_unique')");
+        $this->assertNotNull($index);
+        $this->assertStringContainsString('(sale_payment_id)', $index->definition);
+        $this->assertSame('(route_operation_return_id IS NOT NULL)', $index->predicate);
     }
 
     public function test_collection_correction_services_guard_confirmed_refunds(): void

@@ -27,7 +27,7 @@ class NavigationFeatureVisibilityTest extends TestCase
                 ->where('features.fel_enabled', false));
     }
 
-    public function test_credit_sales_disabled_hides_ar_feature_flags_and_direct_route_is_blocked(): void
+    public function test_credit_sales_disabled_preserves_authorized_access_to_existing_receivables(): void
     {
         [$user] = $this->tenantUser([
             'credits',
@@ -49,6 +49,11 @@ class NavigationFeatureVisibilityTest extends TestCase
 
         $this->actingAs($user)
             ->get(route('credits.accounts.index'))
+            ->assertOk();
+
+        $unprivileged = User::factory()->create(['business_id' => $user->business_id, 'role' => 'cashier']);
+        Permissions::assignRole($unprivileged, 'cashier');
+        $this->actingAs($unprivileged)->get(route('credits.accounts.index'))
             ->assertForbidden();
     }
 
@@ -96,8 +101,8 @@ class NavigationFeatureVisibilityTest extends TestCase
     {
         $source = file_get_contents(resource_path('js/Layouts/AuthenticatedLayout.tsx'));
 
-        $this->assertStringContainsString("creditSalesEnabled && can('credits.accounts.view')", $source);
-        $this->assertStringContainsString("creditSalesEnabled && (can('credits.payments.view') || can('credits.payments.create'))", $source);
+        $this->assertStringContainsString("hasModule('credits') && can('credits.accounts.view')", $source);
+        $this->assertStringContainsString("hasModule('credits') && (can('credits.payments.view') || (creditSalesEnabled && can('credits.payments.create')))", $source);
         $this->assertStringContainsString('creditReservationsEnabled && canViewCredits', $source);
         $this->assertStringNotContainsString("route('fel.reconciliation.index')", $source);
     }

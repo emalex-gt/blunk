@@ -42,9 +42,12 @@ class DashboardBranchManagerTest extends TestCase
         Permissions::assignRole($admin, 'admin');
         $this->assertSame('branch_manager', app(DashboardProfileResolver::class)->resolve(DashboardContext::forUser($business, $admin)));
 
-        $dashboard = app(DashboardService::class)->resolve($this->context($business, $admin, $branch, [Permissions::POS_VIEW, Permissions::CASH_REGISTER_VIEW, Permissions::INVENTORY_VIEW, Permissions::ROUTES_PRE_SALES_ADMIN_VIEW], ['pos', 'cash_register', 'inventory', 'routes']), 'branch_manager');
+        $dashboard = app(DashboardService::class)->resolve($this->context($business, $admin, $branch, [Permissions::POS_VIEW, Permissions::REPORTS_SALES_SUMMARY_VIEW, Permissions::CASH_REGISTER_VIEW, Permissions::INVENTORY_VIEW, Permissions::ROUTES_PRE_SALES_ADMIN_VIEW], ['pos', 'cash_register', 'inventory', 'routes']), 'branch_manager');
         $this->assertSame(['branch_manager.overview'], collect($dashboard['widgets'])->pluck('key')->all());
         $this->assertSame(['sales.create.branch-manager', 'cash-register.index.branch-manager', 'stock.index.branch-manager', 'routes.global-operations.branch-manager'], collect($dashboard['actions'])->pluck('key')->all());
+
+        $withoutSummary = $this->context($business, $admin, $branch, [Permissions::POS_VIEW], ['pos']);
+        $this->assertSame([], app(DashboardService::class)->resolve($withoutSummary, 'branch_manager')['widgets']);
     }
 
     public function test_sales_today_and_trend_are_tenant_branch_scoped_and_exclude_cancelled(): void
@@ -57,7 +60,7 @@ class DashboardBranchManagerTest extends TestCase
         [$foreign, $foreignUser, $foreignBranch] = $this->tenant();
         $this->sale($foreign, $foreignBranch, $foreignUser, 5000, '2026-10-14 10:00:00');
 
-        $data = $this->overview($this->context($business, $user, $branch, [Permissions::POS_VIEW], ['pos']));
+        $data = $this->overview($this->context($business, $user, $branch, [Permissions::POS_VIEW, Permissions::REPORTS_SALES_SUMMARY_VIEW], ['pos']));
         $this->assertSame('150.00', $data['sales_today']['total']);
         $this->assertSame(1, $data['sales_today']['count']);
         $this->assertSame('100.00', $data['sales_today']['previous_day_total']);
@@ -65,7 +68,7 @@ class DashboardBranchManagerTest extends TestCase
         $this->assertCount(7, $data['sales_trend']);
         $this->assertSame(150.0, $data['sales_trend'][6]['total']);
         Carbon::setTestNow(Carbon::parse('2026-10-16 15:00:00', 'America/Guatemala'));
-        $this->assertNull($this->overview($this->context($business, $user, $branch, [Permissions::POS_VIEW], ['pos']))['sales_today']['change_percent']);
+        $this->assertNull($this->overview($this->context($business, $user, $branch, [Permissions::POS_VIEW, Permissions::REPORTS_SALES_SUMMARY_VIEW], ['pos']))['sales_today']['change_percent']);
     }
 
     public function test_captured_sale_payments_drive_collections_and_payment_mix_by_branch(): void
@@ -79,7 +82,7 @@ class DashboardBranchManagerTest extends TestCase
         $this->payment($business, $cashSale, 'cash', 99, 'reversed');
         $this->payment($business, $otherSale, 'cash', 80, 'captured');
 
-        $data = $this->overview($this->context($business, $user, $branch, [Permissions::POS_VIEW], ['pos']));
+        $data = $this->overview($this->context($business, $user, $branch, [Permissions::POS_VIEW, Permissions::REPORTS_SALES_SUMMARY_VIEW], ['pos']));
         $this->assertSame('100.00', $data['collections_today']['total']);
         $this->assertSame(2, $data['collections_today']['count']);
         $this->assertSame(['Efectivo', 'Tarjeta'], collect($data['payment_mix'])->pluck('label')->all());
@@ -98,7 +101,7 @@ class DashboardBranchManagerTest extends TestCase
         StockReservation::query()->create(['business_id' => $business->id, 'branch_id' => $branch->id, 'product_id' => $product->id, 'source_type' => 'test', 'source_id' => 1, 'quantity' => 2, 'status' => 'active', 'created_by' => $user->id]);
         CashRegisterSession::query()->create(['business_id' => $business->id, 'branch_id' => $branch->id, 'opened_by' => $user->id, 'status' => 'open', 'opening_amount' => 0, 'expected_cash' => 10, 'opened_at' => now()]);
 
-        $permissions = [Permissions::POS_VIEW, Permissions::SALES_VIEW, Permissions::CASH_REGISTER_VIEW, Permissions::INVENTORY_VIEW, Permissions::PURCHASES_VIEW];
+        $permissions = [Permissions::POS_VIEW, Permissions::REPORTS_SALES_SUMMARY_VIEW, Permissions::SALES_VIEW, Permissions::CASH_REGISTER_VIEW, Permissions::INVENTORY_VIEW, Permissions::PURCHASES_VIEW];
         $data = $this->overview($this->context($business, $user, $branch, $permissions, ['pos', 'cash_register', 'inventory', 'purchases']));
         $this->assertSame('open', $data['cash']['status']);
         $this->assertSame(1, $data['inventory']['out_of_stock_count']);
@@ -112,7 +115,7 @@ class DashboardBranchManagerTest extends TestCase
         $this->assertArrayNotHasKey('profit', $data);
         $this->assertArrayNotHasKey('margin', $data);
         $this->assertArrayNotHasKey('inventory_value', $data);
-        $this->assertNull($this->overview($this->context($business, $user, $branch, [], []))['inventory']);
+        $this->assertNull($this->overview($this->context($business, $user, $branch, [Permissions::POS_VIEW, Permissions::REPORTS_SALES_SUMMARY_VIEW], ['pos']))['inventory']);
     }
 
     public function test_routes_require_full_existing_capability(): void
@@ -123,10 +126,11 @@ class DashboardBranchManagerTest extends TestCase
         $workDay = RouteWorkDay::query()->create(['business_id' => $business->id, 'branch_id' => $branch->id, 'route_zone_id' => $zone->id, 'seller_id' => $user->id, 'work_date' => today(), 'status' => 'open', 'started_at' => now()]);
         RouteVisit::query()->create(['business_id' => $business->id, 'branch_id' => $branch->id, 'route_work_day_id' => $workDay->id, 'route_zone_id' => $zone->id, 'customer_id' => $customer->id, 'seller_id' => $user->id, 'status' => 'pending']);
         PreSale::query()->create(['business_id' => $business->id, 'branch_id' => $branch->id, 'route_work_day_id' => $workDay->id, 'route_zone_id' => $zone->id, 'customer_id' => $customer->id, 'seller_id' => $user->id, 'status' => PreSale::STATUS_SUBMITTED, 'subtotal' => 10, 'discount_total' => 0, 'total' => 10]);
-        $permissions = [Permissions::ROUTES_VIEW, Permissions::ROUTES_PRE_SALES_ADMIN_VIEW, Permissions::ROUTES_DELIVERY_RUNS_VIEW];
-        $data = $this->overview($this->context($business, $user, $branch, $permissions, ['routes']));
+        $base = [Permissions::POS_VIEW, Permissions::REPORTS_SALES_SUMMARY_VIEW, Permissions::ROUTES_VIEW];
+        $permissions = [...$base, Permissions::ROUTES_PRE_SALES_ADMIN_VIEW, Permissions::ROUTES_DELIVERY_RUNS_VIEW];
+        $data = $this->overview($this->context($business, $user, $branch, $permissions, ['pos', 'routes']));
         $this->assertSame(['open_work_days' => 1, 'pending_visits' => 1, 'operational_pre_sales' => 1, 'pending_delivery_stops' => 0], $data['routes']);
-        $this->assertNull($this->overview($this->context($business, $user, $branch, [Permissions::ROUTES_VIEW], ['routes']))['routes']);
+        $this->assertNull($this->overview($this->context($business, $user, $branch, $base, ['pos', 'routes']))['routes']);
     }
 
     public function test_dashboard_source_uses_typed_component_without_inline_legacy_card(): void

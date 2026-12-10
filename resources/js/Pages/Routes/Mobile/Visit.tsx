@@ -750,8 +750,10 @@ export default function Visit({
         });
     };
 
-    const confirmationDetails = confirmation && form.errors.items
-        ? <div className="space-y-2"><div>{confirmation.details}</div><p className="rounded-lg bg-red-50 px-3 py-2 font-semibold text-red-700">{form.errors.items}</p></div>
+    const itemsError = form.errors.items ?? Object.entries(form.errors)
+        .find(([field]) => /^items\.\d+\.quantity$/.test(field))?.[1];
+    const confirmationDetails = confirmation && itemsError
+        ? <div className="space-y-2"><div>{confirmation.details}</div><p className="rounded-lg bg-red-50 px-3 py-2 font-semibold text-red-700">{itemsError}</p></div>
         : confirmation?.details;
 
     const requestEditPreSale = () => {
@@ -1104,7 +1106,7 @@ export default function Visit({
                             </div>
                         ))}
                     </div>
-                    {form.errors.items && <p className="mt-3 text-sm font-medium text-red-600">{form.errors.items}</p>}
+                    {itemsError && <p className="mt-3 text-sm font-medium text-red-600">{itemsError}</p>}
                     {draftSyncError && <p className="mt-3 text-sm font-medium text-red-600">{draftSyncError}</p>}
                     {draftSyncCanRetry && (
                         <button

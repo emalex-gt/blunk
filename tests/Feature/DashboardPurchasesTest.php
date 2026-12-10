@@ -67,7 +67,7 @@ class DashboardPurchasesTest extends TestCase
         $this->assertSame('150.00', $data['purchases_month']['total']);
         $this->assertSame(2, $data['purchases_month']['count']);
         $this->assertSame('75.00', $data['purchases_month']['average']);
-        $this->assertSame(15.0, $data['purchases_month']['items_quantity']);
+        $this->assertSame('15', $data['purchases_month']['items_quantity']);
         $this->assertSame(1, $data['purchases_month']['supplier_count']);
         $this->assertSame('100.00', $data['purchases_month']['previous_total']);
         $this->assertSame(50.0, $data['purchases_month']['change_percent']);

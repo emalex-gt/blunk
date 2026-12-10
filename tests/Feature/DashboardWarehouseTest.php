@@ -57,13 +57,13 @@ class DashboardWarehouseTest extends TestCase
         $data = $this->overview($this->context($business, $user, $branch, [Permissions::INVENTORY_VIEW], ['inventory']));
 
         $this->assertSame(4, $data['stock_summary']['active_skus']);
-        $this->assertSame(7.0, $data['stock_summary']['physical_units']);
+        $this->assertSame('7', $data['stock_summary']['physical_units']);
         $this->assertSame(1, $data['stock_summary']['negative_stock_count']);
         $this->assertSame(2, $data['inventory']['out_of_stock_count']);
         $this->assertSame(1, $data['inventory']['low_stock_count']);
         $this->assertSame(['Negativo', 'Agotado', 'Bajo'], collect($data['critical_stock'])->pluck('name')->all());
         $this->assertSame(1, $data['reservations']['count']);
-        $this->assertSame('2.5000', $data['reservations']['detail']);
+        $this->assertSame('2.5', $data['reservations']['detail']);
         $this->assertFalse(collect($data['critical_stock'])->pluck('product_id')->contains($normal->id));
         $this->assertSame(route('stock.index', absolute: false), $data['attention'][0]['href']);
 
@@ -89,13 +89,13 @@ class DashboardWarehouseTest extends TestCase
         $this->assertSame(4, $data['movements_today']['count']);
         $this->assertSame(1, $data['movements_today']['entries_count']);
         $this->assertSame(2, $data['movements_today']['exits_count']);
-        $this->assertSame(10.0, $data['movements_today']['entries_quantity']);
-        $this->assertSame(12.0, $data['movements_today']['exits_quantity']);
-        $this->assertSame(-2.0, $data['movements_today']['net_quantity']);
+        $this->assertSame('10', $data['movements_today']['entries_quantity']);
+        $this->assertSame('12', $data['movements_today']['exits_quantity']);
+        $this->assertSame('-2', $data['movements_today']['net_quantity']);
         $this->assertCount(14, $data['movement_trend']);
         $this->assertSame(4, $data['movement_trend'][13]['movements']);
         $this->assertSame('Producto A', $data['top_moved_products'][0]['name']);
-        $this->assertSame(14.0, $data['top_moved_products'][0]['total_moved']);
+        $this->assertSame('14', $data['top_moved_products'][0]['total_moved']);
         $this->assertCount(5, $data['recent_movements']);
         $this->assertArrayNotHasKey('sale', $data['recent_movements'][0]);
     }
@@ -118,8 +118,8 @@ class DashboardWarehouseTest extends TestCase
         $this->assertSame(2, $with['transfers']['month_count']);
         $this->assertSame(1, $with['transfers']['inbound_count']);
         $this->assertSame(1, $with['transfers']['outbound_count']);
-        $this->assertSame(5.0, $with['transfers']['inbound_units']);
-        $this->assertSame(3.0, $with['transfers']['outbound_units']);
+        $this->assertSame('5', $with['transfers']['inbound_units']);
+        $this->assertSame('3', $with['transfers']['outbound_units']);
         $this->assertCount(2, $with['recent_transfers']);
         $this->assertSame(route('inventory.transfers.show', $with['recent_transfers'][0]['id'], absolute: false), $with['recent_transfers'][0]['href']);
     }

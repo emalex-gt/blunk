@@ -1553,9 +1553,11 @@ class TenantReportsTest extends TestCase
             ->get(route('reports.sales'))
             ->assertOk()
             ->assertInertia(fn (Assert $page) => $page
-                ->has('summary', 9)
+                ->has('summary', 10)
                 ->where('summary.0.value', 1)
-                ->where('summary.1.value', 150));
+                ->where('summary.1.value', 150)
+                ->where('summary.5.label', 'Total depósito')
+                ->where('summary.5.value', 0));
     }
 
     public function test_sales_report_is_branch_scoped_and_rejects_large_range(): void

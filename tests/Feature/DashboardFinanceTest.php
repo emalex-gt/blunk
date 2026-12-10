@@ -40,7 +40,7 @@ class DashboardFinanceTest extends TestCase
     public function test_reports_role_resolves_to_one_finance_overview_widget(): void
     {
         [$business, $user, $branch] = $this->tenant();
-        $context = $this->context($business, $user, $branch, [Permissions::REPORTS_SALES_VIEW], ['reports']);
+        $context = $this->context($business, $user, $branch, [Permissions::REPORTS_SALES_SUMMARY_VIEW], ['reports']);
 
         $this->assertSame('finance', app(DashboardProfileResolver::class)->resolve($context));
         $dashboard = app(DashboardService::class)->resolve($context, 'finance');
@@ -57,7 +57,7 @@ class DashboardFinanceTest extends TestCase
         [$foreign, $foreignUser, $foreignBranch] = $this->tenant();
         $this->sale($foreign, $foreignBranch, $foreignUser, 9000, '2026-10-20', null, 1, 8999);
 
-        $data = $this->data($this->context($business, $user, $branch, [Permissions::REPORTS_SALES_VIEW, Permissions::REPORTS_PROFIT_VIEW], ['reports']));
+        $data = $this->data($this->context($business, $user, $branch, [Permissions::REPORTS_SALES_SUMMARY_VIEW, Permissions::REPORTS_PROFIT_VIEW], ['reports']));
 
         $this->assertSame('100.00', $data['sales_month']['total']);
         $this->assertSame('40.00', $data['profit_month']['cost_total']);

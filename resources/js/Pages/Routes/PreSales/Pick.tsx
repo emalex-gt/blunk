@@ -51,6 +51,8 @@ export default function Pick({ preSale }: Props) {
         })),
     });
     const errors = form.errors as Record<string, string | undefined>;
+    const pickingError = errors.pre_sale || errors.items || Object.entries(errors)
+        .find(([field]) => /^items\.\d+\.picked_quantity$/.test(field))?.[1];
 
     const submit = (event: FormEvent) => {
         event.preventDefault();
@@ -106,9 +108,9 @@ export default function Pick({ preSale }: Props) {
                     <Info label="Zona" value={preSale.zone?.name} />
                 </section>
 
-                {(errors.pre_sale || errors.items) && (
+                {pickingError && (
                     <div className="rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm font-semibold text-red-700">
-                        {errors.pre_sale || errors.items}
+                        {pickingError}
                     </div>
                 )}
 

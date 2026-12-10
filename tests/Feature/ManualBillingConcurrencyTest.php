@@ -234,6 +234,9 @@ class ManualBillingConcurrencyTest extends TestCase
         $contender = User::factory()->create($ownerAttributes);
         Permissions::assignRole($winner, 'owner');
         Permissions::assignRole($contender, 'owner');
+        foreach ([$winner, $contender] as $operator) {
+            $operator->branchAccesses()->create(['business_id' => $business->id, 'branch_id' => $branch->id]);
+        }
         $product = Product::query()->create([
             'business_id' => $business->id, 'name' => 'Producto con control',
             'sale_price' => '10.00', 'cost_price' => '5.00', 'stock' => '7.0000', 'is_active' => true,

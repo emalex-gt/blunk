@@ -538,8 +538,11 @@ class QuotationTest extends TestCase
         TenantModule::query()->create(['business_id' => $user->business_id, 'module' => 'discounts', 'is_enabled' => true, 'enabled_at' => now()]);
         $this->actingAs($user)->post(route('quotations.store'), array_replace_recursive($this->payload($product), [
             'valid_until' => null,
+        ]))->assertSessionHasErrors('valid_until');
+
+        $this->actingAs($user)->post(route('quotations.store'), array_replace_recursive($this->payload($product), [
             'items' => [['product_id' => $product->id, 'quantity' => 1.5, 'unit_price' => 10]],
-        ]))->assertSessionHasErrors(['valid_until', 'items.0.quantity']);
+        ]))->assertSessionHasErrors('items.0.quantity');
 
         $this->actingAs($user)->post(route('quotations.store'), array_replace_recursive($this->payload($product), [
             'valid_until' => now(tenantTimezone())->subDay()->toDateString(),

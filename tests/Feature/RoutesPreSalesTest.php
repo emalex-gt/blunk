@@ -858,6 +858,7 @@ class RoutesPreSalesTest extends TestCase
 
         $this->actingAs($seller)
             ->post(route('routes.mobile.visits.pre-sale.store', $visit), [
+                'payment_method' => 'cash',
                 'idempotency_key' => 'test-route-'.str_replace('.', '-', uniqid('', true)),
                 'items' => [[
                     'product_id' => $product->id,
@@ -879,7 +880,7 @@ class RoutesPreSalesTest extends TestCase
                 ->where('visits.0.customer.id', $customer->id)
                 ->where('visits.0.status', 'with_pre_sale')
                 ->where('visits.0.pre_sale.id', $preSale->id)
-                ->where('visits.0.pre_sale.status', 'draft'));
+                ->where('visits.0.pre_sale.status', PreSale::STATUS_SUBMITTED));
     }
 
     public function test_route_mobile_new_customer_defaults_to_branch_location(): void
@@ -1176,6 +1177,7 @@ class RoutesPreSalesTest extends TestCase
 
         $this->actingAs($seller)
             ->post(route('routes.mobile.visits.pre-sale.store', $visit), [
+                'payment_method' => 'cash',
                 'idempotency_key' => 'test-route-'.str_replace('.', '-', uniqid('', true)),
                 'items' => [['product_id' => $product->id, 'quantity' => 6, 'discount' => 0]],
             ])
@@ -1198,7 +1200,7 @@ class RoutesPreSalesTest extends TestCase
                 'items' => [['product_id' => $product->id, 'quantity' => 7]],
             ])
             ->assertOk()
-            ->assertJsonPath('pre_sale.items.0.quantity', 7);
+            ->assertJsonPath('pre_sale.items.0.quantity', '7');
 
         $this->assertSame(7.0, (float) StockReservation::query()->where('product_id', $product->id)->where('status', 'active')->sum('quantity'));
         $this->assertSame(3.0, StockAvailability::availableStock($product, null, $branch->id));
@@ -1344,6 +1346,7 @@ class RoutesPreSalesTest extends TestCase
 
         $this->actingAs($seller)
             ->post(route('routes.mobile.visits.pre-sale.store', $visit), [
+                'payment_method' => 'cash',
                 'idempotency_key' => 'test-route-draft-final-'.str_replace('.', '-', uniqid('', true)),
                 'items' => [['product_id' => $product->id, 'quantity' => 5]],
             ])
@@ -1362,16 +1365,20 @@ class RoutesPreSalesTest extends TestCase
         $product = $this->product($business, $branch, stock: 10, salePrice: 100);
         $visit = $this->startedVisit($business, $branch, $seller);
 
-        $this->actingAs($seller)
-            ->post(route('routes.mobile.visits.pre-sale.store', $visit), [
+        foreach ([
+            [1.5, 'La cantidad debe ser un número válido.'],
+            ['1.5', 'Este producto solo permite cantidades enteras.'],
+        ] as [$quantity, $message]) {
+            $this->actingAs($seller)->post(route('routes.mobile.visits.pre-sale.store', $visit), [
+                'payment_method' => 'cash',
                 'idempotency_key' => 'test-route-'.str_replace('.', '-', uniqid('', true)),
-                'items' => [['product_id' => $product->id, 'quantity' => 1.5, 'discount' => 0]],
-            ])
-            ->assertSessionHasErrors('items.0.quantity');
+                'items' => [['product_id' => $product->id, 'quantity' => $quantity, 'discount' => 0]],
+            ])->assertSessionHasErrors(['items.0.quantity' => $message]);
 
-        $this->assertDatabaseMissing('pre_sales', ['route_visit_id' => $visit->id]);
-        $this->assertSame(10.0, (float) ProductBranchStock::query()->where('product_id', $product->id)->where('branch_id', $branch->id)->value('stock'));
-        $this->assertSame(0, StockReservation::query()->where('product_id', $product->id)->count());
+            $this->assertDatabaseMissing('pre_sales', ['route_visit_id' => $visit->id]);
+            $this->assertSame(10.0, (float) ProductBranchStock::query()->where('product_id', $product->id)->where('branch_id', $branch->id)->value('stock'));
+            $this->assertSame(0, StockReservation::query()->where('product_id', $product->id)->count());
+        }
     }
 
     public function test_cancelling_draft_pre_sale_releases_reservation(): void
@@ -1382,10 +1389,9 @@ class RoutesPreSalesTest extends TestCase
         $product = $this->product($business, $branch, stock: 10);
         $visit = $this->startedVisit($business, $branch, $seller);
 
-        $this->actingAs($seller)->post(route('routes.mobile.visits.pre-sale.store', $visit), [
-                'idempotency_key' => 'test-route-'.str_replace('.', '-', uniqid('', true)),
+        $this->actingAs($seller)->patchJson(route('routes.mobile.visits.pre-sale.draft', $visit), [
             'items' => [['product_id' => $product->id, 'quantity' => 4]],
-        ])->assertSessionHasNoErrors();
+        ])->assertOk()->assertJsonPath('pre_sale.status', PreSale::STATUS_DRAFT);
 
         $preSale = PreSale::query()->firstOrFail();
 
@@ -1403,7 +1409,7 @@ class RoutesPreSalesTest extends TestCase
         $this->assertSame(10.0, StockAvailability::availableStock($product, null, $branch->id));
     }
 
-    public function test_closing_work_day_submits_pre_sales_keeps_reservations_and_does_not_deduct_stock(): void
+    public function test_closing_work_day_keeps_submitted_pre_sales_and_reservations_without_deducting_stock(): void
     {
         [$business, , $branch] = $this->tenant(role: 'owner');
         $seller = $this->user($business, $branch, 'pre_seller');
@@ -1411,6 +1417,7 @@ class RoutesPreSalesTest extends TestCase
         $visit = $this->startedVisit($business, $branch, $seller);
 
         $this->actingAs($seller)->post(route('routes.mobile.visits.pre-sale.store', $visit), [
+                'payment_method' => 'cash',
                 'idempotency_key' => 'test-route-'.str_replace('.', '-', uniqid('', true)),
             'items' => [['product_id' => $product->id, 'quantity' => 4]],
         ])->assertSessionHasNoErrors();
@@ -1424,6 +1431,7 @@ class RoutesPreSalesTest extends TestCase
         $this->assertSame(10.0, (float) ProductBranchStock::query()->where('product_id', $product->id)->where('branch_id', $branch->id)->value('stock'));
 
         $this->actingAs($seller)->post(route('routes.mobile.visits.pre-sale.store', $visit), [
+                'payment_method' => 'cash',
                 'idempotency_key' => 'test-route-'.str_replace('.', '-', uniqid('', true)),
             'items' => [['product_id' => $product->id, 'quantity' => 1]],
         ])->assertSessionHasErrors('pre_sale');
@@ -1536,6 +1544,7 @@ class RoutesPreSalesTest extends TestCase
         $this->assertSame(0, CashMovement::query()->count());
 
         $this->actingAs($seller)->post(route('routes.mobile.visits.pre-sale.store', $visit), [
+            'payment_method' => 'cash',
             ...$payload,
             'idempotency_key' => 'collect-now-save-new-key-0001',
         ])->assertSessionHasErrors('pre_sale');
@@ -1694,8 +1703,14 @@ class RoutesPreSalesTest extends TestCase
         $this->assertSame('123.47', $collection->amount);
         $this->assertSame(1, CashMovement::query()->where('business_id', $business->id)->count());
 
-        app(RoutePreparationBatchService::class)->prepareAll($visit->workDay, $operator, 'collect-now-e2e-prepare-0001');
-        app(RouteDeliveryBatchService::class)->deliverAll($visit->workDay, $operator, 'collect-now-e2e-deliver-0001');
+        $workDay = $visit->workDay;
+        $this->actingAs($seller)->post(route('routes.mobile.work-days.close', $workDay), [
+            'idempotency_key' => 'collect-now-e2e-close-0001',
+        ])->assertRedirect(route('routes.mobile.zones'))->assertSessionHasNoErrors();
+        $this->assertSame('closed', $workDay->refresh()->status);
+
+        app(RoutePreparationBatchService::class)->prepareAll($workDay, $operator, 'collect-now-e2e-prepare-0001');
+        app(RouteDeliveryBatchService::class)->deliverAll($workDay, $operator, 'collect-now-e2e-deliver-0001');
 
         $sale = $preSale->fresh()->convertedSale;
         $payment = $sale->payments()->sole();
@@ -1708,6 +1723,7 @@ class RoutesPreSalesTest extends TestCase
         $this->assertSame($collection->id, (int) $payment->route_pre_sale_collection_id);
         $this->assertSame(1, CashMovement::query()->where('business_id', $business->id)->count());
         $this->assertSame('linked', $collection->fresh()->status);
+        $this->assertDatabaseHas('product_branch_stocks', ['branch_id' => $branch->id, 'product_id' => $product->id, 'stock' => 9]);
         $this->assertDatabaseCount('route_post_conversion_collections', 0);
         $this->assertDatabaseCount('customer_account_movements', 0);
 
@@ -1739,7 +1755,7 @@ class RoutesPreSalesTest extends TestCase
             'items' => [['product_id' => $product->id, 'quantity' => 1]],
         ])->assertSessionHasNoErrors();
         $preSale = PreSale::query()->where('route_visit_id', $visit->id)->sole();
-        $this->assertSame('draft', $preSale->status);
+        $this->assertSame(PreSale::STATUS_SUBMITTED, $preSale->status);
         $this->assertDatabaseCount('route_pre_sale_collections', 0);
 
         $this->actingAs($seller)->post(route('routes.mobile.work-days.close', $visit->workDay), [
@@ -1754,7 +1770,7 @@ class RoutesPreSalesTest extends TestCase
         $this->assertSame($preSale->id, app(RoutePostConversionCollectionReader::class)->pendingForSeller($seller)->sole()['pre_sale_id']);
     }
 
-    public function test_without_sale_visit_can_become_draft_pre_sale_while_work_day_is_open(): void
+    public function test_without_sale_visit_can_become_submitted_pre_sale_while_work_day_is_open(): void
     {
         [$business, , $branch] = $this->tenant(role: 'owner');
         $seller = $this->user($business, $branch, 'pre_seller');
@@ -1771,6 +1787,7 @@ class RoutesPreSalesTest extends TestCase
 
         $this->actingAs($seller)
             ->post(route('routes.mobile.visits.pre-sale.store', $visit), [
+                'payment_method' => 'cash',
                 'idempotency_key' => 'test-route-'.str_replace('.', '-', uniqid('', true)),
                 'items' => [['product_id' => $product->id, 'quantity' => 4]],
             ])
@@ -1782,7 +1799,7 @@ class RoutesPreSalesTest extends TestCase
         $this->assertSame('with_pre_sale', $visit->status);
         $this->assertNull($visit->no_sale_reason);
         $this->assertNull($visit->no_sale_note);
-        $this->assertSame('draft', $preSale->status);
+        $this->assertSame(PreSale::STATUS_SUBMITTED, $preSale->status);
         $this->assertSame(1, $preSale->items()->count());
         $this->assertSame(1, StockReservation::query()->where('business_id', $business->id)->where('status', 'active')->count());
         $this->assertSame(6.0, StockAvailability::availableStock($product, null, $branch->id));
@@ -1799,22 +1816,21 @@ class RoutesPreSalesTest extends TestCase
         $this->assertSame(0, StockMovement::query()->where('business_id', $business->id)->count());
     }
 
-    public function test_draft_pre_sale_to_without_sale_to_new_draft_pre_sale_updates_visit_state(): void
+    public function test_draft_pre_sale_to_without_sale_to_new_submitted_pre_sale_updates_visit_state(): void
     {
         [$business, , $branch] = $this->tenant(role: 'owner');
         $seller = $this->user($business, $branch, 'pre_seller');
         $product = $this->product($business, $branch, stock: 10);
         $visit = $this->startedVisit($business, $branch, $seller);
+        $initialVisitStatus = $visit->status;
 
         $this->actingAs($seller)
-            ->post(route('routes.mobile.visits.pre-sale.store', $visit), [
-                'idempotency_key' => 'test-route-'.str_replace('.', '-', uniqid('', true)),
+            ->patchJson(route('routes.mobile.visits.pre-sale.draft', $visit), [
                 'items' => [['product_id' => $product->id, 'quantity' => 3]],
-            ])
-            ->assertSessionHasNoErrors();
+            ])->assertOk()->assertJsonPath('pre_sale.status', PreSale::STATUS_DRAFT);
 
         $oldPreSale = PreSale::query()->where('route_visit_id', $visit->id)->firstOrFail();
-        $this->assertSame('with_pre_sale', $visit->refresh()->status);
+        $this->assertSame($initialVisitStatus, $visit->refresh()->status);
         $this->assertSame(1, StockReservation::query()->where('business_id', $business->id)->where('status', 'active')->count());
 
         $this->actingAs($seller)
@@ -1835,15 +1851,15 @@ class RoutesPreSalesTest extends TestCase
 
         $this->actingAs($seller)
             ->post(route('routes.mobile.visits.pre-sale.store', $visit), [
-                'idempotency_key' => 'test-route-'.str_replace('.', '-', uniqid('', true)),
+                'payment_method' => 'cash',
+                'idempotency_key' => 'route-confirm-after-without-sale',
                 'items' => [['product_id' => $product->id, 'quantity' => 2]],
-            ])
-            ->assertSessionHasNoErrors();
+            ])->assertSessionHasNoErrors();
 
         $visit->refresh();
         $newPreSale = PreSale::query()
             ->where('route_visit_id', $visit->id)
-            ->where('status', 'draft')
+            ->where('status', PreSale::STATUS_SUBMITTED)
             ->firstOrFail();
 
         $this->assertNotSame($oldPreSale->id, $newPreSale->id);
@@ -1851,7 +1867,7 @@ class RoutesPreSalesTest extends TestCase
         $this->assertNull($visit->no_sale_reason);
         $this->assertNull($visit->no_sale_note);
         $this->assertSame('cancelled', $oldPreSale->refresh()->status);
-        $this->assertSame('draft', $newPreSale->status);
+        $this->assertSame(PreSale::STATUS_SUBMITTED, $newPreSale->status);
         $this->assertSame(1, $newPreSale->items()->count());
         $this->assertSame(1, StockReservation::query()->where('business_id', $business->id)->where('status', 'active')->count());
         $this->assertSame(1, StockReservation::query()->where('business_id', $business->id)->where('status', 'released')->count());
@@ -1885,6 +1901,7 @@ class RoutesPreSalesTest extends TestCase
 
         $this->actingAs($seller)
             ->post(route('routes.mobile.visits.pre-sale.store', $visit), [
+                'payment_method' => 'cash',
                 'idempotency_key' => 'test-route-'.str_replace('.', '-', uniqid('', true)),
                 'items' => [],
             ])
@@ -1919,6 +1936,7 @@ class RoutesPreSalesTest extends TestCase
 
         $this->actingAs($seller)
             ->post(route('routes.mobile.visits.pre-sale.store', $visit), [
+                'payment_method' => 'cash',
                 'idempotency_key' => 'test-route-'.str_replace('.', '-', uniqid('', true)),
                 'items' => [['product_id' => $product->id, 'quantity' => 1]],
             ])
@@ -1939,10 +1957,9 @@ class RoutesPreSalesTest extends TestCase
         $product = $this->product($business, $branch, stock: 10);
         $visit = $this->startedVisit($business, $branch, $seller);
 
-        $this->actingAs($seller)->post(route('routes.mobile.visits.pre-sale.store', $visit), [
-                'idempotency_key' => 'test-route-'.str_replace('.', '-', uniqid('', true)),
+        $this->actingAs($seller)->patchJson(route('routes.mobile.visits.pre-sale.draft', $visit), [
             'items' => [['product_id' => $product->id, 'quantity' => 4]],
-        ])->assertSessionHasNoErrors();
+        ])->assertOk()->assertJsonPath('pre_sale.status', PreSale::STATUS_DRAFT);
 
         $preSale = PreSale::query()->where('route_visit_id', $visit->id)->firstOrFail();
 
@@ -1990,6 +2007,7 @@ class RoutesPreSalesTest extends TestCase
         $visit = $this->startedVisit($business, $branch, $seller);
 
         $this->actingAs($seller)->post(route('routes.mobile.visits.pre-sale.store', $visit), [
+                'payment_method' => 'cash',
                 'idempotency_key' => 'test-route-'.str_replace('.', '-', uniqid('', true)),
             'items' => [['product_id' => $product->id, 'quantity' => 4]],
         ])->assertSessionHasNoErrors();
@@ -2064,7 +2082,8 @@ class RoutesPreSalesTest extends TestCase
         $this->assertStringContainsString('Sí, cerrar jornada', $workDaySource);
         $this->assertStringContainsString('Motivo', $workDaySource);
         $this->assertStringContainsString('Observación', $workDaySource);
-        $this->assertStringContainsString('Este cliente ya tiene productos agregados. Si marcas la visita como sin venta, se eliminará la preventa actual y se liberará el stock reservado. ¿Deseas continuar?', $workDaySource);
+        $this->assertStringContainsString('onSubmit={confirmNoSale}', $workDaySource);
+        $this->assertStringContainsString('visitHasSubmittedPreSale', $workDaySource);
         $this->assertStringContainsString('La preventa ya fue enviada y no se puede cambiar a sin venta.', $workDaySource);
         $this->assertStringContainsString('Confirmar sin venta', $workDaySource);
         $this->assertStringContainsString("visit.status === 'without_sale' && (visit.no_sale_reason || visit.no_sale_note)", $workDaySource);
@@ -2078,12 +2097,14 @@ class RoutesPreSalesTest extends TestCase
         $visit = $this->startedVisit($business, $branch, $seller);
 
         $this->actingAs($seller)->post(route('routes.mobile.visits.pre-sale.store', $visit), [
+                'payment_method' => 'cash',
                 'idempotency_key' => 'test-route-'.str_replace('.', '-', uniqid('', true)),
             'items' => [['product_id' => $product->id, 'quantity' => 5]],
         ])->assertSessionHasNoErrors();
 
         $otherVisit = $this->startedVisit($business, $branch, $seller, 'Cliente extra');
         $this->actingAs($seller)->post(route('routes.mobile.visits.pre-sale.store', $otherVisit), [
+                'payment_method' => 'cash',
                 'idempotency_key' => 'test-route-'.str_replace('.', '-', uniqid('', true)),
             'items' => [['product_id' => $product->id, 'quantity' => 6]],
         ])->assertSessionHasErrors('items');
@@ -2094,6 +2115,7 @@ class RoutesPreSalesTest extends TestCase
         $allowedVisit = $this->startedVisit($allowedBusiness, $allowedBranch, $allowedSeller);
 
         $this->actingAs($allowedSeller)->post(route('routes.mobile.visits.pre-sale.store', $allowedVisit), [
+                'payment_method' => 'cash',
                 'idempotency_key' => 'test-route-'.str_replace('.', '-', uniqid('', true)),
             'items' => [['product_id' => $allowedProduct->id, 'quantity' => 3]],
         ])->assertSessionHasNoErrors();
@@ -2149,6 +2171,7 @@ class RoutesPreSalesTest extends TestCase
         $visit = $this->startedVisit($business, $branch, $seller);
 
         $this->actingAs($seller)->post(route('routes.mobile.visits.pre-sale.store', $visit), [
+                'payment_method' => 'cash',
                 'idempotency_key' => 'test-route-'.str_replace('.', '-', uniqid('', true)),
             'items' => [['product_id' => $product->id, 'quantity' => 4]],
         ])->assertSessionHasNoErrors();
@@ -2163,7 +2186,7 @@ class RoutesPreSalesTest extends TestCase
         $this->actingAs($admin)
             ->get(route('sales.products.search', ['q' => $product->code]))
             ->assertOk()
-            ->assertJsonPath('products.0.available_stock', 6);
+            ->assertJsonPath('products.0.available_stock', '6');
     }
 
     public function test_pre_sale_has_no_sale_fel_cash_ar_or_physical_stock_side_effects(): void
@@ -2174,6 +2197,7 @@ class RoutesPreSalesTest extends TestCase
         $visit = $this->startedVisit($business, $branch, $seller);
 
         $this->actingAs($seller)->post(route('routes.mobile.visits.pre-sale.store', $visit), [
+                'payment_method' => 'cash',
                 'idempotency_key' => 'test-route-'.str_replace('.', '-', uniqid('', true)),
             'items' => [['product_id' => $product->id, 'quantity' => 4]],
         ])->assertSessionHasNoErrors();
@@ -2294,6 +2318,7 @@ class RoutesPreSalesTest extends TestCase
 
         $this->actingAs($seller)
             ->post(route('routes.mobile.visits.pre-sale.store', $visit), [
+                'payment_method' => 'cash',
                 'idempotency_key' => 'test-route-'.str_replace('.', '-', uniqid('', true)),
                 'items' => [['product_id' => $product->id, 'quantity' => 2, 'discount' => 0]],
             ])
@@ -2346,6 +2371,7 @@ class RoutesPreSalesTest extends TestCase
 
         $this->actingAs($seller)
             ->post(route('routes.mobile.visits.pre-sale.store', $visit), [
+                'payment_method' => 'cash',
                 'idempotency_key' => 'test-route-'.str_replace('.', '-', uniqid('', true)),
                 'items' => [['product_id' => $product->id, 'quantity' => 1]],
             ])
@@ -2372,6 +2398,7 @@ class RoutesPreSalesTest extends TestCase
 
         $this->actingAs($seller)
             ->post(route('routes.mobile.visits.pre-sale.store', $visit), [
+                'payment_method' => 'cash',
                 'idempotency_key' => 'test-route-'.str_replace('.', '-', uniqid('', true)),
                 'items' => [[
                     'product_id' => $product->id,
@@ -2397,6 +2424,7 @@ class RoutesPreSalesTest extends TestCase
 
         $this->actingAs($seller)
             ->post(route('routes.mobile.visits.pre-sale.store', $visit), [
+                'payment_method' => 'cash',
                 'idempotency_key' => 'test-route-'.str_replace('.', '-', uniqid('', true)),
                 'items' => [[
                     'product_id' => $product->id,
@@ -2420,6 +2448,7 @@ class RoutesPreSalesTest extends TestCase
         $product = $this->product($business, $branch);
         $visit = $this->startedVisit($business, $branch, $seller);
         $this->actingAs($seller)->post(route('routes.mobile.visits.pre-sale.store', $visit), [
+                'payment_method' => 'cash',
                 'idempotency_key' => 'test-route-'.str_replace('.', '-', uniqid('', true)),
             'items' => [['product_id' => $product->id, 'quantity' => 1]],
         ])->assertSessionHasNoErrors();
@@ -3143,8 +3172,8 @@ class RoutesPreSalesTest extends TestCase
         $this->assertSame(0, CustomerAccountMovement::query()->where('business_id', $business->id)->count());
 
         $breakdown = StockAvailability::getBreakdownForProducts($business->id, $branch->id, [$product->id])->get($product->id);
-        $this->assertSame(2.0, $breakdown['reserved_pre_sales']);
-        $this->assertSame(8.0, $breakdown['available_stock']);
+        $this->assertSame('2', $breakdown['reserved_pre_sales']);
+        $this->assertSame('8', $breakdown['available_stock']);
     }
 
     public function test_route_pre_sale_picking_rejects_fractional_product_quantities(): void
@@ -3155,17 +3184,20 @@ class RoutesPreSalesTest extends TestCase
         $preSale = $this->submittedPreSale($business, $branch, $seller, $product, quantity: 3);
         $item = $preSale->items()->firstOrFail();
 
-        $this->actingAs($admin)
-            ->post(route('routes.pre-sales.pick.store', $preSale), [
+        foreach ([
+            [1.5, 'La cantidad debe ser un número válido.'],
+            ['1.5', 'Este producto solo permite cantidades enteras.'],
+        ] as [$quantity, $message]) {
+            $this->actingAs($admin)->post(route('routes.pre-sales.pick.store', $preSale), [
                 'idempotency_key' => 'test-route-'.str_replace('.', '-', uniqid('', true)),
-                'items' => [['id' => $item->id, 'picked_quantity' => 1.5]],
-            ])
-            ->assertSessionHasErrors('items.0.picked_quantity');
+                'items' => [['id' => $item->id, 'picked_quantity' => $quantity]],
+            ])->assertSessionHasErrors(['items.0.picked_quantity' => $message]);
 
-        $this->assertSame(PreSale::STATUS_SUBMITTED, $preSale->refresh()->status);
-        $this->assertNull($item->refresh()->picked_quantity);
-        $this->assertSame(3.0, (float) StockReservation::query()->where('source_item_id', $item->id)->where('status', 'active')->sum('quantity'));
-        $this->assertSame(0, StockMovement::query()->where('business_id', $business->id)->count());
+            $this->assertSame(PreSale::STATUS_SUBMITTED, $preSale->refresh()->status);
+            $this->assertNull($item->refresh()->picked_quantity);
+            $this->assertSame(3.0, (float) StockReservation::query()->where('source_item_id', $item->id)->where('status', 'active')->sum('quantity'));
+            $this->assertSame(0, StockMovement::query()->where('business_id', $business->id)->count());
+        }
     }
 
     public function test_decimal_route_pre_sale_keeps_exact_reservation_and_preparation_quantity(): void
@@ -3367,6 +3399,7 @@ class RoutesPreSalesTest extends TestCase
         $this->actingAs($seller)
             ->from(route('routes.mobile.visits.show', $preSale->visit))
             ->post(route('routes.mobile.visits.pre-sale.store', $preSale->visit), [
+                'payment_method' => 'cash',
                 'idempotency_key' => 'test-route-'.str_replace('.', '-', uniqid('', true)),
                 'items' => [['product_id' => $product->id, 'quantity' => 1]],
             ])
@@ -3458,6 +3491,7 @@ class RoutesPreSalesTest extends TestCase
         $this->actingAs($seller)
             ->from(route('routes.mobile.visits.show', $preSale->visit))
             ->post(route('routes.mobile.visits.pre-sale.store', $preSale->visit), [
+                'payment_method' => 'cash',
                 'idempotency_key' => 'test-route-'.str_replace('.', '-', uniqid('', true)),
                 'items' => [['product_id' => $product->id, 'quantity' => 1]],
             ])
@@ -3479,6 +3513,7 @@ class RoutesPreSalesTest extends TestCase
         ]);
 
         $this->actingAs($seller)->post(route('routes.mobile.visits.pre-sale.store', $visit), [
+                'payment_method' => 'cash',
                 'idempotency_key' => 'test-route-'.str_replace('.', '-', uniqid('', true)),
             'items' => [['product_id' => $product->id, 'quantity' => 4]],
         ])->assertSessionHasNoErrors();
@@ -3487,11 +3522,11 @@ class RoutesPreSalesTest extends TestCase
 
         $breakdown = StockAvailability::getBreakdownForProducts($business->id, $branch->id, [$product->id])->get($product->id);
 
-        $this->assertSame(10.0, $breakdown['physical_stock']);
-        $this->assertSame(4.0, $breakdown['reserved_pre_sales']);
-        $this->assertSame(1.0, $breakdown['reserved_credit_reservations']);
-        $this->assertSame(5.0, $breakdown['reserved_total']);
-        $this->assertSame(5.0, $breakdown['available_stock']);
+        $this->assertSame('10', $breakdown['physical_stock']);
+        $this->assertSame('4', $breakdown['reserved_pre_sales']);
+        $this->assertSame('1', $breakdown['reserved_credit_reservations']);
+        $this->assertSame('5', $breakdown['reserved_total']);
+        $this->assertSame('5', $breakdown['available_stock']);
     }
 
     public function test_reservation_explain_shows_three_pre_sales_can_reserve_four_units(): void
@@ -3503,6 +3538,7 @@ class RoutesPreSalesTest extends TestCase
         foreach ([1, 1, 2] as $index => $quantity) {
             $visit = $this->startedVisit($business, $branch, $seller, 'Cliente '.($index + 1));
             $this->actingAs($seller)->post(route('routes.mobile.visits.pre-sale.store', $visit), [
+                'payment_method' => 'cash',
                 'idempotency_key' => 'test-route-'.str_replace('.', '-', uniqid('', true)),
                 'items' => [['product_id' => $product->id, 'quantity' => $quantity]],
             ])->assertSessionHasNoErrors();
@@ -3511,8 +3547,8 @@ class RoutesPreSalesTest extends TestCase
         $response = $this->actingAs($admin)->getJson(route('inventory.products.reservations', $product));
 
         $response->assertOk()
-            ->assertJsonPath('reserved_pre_sales', 4)
-            ->assertJsonPath('reserved_total', 4)
+            ->assertJsonPath('reserved_pre_sales', '4')
+            ->assertJsonPath('reserved_total', '4')
             ->assertJsonCount(3, 'pre_sale_reservations')
             ->assertJsonPath('orphan_or_ignored_reservations', []);
 
@@ -3528,8 +3564,8 @@ class RoutesPreSalesTest extends TestCase
 
         $breakdown = StockAvailability::getBreakdownForProducts($business->id, $branch->id, [$product->id])->get($product->id);
 
-        $this->assertSame(0.0, $breakdown['reserved_pre_sales']);
-        $this->assertSame(10.0, $breakdown['available_stock']);
+        $this->assertSame('0', $breakdown['reserved_pre_sales']);
+        $this->assertSame('10', $breakdown['available_stock']);
 
         $this->actingAs($admin)
             ->getJson(route('inventory.products.reservations', $product))
@@ -3547,8 +3583,8 @@ class RoutesPreSalesTest extends TestCase
 
         $breakdown = StockAvailability::getBreakdownForProducts($business->id, $branch->id, [$product->id])->get($product->id);
 
-        $this->assertSame(0.0, $breakdown['reserved_pre_sales']);
-        $this->assertSame(10.0, $breakdown['available_stock']);
+        $this->assertSame('0', $breakdown['reserved_pre_sales']);
+        $this->assertSame('10', $breakdown['available_stock']);
 
         $this->actingAs($admin)
             ->getJson(route('inventory.products.reservations', $product))
@@ -3565,6 +3601,7 @@ class RoutesPreSalesTest extends TestCase
         $visit = $this->startedVisit($business, $branch, $seller);
 
         $this->actingAs($seller)->post(route('routes.mobile.visits.pre-sale.store', $visit), [
+                'payment_method' => 'cash',
                 'idempotency_key' => 'test-route-'.str_replace('.', '-', uniqid('', true)),
             'items' => [['product_id' => $product->id, 'quantity' => 3]],
         ])->assertSessionHasNoErrors();
@@ -3573,7 +3610,7 @@ class RoutesPreSalesTest extends TestCase
 
         $breakdown = StockAvailability::getBreakdownForProducts($business->id, $branch->id, [$product->id])->get($product->id);
 
-        $this->assertSame(0.0, $breakdown['reserved_pre_sales']);
+        $this->assertSame('0', $breakdown['reserved_pre_sales']);
 
         $this->actingAs($admin)
             ->getJson(route('inventory.products.reservations', $product))
@@ -3591,6 +3628,7 @@ class RoutesPreSalesTest extends TestCase
         $visit = $this->startedVisit($business, $branch, $seller);
 
         $this->actingAs($seller)->post(route('routes.mobile.visits.pre-sale.store', $visit), [
+                'payment_method' => 'cash',
                 'idempotency_key' => 'test-route-'.str_replace('.', '-', uniqid('', true)),
             'items' => [['product_id' => $product->id, 'quantity' => 4]],
         ])->assertSessionHasNoErrors();
@@ -3599,10 +3637,10 @@ class RoutesPreSalesTest extends TestCase
 
         $breakdown = StockAvailability::getBreakdownForProducts($business->id, $branch->id, [$product->id])->get($product->id);
 
-        $this->assertSame(4.0, $breakdown['reserved_pre_sales']);
-        $this->assertSame(0.0, $breakdown['reserved_credit_reservations']);
-        $this->assertSame(4.0, $breakdown['reserved_total']);
-        $this->assertSame(6.0, $breakdown['available_stock']);
+        $this->assertSame('4', $breakdown['reserved_pre_sales']);
+        $this->assertSame('0', $breakdown['reserved_credit_reservations']);
+        $this->assertSame('4', $breakdown['reserved_total']);
+        $this->assertSame('6', $breakdown['available_stock']);
     }
 
     public function test_cancelled_draft_pre_sale_releases_reserved_stock(): void
@@ -3612,10 +3650,9 @@ class RoutesPreSalesTest extends TestCase
         $product = $this->product($business, $branch, stock: 10);
         $visit = $this->startedVisit($business, $branch, $seller);
 
-        $this->actingAs($seller)->post(route('routes.mobile.visits.pre-sale.store', $visit), [
-                'idempotency_key' => 'test-route-'.str_replace('.', '-', uniqid('', true)),
+        $this->actingAs($seller)->patchJson(route('routes.mobile.visits.pre-sale.draft', $visit), [
             'items' => [['product_id' => $product->id, 'quantity' => 4]],
-        ])->assertSessionHasNoErrors();
+        ])->assertOk()->assertJsonPath('pre_sale.status', PreSale::STATUS_DRAFT);
 
         $preSale = PreSale::query()->where('route_visit_id', $visit->id)->firstOrFail();
 
@@ -3624,8 +3661,8 @@ class RoutesPreSalesTest extends TestCase
 
         $breakdown = StockAvailability::getBreakdownForProducts($business->id, $branch->id, [$product->id])->get($product->id);
 
-        $this->assertSame(0.0, $breakdown['reserved_pre_sales']);
-        $this->assertSame(10.0, $breakdown['available_stock']);
+        $this->assertSame('0', $breakdown['reserved_pre_sales']);
+        $this->assertSame('10', $breakdown['available_stock']);
     }
 
     public function test_submitted_pre_sale_still_counts_as_reserved_stock(): void
@@ -3635,6 +3672,7 @@ class RoutesPreSalesTest extends TestCase
         $visit = $this->startedVisit($business, $branch, $seller);
 
         $this->actingAs($seller)->post(route('routes.mobile.visits.pre-sale.store', $visit), [
+                'payment_method' => 'cash',
                 'idempotency_key' => 'test-route-'.str_replace('.', '-', uniqid('', true)),
             'items' => [['product_id' => $product->id, 'quantity' => 4]],
         ])->assertSessionHasNoErrors();
@@ -3644,8 +3682,8 @@ class RoutesPreSalesTest extends TestCase
 
         $breakdown = StockAvailability::getBreakdownForProducts($business->id, $branch->id, [$product->id])->get($product->id);
 
-        $this->assertSame(4.0, $breakdown['reserved_pre_sales']);
-        $this->assertSame(6.0, $breakdown['available_stock']);
+        $this->assertSame('4', $breakdown['reserved_pre_sales']);
+        $this->assertSame('6', $breakdown['available_stock']);
     }
 
     public function test_pre_sale_save_revalidates_current_reserved_stock_before_saving(): void
@@ -3656,6 +3694,7 @@ class RoutesPreSalesTest extends TestCase
         $secondVisit = $this->startedVisit($business, $branch, $seller, 'Cliente B');
 
         $this->actingAs($seller)->post(route('routes.mobile.visits.pre-sale.store', $firstVisit), [
+                'payment_method' => 'cash',
                 'idempotency_key' => 'test-route-'.str_replace('.', '-', uniqid('', true)),
             'items' => [['product_id' => $product->id, 'quantity' => 5]],
         ])->assertSessionHasNoErrors();
@@ -3663,6 +3702,7 @@ class RoutesPreSalesTest extends TestCase
         $this->actingAs($seller)
             ->from(route('routes.mobile.visits.show', $secondVisit))
             ->post(route('routes.mobile.visits.pre-sale.store', $secondVisit), [
+                'payment_method' => 'cash',
                 'idempotency_key' => 'test-route-'.str_replace('.', '-', uniqid('', true)),
                 'items' => [['product_id' => $product->id, 'quantity' => 1]],
             ])
@@ -3682,6 +3722,7 @@ class RoutesPreSalesTest extends TestCase
         $this->actingAs($seller)
             ->from(route('routes.mobile.visits.show', $visit))
             ->post(route('routes.mobile.visits.pre-sale.store', $visit), [
+                'payment_method' => 'cash',
                 'idempotency_key' => 'test-route-'.str_replace('.', '-', uniqid('', true)),
                 'items' => [
                     ['product_id' => $availableProduct->id, 'quantity' => 1],
@@ -3706,6 +3747,7 @@ class RoutesPreSalesTest extends TestCase
         $visit = $this->startedVisit($business, $branch, $seller);
 
         $this->actingAs($seller)->post(route('routes.mobile.visits.pre-sale.store', $visit), [
+            'payment_method' => 'cash',
             'idempotency_key' => 'test-route-'.str_replace('.', '-', uniqid('', true)),
             'items' => [['product_id' => $product->id, 'quantity' => 3]],
         ])->assertSessionHasNoErrors();
@@ -3714,7 +3756,7 @@ class RoutesPreSalesTest extends TestCase
             ->assertOk()
             ->assertInertia(fn (Assert $page) => $page
                 ->component('Routes/Mobile/Visit')
-                ->where('preSale.items.0.maximum_quantity', 5));
+                ->where('preSale.items.0.maximum_quantity', '5'));
     }
 
     public function test_route_visit_quantity_controls_use_the_server_supplied_limit_before_confirmation(): void
@@ -3723,7 +3765,7 @@ class RoutesPreSalesTest extends TestCase
 
         $this->assertStringContainsString('maximum_quantity', $source);
         $this->assertStringContainsString('const quantityLimit', $source);
-        $this->assertStringContainsString('Stock disponible:', $source);
+        $this->assertStringContainsString('Máximo para esta preventa: {item.maximum_quantity}', $source);
         $this->assertStringContainsString('La cantidad máxima disponible es', $source);
         $this->assertStringContainsString('details={confirmationDetails}', $source);
     }
@@ -3781,14 +3823,14 @@ class RoutesPreSalesTest extends TestCase
 
         $breakdown = StockAvailability::getBreakdownForProducts($business->id, $branch->id, [$product->id])->get($product->id);
 
-        $this->assertSame(10.0, $breakdown['physical_stock']);
-        $this->assertSame(0.0, $breakdown['reserved_total']);
-        $this->assertSame(10.0, $breakdown['available_stock']);
+        $this->assertSame('10', $breakdown['physical_stock']);
+        $this->assertSame('0', $breakdown['reserved_total']);
+        $this->assertSame('10', $breakdown['available_stock']);
 
         $this->actingAs($admin)
             ->getJson(route('inventory.products.reservations', $product))
             ->assertOk()
-            ->assertJsonPath('reserved_total', 0)
+            ->assertJsonPath('reserved_total', '0')
             ->assertJsonPath('pre_sale_reservations', [])
             ->assertJsonPath('orphan_or_ignored_reservations', []);
     }
@@ -3802,8 +3844,8 @@ class RoutesPreSalesTest extends TestCase
 
         $breakdown = StockAvailability::getBreakdownForProducts($business->id, $branch->id, [$product->id])->get($product->id);
 
-        $this->assertSame(3.0, $breakdown['reserved_pre_sales']);
-        $this->assertSame(7.0, $breakdown['available_stock']);
+        $this->assertSame('3', $breakdown['reserved_pre_sales']);
+        $this->assertSame('7', $breakdown['available_stock']);
     }
 
     public function test_expired_draft_stock_reservation_is_ignored_and_explained(): void
@@ -3819,8 +3861,8 @@ class RoutesPreSalesTest extends TestCase
         $breakdown = StockAvailability::getBreakdownForProducts($business->id, $branch->id, [$product->id])->get($product->id);
         $explanation = StockAvailability::explainProductReservations($business->id, $branch->id, $product);
 
-        $this->assertSame(0.0, $breakdown['reserved_pre_sales']);
-        $this->assertSame(10.0, $breakdown['available_stock']);
+        $this->assertSame('0', $breakdown['reserved_pre_sales']);
+        $this->assertSame('10', $breakdown['available_stock']);
         $this->assertSame([], $explanation['pre_sale_reservations']);
         $this->assertSame('expired_draft_lease', $explanation['orphan_or_ignored_reservations'][0]['reason']);
     }
@@ -3838,8 +3880,8 @@ class RoutesPreSalesTest extends TestCase
 
         $breakdown = StockAvailability::getBreakdownForProducts($business->id, $branch->id, [$product->id])->get($product->id);
 
-        $this->assertSame(4.0, $breakdown['reserved_pre_sales']);
-        $this->assertSame(6.0, $breakdown['available_stock']);
+        $this->assertSame('4', $breakdown['reserved_pre_sales']);
+        $this->assertSame('6', $breakdown['available_stock']);
     }
 
     public function test_expired_own_draft_reservation_cannot_be_added_back_over_a_new_effective_reservation(): void
@@ -4008,6 +4050,15 @@ class RoutesPreSalesTest extends TestCase
 
     private function zone(Business $business, Branch $branch, User $seller, string $name = 'Ruta Norte'): RouteZone
     {
+        $policy = app(RouteBranchCollectionSettingsService::class);
+        if ($policy->forBranch($business->id, $branch->id) === null) {
+            $policy->save($business->id, $branch, [
+                'collection_workflow_mode' => 'per_order_collection',
+                'allowed_payment_methods' => ['cash'],
+                'primary_payment_method' => 'cash',
+            ]);
+        }
+
         return RouteZone::query()->create([
             'business_id' => $business->id,
             'branch_id' => $branch->id,

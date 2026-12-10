@@ -46,7 +46,7 @@ class DashboardExecutiveTest extends TestCase
     public function test_executive_profile_is_one_authorized_overview_without_duplicate_widgets(): void
     {
         [$business, $user, $branch] = $this->tenant();
-        $context = $this->context($business, $user, $branch, [Permissions::POS_VIEW], ['pos']);
+        $context = $this->context($business, $user, $branch, [Permissions::POS_VIEW, Permissions::REPORTS_SALES_SUMMARY_VIEW], ['pos']);
 
         $dashboard = app(DashboardService::class)->resolve($context, 'executive');
 
@@ -167,7 +167,7 @@ class DashboardExecutiveTest extends TestCase
         [$foreign, $foreignUser, $foreignBranch] = $this->tenant();
         $this->sale($foreign, $foreignBranch, $foreignUser, 5000, '2026-03-31 10:00:00');
 
-        $data = $this->overview($this->context($business, $user, $branch, [Permissions::POS_VIEW], ['pos']));
+        $data = $this->overview($this->context($business, $user, $branch, [Permissions::POS_VIEW, Permissions::REPORTS_SALES_SUMMARY_VIEW], ['pos']));
 
         $this->assertSame('120.00', $data['sales_today']['total']);
         $this->assertSame(1, $data['sales_today']['count']);
@@ -202,7 +202,7 @@ class DashboardExecutiveTest extends TestCase
         ]);
         TenantModule::query()->create(['business_id' => $business->id, 'module' => 'credits', 'is_enabled' => true, 'enabled_at' => now()]);
 
-        $permissions = [Permissions::POS_VIEW, Permissions::CREDITS_ACCOUNTS_VIEW, Permissions::REPORTS_PROFIT_VIEW];
+        $permissions = [Permissions::POS_VIEW, Permissions::REPORTS_SALES_SUMMARY_VIEW, Permissions::CREDITS_ACCOUNTS_VIEW, Permissions::REPORTS_PROFIT_VIEW];
         $context = $this->context($business, $user, $branch, $permissions, ['pos', 'credits']);
         $disabled = $this->overview($context);
 
@@ -261,7 +261,7 @@ class DashboardExecutiveTest extends TestCase
         [$foreign, $foreignUser, $foreignBranch] = $this->tenant();
         $this->sale($foreign, $foreignBranch, $foreignUser, 9000, '2026-03-25 10:00:00');
 
-        $trend = $this->overview($this->context($business, $user, $branch, [Permissions::POS_VIEW], ['pos']))['sales_trend'];
+        $trend = $this->overview($this->context($business, $user, $branch, [Permissions::POS_VIEW, Permissions::REPORTS_SALES_SUMMARY_VIEW], ['pos']))['sales_trend'];
 
         $this->assertCount(14, $trend);
         $this->assertSame('2026-03-25', $trend[7]['date']);
@@ -279,12 +279,12 @@ class DashboardExecutiveTest extends TestCase
         $customer = Customer::query()->create(['business_id' => $business->id, 'name' => 'Cliente real', 'country' => 'GT']);
         $this->sale($business, $branch, $user, 80, '2026-03-31 10:00:00', 'completed', $customer);
 
-        $without = $this->overview($this->context($business, $user, $branch, [Permissions::POS_VIEW], ['pos', 'purchases', 'inventory']));
+        $without = $this->overview($this->context($business, $user, $branch, [Permissions::POS_VIEW, Permissions::REPORTS_SALES_SUMMARY_VIEW], ['pos', 'purchases', 'inventory']));
         $this->assertNull($without['purchases_month']);
         $this->assertNull($without['inventory_value']);
         $this->assertSame([], $without['top_customers']);
 
-        $with = $this->overview($this->context($business, $user, $branch, [Permissions::POS_VIEW, Permissions::PURCHASES_VIEW, Permissions::REPORTS_WAREHOUSE_MONEY_VIEW, Permissions::REPORTS_SALES_BY_CUSTOMER_VIEW], ['pos', 'purchases', 'inventory']));
+        $with = $this->overview($this->context($business, $user, $branch, [Permissions::POS_VIEW, Permissions::REPORTS_SALES_SUMMARY_VIEW, Permissions::PURCHASES_VIEW, Permissions::REPORTS_WAREHOUSE_MONEY_VIEW, Permissions::REPORTS_SALES_BY_CUSTOMER_VIEW], ['pos', 'purchases', 'inventory']));
         $this->assertSame('45.00', $with['purchases_month']['total']);
         $this->assertSame('36.00', $with['inventory_value']['amount']);
         $this->assertSame('Cliente real', $with['top_customers'][0]['name']);

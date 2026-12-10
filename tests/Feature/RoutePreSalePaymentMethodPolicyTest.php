@@ -40,12 +40,16 @@ class RoutePreSalePaymentMethodPolicyTest extends TestCase
         Permissions::syncDefaults();
     }
 
-    public function test_active_single_method_policy_assigns_the_only_method_when_create_omits_it(): void
+    public function test_active_single_method_policy_requires_an_explicit_method_on_create(): void
     {
         [$business, $branch, $seller, $visit, $product] = $this->fixture();
         $this->policy($business, $branch, ['cash'], 'cash');
 
         $this->save($seller, $visit, $product)
+            ->assertSessionHasErrors('payment_method');
+        $this->assertDatabaseMissing('pre_sales', ['route_visit_id' => $visit->id]);
+
+        $this->save($seller, $visit, $product, 'cash')
             ->assertSessionHasNoErrors();
 
         $preSale = PreSale::query()->where('route_visit_id', $visit->id)->firstOrFail();
@@ -87,11 +91,13 @@ class RoutePreSalePaymentMethodPolicyTest extends TestCase
         $this->assertSame('check', PreSale::query()->where('route_visit_id', $secondVisit->id)->value('agreed_payment_method'));
     }
 
-    public function test_active_multiple_method_policy_uses_primary_when_omitted_and_preserves_an_allowed_secondary_selection(): void
+    public function test_active_multiple_method_policy_requires_a_selection_and_preserves_an_allowed_secondary_selection(): void
     {
         [$business, $branch, $seller, $firstVisit, $product] = $this->fixture();
         $this->policy($business, $branch, ['cash', 'transfer'], 'cash');
-        $this->save($seller, $firstVisit, $product)->assertSessionHasNoErrors();
+        $this->save($seller, $firstVisit, $product)->assertSessionHasErrors('payment_method');
+        $this->assertDatabaseMissing('pre_sales', ['route_visit_id' => $firstVisit->id]);
+        $this->save($seller, $firstVisit, $product, 'cash')->assertSessionHasNoErrors();
 
         $secondVisit = $this->visit($business, $branch, $seller, 'Cliente secundario');
         $this->save($seller, $secondVisit, $product, 'transfer')->assertSessionHasNoErrors();
@@ -138,7 +144,8 @@ class RoutePreSalePaymentMethodPolicyTest extends TestCase
     {
         [$business, $branch, $seller, $nullVisit, $product] = $this->fixture();
         $invalidVisit = $this->visit($business, $branch, $seller, 'Cliente inválido');
-        $this->save($seller, $nullVisit, $product)->assertSessionHasNoErrors();
+        $this->policy($business, $branch, ['cash', 'check'], 'cash');
+        $this->save($seller, $nullVisit, $product, 'cash')->assertSessionHasNoErrors();
         $this->save($seller, $invalidVisit, $product, 'check')->assertSessionHasNoErrors();
         $this->policy($business, $branch, ['cash', 'transfer'], 'cash');
 
@@ -175,7 +182,7 @@ class RoutePreSalePaymentMethodPolicyTest extends TestCase
         $this->assertSame('transfer', $invalidPreSale->fresh()->payment_method);
     }
 
-    public function test_legacy_branch_keeps_nullable_create_and_existing_edit_behavior(): void
+    public function test_legacy_branch_remains_readable_and_new_saves_require_a_configured_policy(): void
     {
         [$business, $branch, $seller, $visit, $product] = $this->fixture();
 
@@ -183,8 +190,16 @@ class RoutePreSalePaymentMethodPolicyTest extends TestCase
             ->assertOk()
             ->assertInertia(fn (Assert $page) => $page->where('payment_policy.active', false));
 
-        $this->save($seller, $visit, $product)->assertSessionHasNoErrors();
+        $this->save($seller, $visit, $product, 'check')->assertSessionHasErrors('route_collection_policy');
+        $this->assertDatabaseMissing('pre_sales', ['route_visit_id' => $visit->id]);
+
+        $this->policy($business, $branch, ['check'], 'check');
+        $this->save($seller, $visit, $product, 'check')->assertSessionHasNoErrors();
         $preSale = PreSale::query()->where('route_visit_id', $visit->id)->firstOrFail();
+        $preSale->update(['payment_method' => null, 'agreed_payment_method' => null]);
+        $this->actingAs($seller)->get(route('routes.mobile.visits.show', $visit))->assertOk();
+        $this->save($seller, $visit, $product)->assertSessionHasErrors('payment_method');
+        $preSale->refresh();
         $this->assertNull($preSale->agreed_payment_method);
         $this->assertNull($preSale->payment_method);
 
@@ -204,7 +219,8 @@ class RoutePreSalePaymentMethodPolicyTest extends TestCase
         $this->policy($business, $firstBranch, ['cash'], 'cash');
         $this->policy($business, $secondBranch, ['transfer'], 'transfer');
 
-        $this->save($secondSeller, $secondVisit, $product, null, ['branch_id' => $firstBranch->id])->assertSessionHasNoErrors();
+        $this->save($secondSeller, $secondVisit, $product, 'cash', ['branch_id' => $firstBranch->id])->assertSessionHasErrors('payment_method');
+        $this->save($secondSeller, $secondVisit, $product, 'transfer', ['branch_id' => $firstBranch->id])->assertSessionHasNoErrors();
 
         $preSale = PreSale::query()->where('route_visit_id', $secondVisit->id)->firstOrFail();
         $this->assertSame('transfer', $preSale->agreed_payment_method);
@@ -225,7 +241,7 @@ class RoutePreSalePaymentMethodPolicyTest extends TestCase
         $this->assertStringContainsString('allowedPaymentOptions', $markup);
         $this->assertStringContainsString('existingMethodIsInvalid', $markup);
         $this->assertStringContainsString('El método acordado actualmente ya no está disponible para esta sucursal.', $markup);
-        $this->assertStringContainsString('allowedPaymentOptions.length === 1', $markup);
+        $this->assertStringContainsString('allowedPaymentOptions.some(([method]) => method === form.data.payment_method)', $markup);
     }
 
     private function save(User $seller, RouteVisit $visit, Product $product, ?string $method = null, array $extra = [])

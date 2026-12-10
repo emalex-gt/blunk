@@ -708,22 +708,37 @@ class RouteExternalDeliveryReconciliationTest extends TestCase
         ])['results']['sales'])->pluck('issue_type');
         $this->assertNotContains('cancelled_sale_cash_not_reversed', $salesIssues);
 
+        $zone = tenantTimezone($business);
+        $reportScope = [
+            'branch_id' => $currentSession->branch_id,
+            'date_from' => $originalSession->opened_at->copy()->timezone($zone)->toDateString(),
+            'date_to' => $refund->refunded_at->copy()->timezone($zone)->toDateString(),
+        ];
         $this->as($actor, $business)
-            ->get(route('reports.daily', ['date' => now(tenantTimezone($business))->toDateString(), 'payment_method' => 'cash']))
+            ->get(route('reports.daily', [...$reportScope, 'payment_method' => 'cash']))
             ->assertOk()
             ->assertInertia(fn (Assert $page) => $page
-                ->where('summary.0.value', 100)
-                ->where('summary.1.value', 0)
-                ->where('summary.2.label', 'Reembolsos')
+                ->where('summary.0.label', 'Ventas vigentes · GTQ')
+                ->where('summary.0.value', 0)
+                ->where('summary.1.value', 60)
                 ->where('summary.2.value', 60)
-                ->where('summary.5.value', 40));
+                ->where('summary.3.value', 0)
+                ->where('summary.4.value', null)
+                ->where('summary.5.value', null)
+                ->where('rows.data', function ($rows) {
+                    // The linked cash movement is the sole Diario entry for this refund.
+                    $this->assertSame([-60], $rows->where('origin', 'sale_refund_cash')->pluck('total')->all());
+                    $this->assertFalse($rows->contains('origin', 'sale_refund'));
+
+                    return true;
+                }));
         $this->as($actor, $business)
-            ->get(route('reports.sales', ['status' => 'all']))
+            ->get(route('reports.sales', [...$reportScope, 'status' => 'all']))
             ->assertOk()
             ->assertInertia(fn (Assert $page) => $page
                 ->where('summary.1.value', 60)
-                ->where('summary.6.label', 'Total reembolsado')
-                ->where('summary.6.value', 60));
+                ->where('summary.7.label', 'Total reembolsado')
+                ->where('summary.7.value', 60));
         try {
             app(\App\Services\Routes\RouteOperationReturnService::class)->completeExternal($source, [
                 'idempotency_key' => 'phase2b1-cash-refund-other-key', 'reason' => 'Cliente devolvió el pedido',
