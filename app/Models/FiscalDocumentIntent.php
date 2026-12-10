@@ -57,4 +57,10 @@ class FiscalDocumentIntent extends Model
     {
         return in_array($this->status, [self::PENDING, self::UNKNOWN, self::CERTIFIED, self::RETRYABLE], true);
     }
+
+    public function hasDefinitiveCheckoutRejection(): bool
+    {
+        return $this->status === self::REJECTED && $this->certification_dispatched_at
+            && filled($this->certification_dispatch_response) && ! $this->finalized_sale_id && ! $this->provisional_accepted_at;
+    }
 }

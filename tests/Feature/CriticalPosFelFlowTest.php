@@ -708,12 +708,82 @@ class CriticalPosFelFlowTest extends TestCase
         return self::unresolvedPosFiscalStatuses() + ['rejected' => [FiscalDocumentIntent::REJECTED]];
     }
 
+    #[\PHPUnit\Framework\Attributes\DataProvider('jsonFelCheckoutStatuses')]
+    public function test_json_checkout_distinguishes_fel_outcomes_and_replays_without_a_second_dispatch(string $status): void
+    {
+        config(['pos.json_checkout' => true]);
+        [$business, $user] = $this->tenant(country: 'GT', modules: ['pos', 'cash_register', 'fel_gt'], allowInvoices: true);
+        $this->felSettings($business);
+        $this->openCashRegister($business, $user);
+        $product = $this->product($business, stock: 5, salePrice: 100);
+        $this->mockPosFiscalStatus($status);
+        $payload = $this->salePayload($product, 1, 100, 'invoice', [
+            'name' => 'Consumidor Final', 'doc_type' => 'CF', 'doc_number' => 'CF', 'country' => 'GT', 'consumidor_final' => true,
+        ]);
+        $headers = ['X-POS-Checkout' => '1'];
+        $first = $this->actingAs($user)->postJson(route('sales.store'), $payload, $headers);
+        $replay = $this->postJson(route('sales.store'), $payload, $headers);
+        $intent = FiscalDocumentIntent::query()->sole();
+        $this->assertSame($status, $intent->status);
+        $statusUrl = route('operation-drafts.pos-sale-status', [
+            'branch_id' => $intent->branch_id, 'idempotency_key' => $payload['idempotency_key'],
+        ]);
+        if ($status === FiscalDocumentIntent::FINALIZED) {
+            $sale = Sale::query()->sole();
+            $first->assertOk()->assertJsonPath('status', 'finalized')->assertJsonPath('sale_id', $sale->id)
+                ->assertJsonPath('replayed', false);
+            $replay->assertOk()->assertJsonPath('status', 'finalized')->assertJsonPath('sale_id', $sale->id)
+                ->assertJsonPath('replayed', true);
+            $this->assertStringContainsString('signature=', $first->json('print_url'));
+            $this->assertDatabaseCount('electronic_documents', 1);
+        } else {
+            $httpStatus = $status === FiscalDocumentIntent::REJECTED ? 422 : 202;
+            foreach ([$first, $replay] as $response) {
+                $response->assertStatus($httpStatus)->assertJsonPath('status', 'fiscal_'.$status)->assertJsonMissingPath('print_url');
+                if ($status === FiscalDocumentIntent::REJECTED) {
+                    $response->assertJsonPath('safe_to_edit', true);
+                }
+            }
+            $this->getJson($statusUrl)->assertOk()->assertJsonPath('status', 'fiscal_'.$status)
+                ->assertJsonPath('safe_to_edit', $status === FiscalDocumentIntent::REJECTED)->assertJsonMissingPath('sale_id');
+            $this->assertDatabaseCount('sales', 0);
+            $this->assertDatabaseCount('electronic_documents', 0);
+        }
+        $effects = $status === FiscalDocumentIntent::FINALIZED ? 1 : 0;
+        $this->assertDatabaseCount('stock_movements', $effects);
+        $this->assertDatabaseCount('sale_payments', $effects);
+        $this->assertDatabaseCount('cash_movements', $effects);
+        if ($status === FiscalDocumentIntent::CERTIFIED) {
+            $invoice = app(DigifactInvoiceService::class);
+            $invoice->shouldReceive('extractCertificationIdentifiers')->once()
+                ->andReturn(['uuid' => 'FEL-WAITING-LOCAL-FINALIZATION', 'series' => 'A', 'number' => '1']);
+            $this->app->instance(FiscalDocumentIntentService::class, new FiscalDocumentIntentService(
+                $invoice, Mockery::mock(DigifactReconciliationService::class),
+            ));
+            $admin = User::factory()->create(['role' => 'super_admin', 'is_super_admin' => true]);
+            $this->actingAs($user)->post(route('super-admin.fel-incidents.intents.finalize', $intent))->assertForbidden();
+            $this->actingAs($admin)->post(route('super-admin.fel-incidents.intents.finalize', $intent))->assertSessionHas('success');
+            $this->actingAs($user)->getJson($statusUrl)->assertOk()->assertJsonPath('status', 'finalized');
+            $this->assertDatabaseCount('sales', 1);
+            $this->assertDatabaseCount('stock_movements', 1);
+            $this->assertDatabaseCount('cash_movements', 1);
+        }
+    }
+
+    public static function jsonFelCheckoutStatuses(): array
+    {
+        $statuses = self::creditSnapshotFiscalStatuses();
+        unset($statuses['retryable']);
+
+        return $statuses + ['finalized' => [FiscalDocumentIntent::FINALIZED]];
+    }
+
     public function test_pending_and_certified_fel_intents_remain_unresolved_for_pos_draft_recovery(): void
     {
         [$business, $user] = $this->tenant(country: 'GT', modules: ['pos', 'fel_gt'], allowInvoices: true);
         $branch = BranchInventory::defaultBranchForBusiness($business);
 
-        foreach ([FiscalDocumentIntent::PENDING, FiscalDocumentIntent::CERTIFIED, FiscalDocumentIntent::RETRYABLE] as $intentStatus) {
+        foreach ([FiscalDocumentIntent::PENDING, FiscalDocumentIntent::CERTIFIED, FiscalDocumentIntent::RETRYABLE, FiscalDocumentIntent::REJECTED] as $intentStatus) {
             $intent = $this->unknownFiscalIntent($business, $user);
             $intent->update(['status' => $intentStatus]);
             $key = 'draft-'.$intentStatus.'-'.uniqid();
@@ -740,6 +810,7 @@ class CriticalPosFelFlowTest extends TestCase
                 ->assertOk()
                 ->assertJsonPath('status', 'fiscal_'.$intentStatus)
                 ->assertJsonPath('fiscal_intent_id', $intent->id)
+                ->assertJsonPath('safe_to_edit', false)
                 ->assertJsonMissingPath('sale_id');
         }
     }
@@ -3385,7 +3456,12 @@ class CriticalPosFelFlowTest extends TestCase
         $this->assertStringContainsString('if (fiscalIntentRejected || idempotencyError ===', $source);
         $this->assertStringContainsString('La venta cambió después del intento anterior. Intenta confirmar nuevamente.', $source);
         $this->assertStringContainsString("handleOperationSubmitError(errors as Record<string, string>, 'No se pudo registrar el crédito.')", $source);
-        $this->assertStringContainsString("handleOperationSubmitError(errors as Record<string, string>, 'No se pudo completar la venta. Revisa los datos.')", $source);
+        $checkoutErrors = Str::before(Str::after($source, 'const handleCheckoutErrors ='), 'const finishCheckout =');
+        $this->assertStringContainsString("handleOperationSubmitError(errors, 'No se pudo completar la venta. Revisa los datos.')", $checkoutErrors);
+        $this->assertMatchesRegularExpression('/onError: \(errors\) => \{[^}]*handleCheckoutErrors\(errors as Record<string, string>\);/s', $source);
+        $json = Str::before(Str::after($source, "void fetch(route('sales.store'),"), 'useEffect(() =>');
+        $this->assertMatchesRegularExpression('/response\.status === 422 && result\?\.safe_to_edit === true.*?persistV2Submission\(false\);.*?handleCheckoutErrors\(fieldErrors, true\);/s', $json);
+        $this->assertStringNotContainsString('setIdempotencyKey(makeOperationKey())', $json);
         $this->assertStringContainsString('function updateManualPrice(lineId: string, value: string)', $source);
         $this->assertStringContainsString('function updateQuantity(lineId: string, quantity: number | string)', $source);
         $this->assertStringContainsString('function selectCustomer(customer: Customer)', $source);
@@ -3900,15 +3976,23 @@ class CriticalPosFelFlowTest extends TestCase
     public function test_pos_v2_ambiguous_submission_keeps_its_key_when_status_is_not_found(): void
     {
         $source = file_get_contents(resource_path('js/Pages/Sales/POS.tsx'));
-        $verify = Str::before(Str::after($source, 'const verifyV2OperationOutcome = () => {'), 'const posTrace');
+        $verify = Str::before(Str::after($source, 'const verifyOperationOutcome = () => {'), 'const posTrace');
+        $draftStatus = Str::before(Str::after($source, 'async function posSaleStatusForDraft('), 'function hasVerifiableDraftOperation(');
 
-        $this->assertStringContainsString('if (useReservationV2) persistV2Submission(true);', $source);
-        $this->assertStringContainsString('if (useReservationV2)', $verify);
+        $this->assertStringContainsString('if (useReservationV2 || json_checkout) persistV2Submission(true, json_checkout);', $source);
+        $this->assertStringContainsString('if (useReservationV2 || json_checkout)', $verify);
         $this->assertStringNotContainsString('effectiveDocumentType', $verify);
         $this->assertStringContainsString('consultFelStatus(idempotencyKey, submittedBranchId)', $verify);
         $this->assertStringContainsString("pending && status.status === 'not_found' ? { status: 'unresolved' }", $source);
-        $this->assertStringContainsString('unresolvedV2SubmissionStatus(status, Boolean(draft.pending_v2_submission))', $source);
+        $this->assertStringContainsString('safePosRecoveryStatus(status, hasPendingPosSubmission(draft), Boolean(draft.pending_json_checkout))', $draftStatus);
+        $this->assertStringContainsString('draft.pending_v2_submission || draft.pending_json_checkout', $source);
+        $this->assertStringContainsString('return unresolvedV2SubmissionStatus(status, pending);', $source);
         $this->assertStringContainsString("pendingV2 && ['failed', 'fiscal_rejected'].includes(status.status)", $source);
+        $this->assertStringContainsString("status.status === 'fiscal_rejected' && status.safe_to_edit !== true", $source);
+        $jsonFailure = Str::before(Str::after($source, '}).catch((failure: unknown) => {'), '}).finally(');
+        $this->assertStringContainsString('verifyOperationOutcome();', $jsonFailure);
+        $this->assertStringNotContainsString('persistV2Submission(false)', $jsonFailure);
+        $this->assertStringNotContainsString("post(route('sales.store')", $jsonFailure);
     }
 
     public function test_cannot_create_product_with_duplicate_code_in_same_business(): void
@@ -5519,7 +5603,9 @@ class CriticalPosFelFlowTest extends TestCase
         $this->assertSame(0, StockAvailability::reservedStock($product, null, BranchInventory::defaultBranch($business->id)->id));
     }
 
-    public function test_credit_invoice_selection_creates_normal_sale_and_reduces_pending_credit_line(): void
+    #[\PHPUnit\Framework\Attributes\TestWith([false])]
+    #[\PHPUnit\Framework\Attributes\TestWith([true])]
+    public function test_credit_invoice_selection_creates_normal_sale_and_reduces_pending_credit_line(bool $json): void
     {
         [$business, $user] = $this->tenant(modules: ['pos', 'cash_register', 'credits'], role: 'owner', enableCredits: true);
         $product = $this->product($business, stock: 10, salePrice: 100);
@@ -5548,8 +5634,7 @@ class CriticalPosFelFlowTest extends TestCase
         }
         $this->assertSame('2.0000', (string) $line->fresh()->qty_pending);
 
-        $this->actingAs($user)
-            ->post(route('sales.store'), $this->salePayload(
+        $payload = $this->salePayload(
                 $product,
                 quantity: 2,
                 total: 200,
@@ -5561,8 +5646,14 @@ class CriticalPosFelFlowTest extends TestCase
                     'country' => $customer->country,
                 ],
                 itemOverrides: ['credit_line_id' => $line->id],
-            ))
-            ->assertSessionHasNoErrors();
+        );
+        if ($json) {
+            config(['pos.json_checkout' => true]);
+            $this->postJson(route('sales.store'), $payload, ['X-POS-Checkout' => '1'])->assertOk()
+                ->assertJsonPath('status', 'finalized')->assertJsonPath('replayed', false);
+        } else {
+            $this->post(route('sales.store'), $payload)->assertSessionHasNoErrors();
+        }
 
         $line->refresh();
         $this->assertSame('2.0000', (string) $line->qty_invoiced);
@@ -5594,7 +5685,9 @@ class CriticalPosFelFlowTest extends TestCase
         $this->post(route('credits.receipts.store'), $newReservation)->assertRedirect()->assertSessionHasNoErrors();
     }
 
-    public function test_v2_reservation_preview_checkout_and_cancellation_keep_original_and_definitive_amounts_separate(): void
+    #[\PHPUnit\Framework\Attributes\TestWith([false])]
+    #[\PHPUnit\Framework\Attributes\TestWith([true])]
+    public function test_v2_reservation_preview_checkout_and_cancellation_keep_original_and_definitive_amounts_separate(bool $json): void
     {
         [$business, $user] = $this->tenant(modules: ['pos', 'cash_register', 'credits'], role: 'owner', allowManualPrice: true, enableCredits: true);
         $product = $this->product($business, stock: 20, salePrice: 10);
@@ -5639,7 +5732,13 @@ class CriticalPosFelFlowTest extends TestCase
             'branch_id' => $main->id,
         ]);
         $this->getJson($statusUrl)->assertOk()->assertJsonPath('status', 'not_found');
-        $this->post(route('sales.store'), $payload)->assertSessionHasNoErrors();
+        if ($json) {
+            config(['pos.json_checkout' => true]);
+            $this->postJson(route('sales.store'), $payload, ['X-POS-Checkout' => '1'])->assertOk()
+                ->assertJsonPath('status', 'finalized')->assertJsonPath('replayed', false);
+        } else {
+            $this->post(route('sales.store'), $payload)->assertSessionHasNoErrors();
+        }
         $sale = Sale::query()->sole();
         $this->getJson($statusUrl)->assertOk()
             ->assertJsonPath('status', 'finalized')
@@ -8068,7 +8167,9 @@ class CriticalPosFelFlowTest extends TestCase
         ], $phrases);
     }
 
-    public function test_real_credit_sale_creates_receivable_and_deducts_stock_without_cash_movement(): void
+    #[\PHPUnit\Framework\Attributes\TestWith([false])]
+    #[\PHPUnit\Framework\Attributes\TestWith([true])]
+    public function test_real_credit_sale_creates_receivable_and_deducts_stock_without_cash_movement(bool $json): void
     {
         [$business, $user] = $this->tenant(modules: ['pos', 'credits'], enableCredits: true);
         $this->verifiedNitLookup($business, 'Cliente crédito real');
@@ -8082,7 +8183,15 @@ class CriticalPosFelFlowTest extends TestCase
         $payload['payment_condition'] = 'credit';
         $payload['payments'] = [];
 
-        $this->actingAs($user)->post(route('sales.store'), $payload)->assertSessionHasNoErrors();
+        $this->actingAs($user);
+        if ($json) {
+            config(['pos.json_checkout' => true]);
+            $this->postJson(route('sales.store'), $payload, ['X-POS-Checkout' => '1'])->assertOk()->assertJsonPath('status', 'finalized');
+            $this->postJson(route('sales.store'), $payload, ['X-POS-Checkout' => '1'])->assertOk()->assertJsonPath('replayed', true);
+            $this->assertDatabaseCount('customer_account_movements', 1);
+        } else {
+            $this->post(route('sales.store'), $payload)->assertSessionHasNoErrors();
+        }
 
         $sale = Sale::query()->latest('id')->firstOrFail();
         $this->assertTrue($sale->is_credit_sale);
@@ -9887,6 +9996,29 @@ class CriticalPosFelFlowTest extends TestCase
         $this->assertStringContainsString('certification_http_completed', $invoiceService);
         $this->assertStringContainsString("route('sales.trace.timing')", $source);
         $this->assertStringContainsString("if (effectiveDocumentType === 'invoice' && !felPrintSaleId)", $source);
+        $traceBuffer = Str::before(Str::after($source, 'function createPosTraceBuffer('), 'function observePosPrintLoad(');
+        $jsonHeaders = Str::before(Str::after($source, "void fetch(route('sales.store'),"), 'body: JSON.stringify(submission)');
+        $csrf = Str::before(Str::after($source, 'function posCsrfHeaders()'), 'function cleanPaymentDetails(');
+        $this->assertStringContainsString('...posCsrfHeaders()', $traceBuffer);
+        $this->assertStringContainsString('...posCsrfHeaders()', $jsonHeaders);
+        $this->assertMatchesRegularExpression("/XSRF-TOKEN=.*?'X-XSRF-TOKEN'.*?meta\[name=/s", $csrf);
+        $this->assertStringContainsString('keepalive: true', $traceBuffer);
+        $this->assertStringContainsString("window.addEventListener('pagehide', flush)", $traceBuffer);
+        $this->assertStringContainsString('if (events.length === 8) flush();', $traceBuffer);
+        $this->assertStringContainsString('window.setTimeout(flush, 650)', $traceBuffer);
+        foreach (['success', 'error', 'finish'] as $phase) {
+            $this->assertStringContainsString("tracePosSale('inertia_on_{$phase}'", $source);
+            $this->assertStringContainsString("tracePosSale('json_on_{$phase}'", $source);
+        }
+        $this->assertMatchesRegularExpression("/tracePosSale\('inertia_on_finish'\);\s*finishCheckout\(\);/", $source);
+        $this->assertStringContainsString('setPendingPrintUrl(jsonPrint.url);', $source);
+        $this->assertMatchesRegularExpression('/if \(!jsonPrint\.url \|\| jsonPrint\.replayed [^\n]+\) \{\s*jsonPrint\.popup\?\.close\(\);\s*\} else \{\s*try \{\s*jsonPrint\.popup\.location\.replace\(jsonPrint\.url\);/s', $source);
+        $this->assertStringContainsString("popup.document.readyState === 'complete'", $source);
+        $this->assertStringContainsString("observePosPrintLoad(jsonPrint.popup, () => tracePosSale('print_document_loaded', traceId))", $source);
+        $printGuard = file_get_contents(resource_path('views/sales/partials/fel-print-guard.blade.php'));
+        $this->assertStringContainsString('qr?.complete && qr.naturalWidth > 0', $printGuard);
+        $this->assertMatchesRegularExpression("/window\.addEventListener\('load', \(\) => \{\s*if \(canPrint\(\)\) \{\s*button.disabled = false;\s*print\(\);/", $printGuard);
+        $this->assertStringNotContainsString('setTimeout', $printGuard);
     }
 
     private function realDigifactInvoiceContext(): array
@@ -9977,12 +10109,16 @@ class CriticalPosFelFlowTest extends TestCase
         } else {
             $dispatch = $invoice->shouldReceive('certifyIntent')->once();
             match ($status) {
-                FiscalDocumentIntent::CERTIFIED => $dispatch->andReturnUsing($this->successfulIntentCertification('FEL-WAITING-LOCAL-FINALIZATION')),
+                FiscalDocumentIntent::CERTIFIED, FiscalDocumentIntent::FINALIZED => $dispatch->andReturnUsing($this->successfulIntentCertification('FEL-WAITING-LOCAL-FINALIZATION')),
                 FiscalDocumentIntent::REJECTED => $dispatch->andThrow(new FelProviderRejectedException(
                     'Rechazo fiscal explícito.', responsePayload: ['code' => 'REJECTED'],
                 )),
                 default => $dispatch->andThrow(new FelException('Timeout de certificación simulado.')),
             };
+        }
+        if ($status === FiscalDocumentIntent::FINALIZED) {
+            $invoice->shouldReceive('extractCertificationIdentifiers')->once()
+                ->andReturn(['uuid' => 'FEL-WAITING-LOCAL-FINALIZATION', 'series' => 'A', 'number' => '1']);
         }
 
         $reconciliation = Mockery::mock(DigifactReconciliationService::class);

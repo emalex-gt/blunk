@@ -20,7 +20,7 @@
     window.addEventListener('load', () => {
         if (canPrint()) {
             button.disabled = false;
-            setTimeout(print, 300);
+            print();
         } else {
             error.hidden = false;
         }

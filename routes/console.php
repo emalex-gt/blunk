@@ -793,18 +793,20 @@ Artisan::command('pos:trace-report {trace_id?} {--business_id=} {--days=1}', fun
         return self::SUCCESS;
     }
 
-    $this->table(['Traza', 'Empresa', 'Ambiente', 'Clic → impresión', 'Estado'], collect($report['traces'])
+    $this->table(['Traza', 'Empresa', 'Ambiente', 'Modo', 'Clic → apertura', 'Clic → documento cargado', 'Estado'], collect($report['traces'])
         ->map(fn (array $trace) => [
             $trace['trace_id'],
             (string) $trace['business_id'],
             $trace['environment'],
+            $trace['checkout_mode'],
             $trace['click_to_print_ms'] === null ? '-' : $trace['click_to_print_ms'].' ms',
+            $trace['click_to_document_loaded_ms'] === null ? '-' : $trace['click_to_document_loaded_ms'].' ms',
             $trace['incomplete'] ? 'incompleta: '.implode(',', $trace['missing_phases']) : 'completa',
         ])->all());
 
-    $this->table(['Ambiente', 'Etapa', 'N', 'Mediana', 'P90', 'P95'], collect($report['percentiles'])
+    $this->table(['Ambiente', 'Modo', 'Etapa', 'N', 'Mediana', 'P90', 'P95'], collect($report['percentiles'])
         ->map(fn (array $row) => [
-            $row['environment'], $row['phase'], $row['count'],
+            $row['environment'], $row['checkout_mode'], $row['phase'], $row['count'],
             $row['median_ms'].' ms', $row['p90_ms'].' ms', $row['p95_ms'].' ms',
         ])->all());
 

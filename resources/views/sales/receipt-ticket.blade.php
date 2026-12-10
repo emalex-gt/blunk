@@ -54,7 +54,7 @@
     <button type="button" class="primary" onclick="window.print()">Imprimir</button>
 </div>
 
-<main class="ticket">
+<main class="ticket" data-pos-print-document>
     <header class="center">
         <h1>{{ $company['name'] ?? $business?->name ?? 'Empresa' }}</h1>
         @if (! empty($company['address']))
@@ -175,9 +175,7 @@
 
 <script>
     window.addEventListener('load', function () {
-        window.setTimeout(function () {
-            window.print();
-        }, 300);
+        window.print();
     });
 </script>
 </body>

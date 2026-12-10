@@ -28,6 +28,7 @@ use App\Models\Supplier;
 use App\Models\TenantModule;
 use App\Models\TenantSetting;
 use App\Models\User;
+use App\Services\Routes\RouteBranchCollectionSettingsService;
 use App\Support\BranchInventory;
 use App\Support\Permissions;
 use Illuminate\Foundation\Testing\RefreshDatabase;
@@ -244,6 +245,11 @@ class CriticalOperationIdempotencyTest extends TestCase
     public function test_route_pre_sale_replays_same_idempotency_key_without_duplicate_items_or_reservations(): void
     {
         [$business, $seller, $branch] = $this->tenant('pre_seller', ['routes'], reservePreSaleStock: true);
+        app(RouteBranchCollectionSettingsService::class)->save($business->id, $branch, [
+            'collection_workflow_mode' => RouteBranchCollectionSettingsService::WORKFLOW_PER_ORDER_COLLECTION,
+            'allowed_payment_methods' => [RouteBranchCollectionSettingsService::PAYMENT_METHOD_CASH],
+            'primary_payment_method' => RouteBranchCollectionSettingsService::PAYMENT_METHOD_CASH,
+        ]);
         CashRegisterSession::query()->create([
             'business_id' => $business->id,
             'branch_id' => $branch->id,
@@ -291,6 +297,7 @@ class CriticalOperationIdempotencyTest extends TestCase
         $product = $this->product($business, $branch, stock: 5, salePrice: 20);
         $payload = [
             'idempotency_key' => 'idem-route-pre-sale-1',
+            'payment_method' => RouteBranchCollectionSettingsService::PAYMENT_METHOD_CASH,
             'items' => [
                 ['product_id' => $product->id, 'quantity' => 2],
             ],
@@ -300,8 +307,13 @@ class CriticalOperationIdempotencyTest extends TestCase
         $this->actingAs($seller)->post(route('routes.mobile.visits.pre-sale.store', $visit), $payload)->assertSessionHasNoErrors();
 
         $this->assertSame(1, PreSale::query()->where('business_id', $business->id)->count());
+        $preSale = PreSale::query()->where('business_id', $business->id)->sole();
+        $this->assertSame(RouteBranchCollectionSettingsService::PAYMENT_METHOD_CASH, $preSale->agreed_payment_method);
+        $this->assertSame(1, $preSale->items()->count());
         $this->assertSame(1, StockReservation::query()->where('business_id', $business->id)->where('status', 'active')->count());
         $this->assertSame(2.0, (float) StockReservation::query()->where('product_id', $product->id)->where('status', 'active')->value('quantity'));
+        $this->assertSame(5.0, (float) ProductBranchStock::query()
+            ->where('branch_id', $branch->id)->where('product_id', $product->id)->value('stock'));
     }
 
     public function test_Route_work_day_close_replays_same_idempotency_key_without_resubmitting(): void

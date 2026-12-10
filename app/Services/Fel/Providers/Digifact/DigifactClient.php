@@ -75,13 +75,13 @@ class DigifactClient
             $this->addTiming('token_ms', $this->elapsedMilliseconds($started));
             $this->timings['token_source'] = $this->lastTokenSource;
 
-            Log::info('Digifact token reused', [
+            \App\Support\OperationsLog::bestEffort(fn () => Log::info('Digifact token reused', [
                 'business_id' => $this->business->id,
                 'environment' => $settings->environment,
                 'token_source' => $this->lastTokenSource,
                 'token_ms' => $this->timings['token_ms'],
                 'expires_at' => $settings->token_expires_at?->toIso8601String(),
-            ]);
+            ]));
 
             return $settings->token;
         }
@@ -92,7 +92,7 @@ class DigifactClient
             throw new FelException('Configura NIT emisor, usuario y password de Digifact.');
         }
 
-        Log::info('Digifact token request start', [
+        \App\Support\OperationsLog::bestEffort(fn () => Log::info('Digifact token request start', [
             'business_id' => $this->business->id,
             'environment' => $settings->environment,
             'base_url' => $this->baseUrl(),
@@ -100,7 +100,7 @@ class DigifactClient
             'full_url' => $this->buildUrl($this->endpoint('token')),
             'issuer_tax_id' => DigifactNit::normalizeIssuerTaxId($settings->issuer_tax_id),
             'username_part' => $settings->username,
-        ]);
+        ]));
 
         $response = Http::connectTimeout((int) config('digifact.connect_timeout', 5))
             ->timeout((int) config('digifact.token_timeout', 10))
@@ -114,13 +114,13 @@ class DigifactClient
         if (! $response->successful()) {
             $tokenMs = $this->elapsedMilliseconds($started);
 
-            Log::warning('Digifact token request failed', [
+            \App\Support\OperationsLog::bestEffort(fn () => Log::warning('Digifact token request failed', [
                 'business_id' => $this->business->id,
                 'http_status' => $response->status(),
                 'token_ms' => $tokenMs,
                 'body_preview' => mb_substr(trim(strip_tags($response->body())), 0, 500),
                 'parsed_json' => $this->decodedResponse($response, false),
-            ]);
+            ]));
 
             $message = $this->readableError($response) ?: 'respuesta no legible del proveedor';
 
@@ -146,13 +146,13 @@ class DigifactClient
         $this->addTiming('token_ms', $this->elapsedMilliseconds($started));
         $this->timings['token_source'] = $this->lastTokenSource;
 
-        Log::info('Digifact token request success', [
+        \App\Support\OperationsLog::bestEffort(fn () => Log::info('Digifact token request success', [
             'business_id' => $this->business->id,
             'http_status' => $response->status(),
             'expires_at' => $settings->token_expires_at?->toIso8601String(),
             'token_source' => $this->lastTokenSource,
             'token_ms' => $this->timings['token_ms'],
-        ]);
+        ]));
 
         return $token;
     }
@@ -477,7 +477,7 @@ class DigifactClient
     {
         $this->ensureReadyForCalls();
 
-        Log::info('Digifact certification request sent', [
+        \App\Support\OperationsLog::bestEffort(fn () => Log::info('Digifact certification request sent', [
             'business_id' => $this->business->id,
             'environment' => $this->settings->environment,
             'endpoint' => $this->endpoint('certify_invoice'),
@@ -486,7 +486,7 @@ class DigifactClient
             'issuer_tax_id' => $this->issuerTaxId(),
             'username_part' => $this->settings->username,
             'format' => $format,
-        ]);
+        ]));
 
         return $this->postCertification($this->endpoint('certify_invoice'), $payload, [
             'TAXID' => $this->issuerTaxId(),
@@ -765,7 +765,7 @@ class DigifactClient
         $this->timings['certification_http_status'] = $response->status();
         $this->timings['certification_http_request_count'] = 1;
 
-        Log::info('Digifact response received', [
+        \App\Support\OperationsLog::bestEffort(fn () => Log::info('Digifact response received', [
             'business_id' => $this->business->id,
             'endpoint' => $endpoint,
             'full_url' => $url,
@@ -776,7 +776,7 @@ class DigifactClient
             'token_source' => $this->lastTokenSource(),
             'certification_ms' => $requestMs,
             'parsed_json' => $this->safeLogPayload($this->decodedResponse($response, false)),
-        ]);
+        ]));
 
         if (! $response->successful()) {
             $payload = $this->decodedResponse($response, false);

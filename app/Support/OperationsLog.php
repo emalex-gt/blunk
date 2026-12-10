@@ -46,7 +46,16 @@ final class OperationsLog
             $safeContext['business_id'] = $businessId;
         }
 
-        Log::channel(config('logging.operations.channel', 'blunk_operations'))->info($event, $safeContext);
+        self::bestEffort(fn () => Log::channel(config('logging.operations.channel', 'blunk_operations'))->info($event, $safeContext));
+    }
+
+    public static function bestEffort(\Closure $write): void
+    {
+        try {
+            $write();
+        } catch (\Throwable) {
+            // Diagnostics must not change the result of the operation being observed.
+        }
     }
 
     public static function enabledForBusiness(?int $businessId): bool

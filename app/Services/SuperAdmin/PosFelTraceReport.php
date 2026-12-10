@@ -31,27 +31,35 @@ final class PosFelTraceReport
 
         foreach ($events as $event) {
             $id = $event['trace_id'];
-            $traces[$id] ??= [
+            $key = $event['business_id'].':'.$id;
+            $traces[$key] ??= [
                 'trace_id' => $id,
                 'business_id' => $event['business_id'],
                 'environment' => $event['environment'] ?? 'unknown',
                 'phases' => [],
             ];
             if ($event['environment'] !== null) {
-                $traces[$id]['environment'] = $event['environment'];
+                $traces[$key]['environment'] = $event['environment'];
             }
             if ($event['duration_ms'] !== null) {
-                $traces[$id]['phases'][$event['phase']] = $event['duration_ms'];
+                $traces[$key]['phases'][$event['phase']] = $event['duration_ms'];
             }
         }
 
         $rows = collect($traces)->map(function (array $trace): array {
             $phases = $trace['phases'];
-            $missing = array_values(array_diff(self::REQUIRED_PHASES, array_keys($phases)));
+            $mode = isset($phases['json_checkout_started']) || isset($phases['json_on_success'])
+                || isset($phases['json_on_error']) || isset($phases['json_on_finish']) ? 'json' : 'inertia';
+            $required = $mode === 'json'
+                ? ['submit_clicked', 'post_finished', 'json_on_success', 'destination_first_frame', 'print_open_started']
+                : self::REQUIRED_PHASES;
+            $missing = array_values(array_diff($required, array_keys($phases)));
 
             return [
                 ...$trace,
+                'checkout_mode' => $mode,
                 'click_to_print_ms' => $phases['print_open_started'] ?? null,
+                'click_to_document_loaded_ms' => $phases['print_document_loaded'] ?? null,
                 'incomplete' => $missing !== [],
                 'missing_phases' => $missing,
             ];
@@ -119,22 +127,25 @@ final class PosFelTraceReport
         $samples = [];
         foreach ($traces as $trace) {
             foreach ($trace['phases'] as $phase => $duration) {
-                $samples[$trace['environment']][$phase][] = $duration;
+                $samples[$trace['environment']][$trace['checkout_mode']][$phase][] = $duration;
             }
         }
 
         $rows = [];
-        foreach ($samples as $environment => $phases) {
-            foreach ($phases as $phase => $durations) {
-                sort($durations, SORT_NUMERIC);
-                $rows[] = [
-                    'environment' => $environment,
-                    'phase' => $phase,
-                    'count' => count($durations),
-                    'median_ms' => $this->percentile($durations, 50),
-                    'p90_ms' => $this->percentile($durations, 90),
-                    'p95_ms' => $this->percentile($durations, 95),
-                ];
+        foreach ($samples as $environment => $modes) {
+            foreach ($modes as $mode => $phases) {
+                foreach ($phases as $phase => $durations) {
+                    sort($durations, SORT_NUMERIC);
+                    $rows[] = [
+                        'environment' => $environment,
+                        'checkout_mode' => $mode,
+                        'phase' => $phase,
+                        'count' => count($durations),
+                        'median_ms' => $this->percentile($durations, 50),
+                        'p90_ms' => $this->percentile($durations, 90),
+                        'p95_ms' => $this->percentile($durations, 95),
+                    ];
+                }
             }
         }
 

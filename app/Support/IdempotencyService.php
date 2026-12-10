@@ -25,6 +25,27 @@ class IdempotencyService
             && data_get($record->response_payload, 'failure_kind') === self::FAILURE_KIND_VALIDATION;
     }
 
+    public function withPosCheckoutLock(int $businessId, int $userId, string $key, Closure $checkout): mixed
+    {
+        $lock = "pos-checkout:{$businessId}:{$userId}:{$key}";
+        $pdo = DB::connection()->getPdo();
+        $claim = $pdo->prepare('SELECT pg_try_advisory_lock(hashtextextended(?, 0))::int');
+        $claim->execute([$lock]);
+        if ((int) $claim->fetchColumn() !== 1) {
+            throw new IdempotencyConflictException(IdempotencyConflictException::PROCESSING, 'La operación ya se está procesando.');
+        }
+
+        try {
+            return $checkout();
+        } finally {
+            try {
+                $pdo->prepare('SELECT pg_advisory_unlock(hashtextextended(?, 0))')->execute([$lock]);
+            } catch (\PDOException) {
+                // A disconnected PostgreSQL session has already released its lock.
+            }
+        }
+    }
+
     public function replayCompleted(
         int $businessId,
         ?int $branchId,
@@ -96,13 +117,14 @@ class IdempotencyService
         string $operationType,
         string $idempotencyKey,
         array $requestPayloads,
+        ?Closure $completedOnlyPayloads = null,
     ): ?array {
         $payloadsByHash = collect($requestPayloads)
             ->mapWithKeys(fn (array $payload): array => [self::requestHash($payload) => $payload])
             ->all();
 
         try {
-            return DB::transaction(function () use ($businessId, $branchId, $userId, $operationType, $idempotencyKey, $payloadsByHash) {
+            return DB::transaction(function () use ($businessId, $branchId, $userId, $operationType, $idempotencyKey, $payloadsByHash, $completedOnlyPayloads) {
                 $record = $this->recordQuery($businessId, $branchId, $userId, $operationType, $idempotencyKey)
                     ->lockForUpdate()
                     ->first();
@@ -111,7 +133,17 @@ class IdempotencyService
                     return null;
                 }
 
-                $payload = $payloadsByHash[(string) $record->request_hash] ?? null;
+                $completed = $record->status === self::STATUS_COMPLETED && (bool) $record->result_id;
+                $hash = (string) $record->request_hash;
+                $payload = $payloadsByHash[$hash] ?? null;
+                if ($payload === null && $completed && $completedOnlyPayloads !== null) {
+                    foreach ($completedOnlyPayloads() as $candidate) {
+                        if (hash_equals($hash, self::requestHash($candidate))) {
+                            $payload = $candidate;
+                            break;
+                        }
+                    }
+                }
 
                 if ($payload === null) {
                     throw new IdempotencyConflictException(
@@ -120,9 +152,7 @@ class IdempotencyService
                     );
                 }
 
-                return $record->status === self::STATUS_COMPLETED && (bool) $record->result_id
-                    ? $payload
-                    : null;
+                return $completed ? $payload : null;
             });
         } catch (IdempotencyConflictException $exception) {
             $this->recordConflict($businessId, $branchId, $userId, $operationType, $idempotencyKey, $exception->kind);
@@ -316,11 +346,11 @@ class IdempotencyService
                 $this->log($kind === IdempotencyConflictException::PAYLOAD_MISMATCH ? 'idempotency.conflict' : 'idempotency.processing_conflict', $record);
             });
         } catch (Throwable $telemetryException) {
-            Log::warning('idempotency.telemetry_failed', [
+            OperationsLog::bestEffort(fn () => Log::warning('idempotency.telemetry_failed', [
                 'event' => 'conflict',
                 'operation_type' => $operationType,
                 'error_class' => $telemetryException::class,
-            ]);
+            ]));
         }
     }
 
@@ -370,11 +400,11 @@ class IdempotencyService
                 ]);
             });
         } catch (Throwable $telemetryException) {
-            Log::warning('idempotency.telemetry_failed', [
+            OperationsLog::bestEffort(fn () => Log::warning('idempotency.telemetry_failed', [
                 'event' => 'failed',
                 'operation_type' => $operationType,
                 'error_class' => $telemetryException::class,
-            ]);
+            ]));
         }
     }
 
@@ -385,7 +415,7 @@ class IdempotencyService
 
     private function log(string $event, OperationIdempotencyKey $record, array $context = []): void
     {
-        Log::info($event, [
+        OperationsLog::bestEffort(fn () => Log::info($event, [
             'business_id' => $record->business_id,
             'branch_id' => $record->branch_id,
             'user_id' => $record->user_id,
@@ -393,6 +423,6 @@ class IdempotencyService
             'idempotency_key_hash' => substr(hash('sha256', (string) $record->idempotency_key), 0, 16),
             'status' => $record->status,
             ...$context,
-        ]);
+        ]));
     }
 }

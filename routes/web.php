@@ -206,7 +206,7 @@ Route::middleware('auth')->group(function () {
             ->middleware(['module:pos', 'permission:pos.view'])
             ->name('operation-drafts.pending-pos-fiscal-operations');
         Route::get('/operation-drafts/pos-sale-status', [OperationDraftController::class, 'posSaleStatus'])
-            ->middleware(['module:pos', 'permission:pos.view'])
+            ->middleware(['module:pos', 'permission:pos.sell'])
             ->name('operation-drafts.pos-sale-status');
         Route::post('/operation-drafts', [OperationDraftController::class, 'store'])->name('operation-drafts.store');
         Route::post('/operation-drafts/{draft}/discard', [OperationDraftController::class, 'discard'])->name('operation-drafts.discard');
@@ -219,7 +219,7 @@ Route::middleware('auth')->group(function () {
             ->middleware(['module:pos', 'module:fel_gt', 'permission:pos.view'])
             ->name('sales.fel.prewarm-token');
         Route::post('/pos/trace/timing', [SaleController::class, 'recordTraceTiming'])
-            ->middleware(['module:pos', 'permission:pos.sell'])
+            ->middleware(['module:pos', 'permission:pos.sell', 'throttle:120,1'])
             ->name('sales.trace.timing');
         Route::post('/sales', [SaleController::class, 'store'])->middleware(['module:pos', 'permission:pos.sell'])->name('sales.store');
         Route::get('/manual-billing-controls', [ManualBillingControlController::class, 'index'])->middleware(['module:pos', 'permission:manual_billing.view'])->name('manual-billing.index');

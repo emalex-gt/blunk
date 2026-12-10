@@ -13,6 +13,8 @@ use App\Models\Supplier;
 use App\Support\OperationDrafts;
 use App\Support\Permissions;
 use App\Support\IdempotencyService;
+use App\Support\IdempotencyConflictException;
+use App\Support\BranchInventory;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\URL;
@@ -49,7 +51,15 @@ class OperationDraftController extends Controller
             ->where('business_id', $businessId)
             ->findOrFail($data['branch_id']);
 
-        app(BranchAccessService::class)->assertCanAccessBranch($request->user(), $branch, $businessId);
+        if (BranchInventory::branchesEnabled($businessId)) {
+            app(BranchAccessService::class)->assertCanAccessBranch($request->user(), $branch, $businessId);
+        } else {
+            // Match the POS default without creating or changing any branch.
+            $default = Branch::query()->where('business_id', $businessId)
+                ->orderByRaw("CASE WHEN code = 'MAIN' THEN 0 ELSE 1 END")
+                ->orderByDesc('is_active')->orderBy('id')->value('id');
+            abort_unless($branch->is_active && (int) $default === (int) $branch->id, 403);
+        }
 
         $record = OperationIdempotencyKey::query()
             ->where('business_id', $businessId)
@@ -67,14 +77,20 @@ class OperationDraftController extends Controller
         // historical failure remains unresolved unless its fiscal state can be
         // verified independently.
         if (IdempotencyService::isSafelyRecoverableFailure($record)) {
-            $hasFiscalIntent = FiscalDocumentIntent::query()
-                ->where('business_id', $businessId)
-                ->where('idempotency_key', $data['idempotency_key'])
-                ->exists();
+            try {
+                $safe = app(IdempotencyService::class)->withPosCheckoutLock($businessId, $request->user()->id,
+                    $data['idempotency_key'], function () use ($record, $businessId, $data): bool {
+                        $current = $record->fresh();
 
-            if (! $hasFiscalIntent) {
-                return response()->json(['status' => 'failed']);
+                        return $current && IdempotencyService::isSafelyRecoverableFailure($current)
+                            && ! FiscalDocumentIntent::query()->where('business_id', $businessId)
+                                ->where('idempotency_key', $data['idempotency_key'])->exists();
+                    });
+            } catch (IdempotencyConflictException) {
+                $safe = false;
             }
+
+            return response()->json(['status' => $safe ? 'failed' : 'unresolved']);
         }
 
         $sale = null;
@@ -94,6 +110,7 @@ class OperationDraftController extends Controller
                 return response()->json([
                     'status' => 'fiscal_'.$intent->status,
                     'fiscal_intent_id' => $intent->id,
+                    'safe_to_edit' => $intent->hasDefinitiveCheckoutRejection(),
                     'can_accept_provisional' => $intent->status === FiscalDocumentIntent::UNKNOWN
                         && $intent->operation_type === 'sale'
                         && data_get($intent->last_reconciliation_result, 'outcome') !== 'dispatch_reserved'
@@ -116,7 +133,12 @@ class OperationDraftController extends Controller
             ->where('branch_id', $branch->id)
             ->find($saleId) : null;
 
-        if (! $sale || $record->status !== 'completed') {
+        if (! $sale || (int) $sale->business_id !== $businessId || (int) $sale->branch_id !== (int) $branch->id
+            || $record->status !== IdempotencyService::STATUS_COMPLETED) {
+            return response()->json(['status' => 'unresolved']);
+        }
+        if ($sale->document_type === 'invoice' && ($sale->certification_status !== 'certified'
+            || $sale->electronicDocument?->status !== 'certified' || ! filled($sale->electronicDocument->uuid))) {
             return response()->json(['status' => 'unresolved']);
         }
 
@@ -128,9 +150,11 @@ class OperationDraftController extends Controller
             'sale_id' => $sale->id,
             'document_type' => $sale->document_type,
             'sale_url' => $canViewSale ? route('sales.show', $sale) : null,
-            'document_url' => $sale->document_type === 'invoice' && $canViewFelDocument
+            'document_url' => $sale->status === 'completed' && $sale->document_type === 'invoice' && $canViewFelDocument
                 ? URL::temporarySignedRoute('sales.fel-document', now()->addMinutes(10), ['sale' => $sale->id])
                 : null,
+            'receipt_url' => $sale->status === 'completed' && $sale->document_type === 'receipt'
+                && Permissions::userHas($request->user(), Permissions::SALES_PRINT) ? route('sales.receipt', $sale) : null,
         ]);
     }
 

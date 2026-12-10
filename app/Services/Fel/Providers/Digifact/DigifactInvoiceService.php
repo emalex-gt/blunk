@@ -75,7 +75,7 @@ class DigifactInvoiceService
 
         $attempt = $this->createAttempt($sale, $document, $settings, $internalReference, $issuedAt, $payload);
 
-        Log::info('Digifact certification start', [
+        \App\Support\OperationsLog::bestEffort(fn () => Log::info('Digifact certification start', [
             'business_id' => $business->id,
             'sale_id' => $sale->id,
             'electronic_document_id' => $document->id,
@@ -83,7 +83,7 @@ class DigifactInvoiceService
             'document_type' => $sale->document_type,
             'format_requested' => 'XML',
             'internal_reference' => $internalReference,
-        ]);
+        ]));
 
         $client = null;
 
@@ -119,7 +119,7 @@ class DigifactInvoiceService
                 }
             }
 
-            Log::info('Digifact certification response parsed', [
+            \App\Support\OperationsLog::bestEffort(fn () => Log::info('Digifact certification response parsed', [
                 'business_id' => $business->id,
                 'sale_id' => $sale->id,
                 'electronic_document_id' => $document->id,
@@ -127,7 +127,7 @@ class DigifactInvoiceService
                 'detected_uuid' => $normalized['uuid'],
                 'detected_series' => $normalized['series'],
                 'detected_number' => $normalized['number'],
-            ]);
+            ]));
 
             if (! filled($normalized['uuid'])) {
                 throw new FelException(
@@ -188,7 +188,7 @@ class DigifactInvoiceService
                 'timings' => $timings,
             ]);
 
-            Log::info('Digifact certification success', [
+            \App\Support\OperationsLog::bestEffort(fn () => Log::info('Digifact certification success', [
                 'business_id' => $business->id,
                 'sale_id' => $sale->id,
                 'electronic_document_id' => $document->id,
@@ -197,14 +197,14 @@ class DigifactInvoiceService
                 'document_type' => $sale->document_type,
                 'format_requested' => 'XML',
                 ...$timings,
-            ]);
+            ]));
 
             if (($timings['token_refresh_count'] ?? 0) > 1) {
-                Log::warning('Multiple Digifact token refreshes during certification', [
+                \App\Support\OperationsLog::bestEffort(fn () => Log::warning('Multiple Digifact token refreshes during certification', [
                     'business_id' => $business->id,
                     'sale_id' => $sale->id,
                     'token_refresh_count' => $timings['token_refresh_count'],
-                ]);
+                ]));
             }
 
             $this->logDebugTimings($sale, $timings);
@@ -1253,15 +1253,15 @@ class DigifactInvoiceService
             'pos_trace_id' => $posTraceId,
         ], static fn (mixed $value): bool => $value !== null));
 
-        $attempt->update(['timings' => $timings]);
+        \App\Support\OperationsLog::bestEffort(fn () => DB::transaction(fn () => $attempt->update(['timings' => $timings])));
 
-        Log::info('FEL sale request timing', [
+        \App\Support\OperationsLog::bestEffort(fn () => Log::info('FEL sale request timing', [
             'business_id' => $sale->business_id,
             'sale_id' => $sale->id,
             'environment' => $attempt->environment,
             'document_type' => $sale->document_type,
             ...$timings,
-        ]);
+        ]));
 
         $this->logDebugTimings($sale, $timings);
     }
@@ -1318,28 +1318,28 @@ class DigifactInvoiceService
                 'automatic_get_document_html_calls' => $automaticCalls,
                 'total_fel_ms' => round((float) ($timings['certification_flow_ms'] ?? 0) + $documentFlowMs, 2),
             ]);
-            $attempt->update(['timings' => $timings]);
+            \App\Support\OperationsLog::bestEffort(fn () => DB::transaction(fn () => $attempt->update(['timings' => $timings])));
             $combinedTimings = $timings;
 
             if ($format === 'HTML' && $automaticCalls > 1) {
-                Log::warning('Duplicate automatic FEL HTML document request detected', [
+                \App\Support\OperationsLog::bestEffort(fn () => Log::warning('Duplicate automatic FEL HTML document request detected', [
                     'business_id' => $sale->business_id,
                     'sale_id' => $sale->id,
                     'automatic_get_document_html_calls' => $automaticCalls,
-                ]);
+                ]));
             }
 
             $this->logDebugTimings($sale, $timings);
         }
 
-        Log::info('FEL document timing', [
+        \App\Support\OperationsLog::bestEffort(fn () => Log::info('FEL document timing', [
             'business_id' => $sale->business_id,
             'sale_id' => $sale->id,
             'document_type' => $sale->document_type,
             'format_requested' => $format,
             'automatic_print' => $automaticPrint,
             ...$combinedTimings,
-        ]);
+        ]));
     }
 
     /** @param array<string, mixed> $clientTimings */
@@ -1361,7 +1361,7 @@ class DigifactInvoiceService
             return;
         }
 
-        Log::debug("FEL timing sale #{$sale->id}", [
+        \App\Support\OperationsLog::bestEffort(fn () => Log::debug("FEL timing sale #{$sale->id}", [
             'token_source' => $timings['token_source'] ?? null,
             'token_ms' => $timings['token_ms'] ?? null,
             'sale_transaction_ms' => $timings['sale_transaction_ms'] ?? null,
@@ -1370,7 +1370,7 @@ class DigifactInvoiceService
             'html_decode_ms' => $timings['html_decode_ms'] ?? null,
             'total_fel_ms' => $timings['total_fel_ms'] ?? null,
             'total_sale_request_ms' => $timings['total_sale_request_ms'] ?? null,
-        ]);
+        ]));
     }
 
     private function sanitizeProviderResponse(array $response): array

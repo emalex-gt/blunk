@@ -30,6 +30,8 @@ use App\Services\Fel\FelProviderRejectedException;
 use App\Services\Fel\Providers\Digifact\DigifactInvoiceService;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Str;
 use Mockery;
 use Tests\TestCase;
 
@@ -117,6 +119,208 @@ class SaleDuplicateIdempotencyTest extends TestCase
 
         $this->assertSame(1, Sale::query()->count());
         $this->assertSame(4.0, (float) ProductBranchStock::query()->where('product_id', $product->id)->value('stock'));
+    }
+
+    public function test_pre_line_discount_hash_replays_only_equivalent_integral_sales(): void
+    {
+        [$business, $user] = $this->tenant();
+        $product = $this->product($business);
+        $product->update(['allow_decimal_quantity' => true]);
+        $otherProduct = $this->product($business);
+        $this->openCashRegister($business, $user);
+        $payload = $this->salePayload($product, 'idem-before-line-discounts');
+        array_unshift($payload['items'], ['product_id' => $otherProduct->id, 'quantity' => 1]);
+        $payload['payments'][0]['amount'] = 200;
+        $this->actingAs($user)->from(route('sales.create'))->post(route('sales.store'), $payload)->assertSessionHasNoErrors();
+        $record = OperationIdempotencyKey::query()->sole();
+        $canonical = $this->expectedSaleIdempotencyPayload($payload, $record->branch_id, $business->id, $user->id);
+        $this->assertSame(IdempotencyService::requestHash($canonical), $record->request_hash);
+        $archivedHash = IdempotencyService::requestHash($this->preLineDiscountPayload($payload, $record->branch_id, $business->id, $user->id));
+        $record->update(['request_hash' => $archivedHash]);
+
+        $equivalent = $payload;
+        $equivalent['items'] = array_reverse($equivalent['items']);
+        $equivalent['items'][0]['quantity'] = '1.0000';
+        $equivalent['items'][0]['line_discount_amount'] = 0;
+        $this->post(route('sales.store'), $equivalent)->assertSessionHasNoErrors();
+
+        foreach ([
+            ['quantity' => '1.0001'], ['unit_price' => 101],
+            ['line_discount_amount' => 1, 'line_discount_reason' => 'Cambio'],
+            ['line_discount_reason' => 'Cambio sin importe'],
+        ] as $changes) {
+            $changed = $payload;
+            $changed['items'][0] = array_replace($payload['items'][0], $changes);
+            $this->post(route('sales.store'), $changed)->assertConflict();
+        }
+        $changed = $payload;
+        $changed['payments'][0]['reference'] = 'Nueva referencia';
+        $this->post(route('sales.store'), $changed)->assertConflict();
+        $this->assertSame($archivedHash, $record->fresh()->request_hash);
+        $this->assertSame(1, (int) $record->fresh()->replay_count);
+        $this->assertDatabaseCount('sales', 1);
+        $this->assertDatabaseCount('sale_payments', 1);
+        $this->assertDatabaseCount('stock_movements', 2);
+        $this->assertDatabaseCount('cash_movements', 1);
+        $this->assertDatabaseCount('customer_account_movements', 0);
+    }
+
+    public function test_json_checkout_requires_opt_in_and_recovers_a_lost_receipt_response_without_reposting_effects(): void
+    {
+        [$business, $user] = $this->tenant();
+        $product = $this->product($business);
+        $this->openCashRegister($business, $user);
+        $payload = $this->salePayload($product, 'idem-json-receipt');
+        $headers = ['X-POS-Checkout' => '1'];
+        config(['pos.json_checkout' => true]);
+        $this->actingAs($user)->postJson(route('sales.store'), $payload, $headers)->assertOk()
+            ->assertJsonPath('status', 'finalized')->assertJsonPath('replayed', false);
+        $sale = Sale::query()->sole();
+        $branchId = $sale->branch_id;
+        $this->assertTrue(Permissions::userHas($user, Permissions::POS_SELL));
+        $this->assertFalse(app(\App\Services\BranchAccessService::class)->canAccessBranch($user, $branchId, $business->id));
+
+        $this->getJson(route('operation-drafts.pos-sale-status', [
+            'branch_id' => $branchId, 'idempotency_key' => $payload['idempotency_key'],
+        ]))->assertOk()->assertJsonPath('status', 'finalized')->assertJsonPath('sale_id', $sale->id);
+        $this->postJson(route('sales.store'), $payload, $headers)->assertOk()
+            ->assertJsonPath('status', 'finalized')->assertJsonPath('sale_id', $sale->id)
+            ->assertJsonPath('replayed', true)->assertJsonPath('print_url', route('sales.receipt', $sale));
+
+        $changed = $payload;
+        $changed['payments'][0]['amount'] = 101;
+        $this->postJson(route('sales.store'), $changed, $headers)->assertConflict()
+            ->assertJsonPath('kind', 'payload_mismatch')->assertJsonMissingPath('print_url');
+        $this->postJson(route('sales.store'), [...$payload, 'payments' => []], $headers)->assertAccepted()
+            ->assertJsonPath('status', 'verification_required')->assertJsonValidationErrors('payments')
+            ->assertJsonMissingPath('safe_to_edit')->assertJsonMissingPath('print_url');
+        $this->postJson(route('sales.store'), [...$payload, 'idempotency_key' => 'unused-pos-key', 'payments' => []], $headers)
+            ->assertUnprocessable()->assertJsonPath('status', 'validation_failed')->assertJsonPath('safe_to_edit', true)
+            ->assertJsonValidationErrors('payments');
+        [$foreignBusiness, $foreignCashier] = $this->tenant();
+        $this->postJson(route('sales.store'), $payload + ['branch_id' => BranchInventory::defaultBranchForBusiness($foreignBusiness)->id], $headers)
+            ->assertAccepted()->assertJsonPath('status', 'verification_required')->assertJsonValidationErrors('branch_id')->assertJsonMissingPath('print_url');
+        config(['pos.json_checkout' => false]);
+        $this->postJson(route('sales.store'), $payload, $headers)->assertRedirect(route('sales.create'))->assertSessionHas('receipt_sale_id', $sale->id);
+        config(['pos.json_checkout' => true]);
+        $this->actingAs($foreignCashier)->getJson(route('operation-drafts.pos-sale-status', [
+            'branch_id' => $branchId, 'idempotency_key' => $payload['idempotency_key'],
+        ]))->assertNotFound();
+        $noCheckout = User::factory()->create(['business_id' => $business->id, 'is_active' => true]);
+        Permissions::assignRole($noCheckout, 'pre_seller');
+        $this->actingAs($noCheckout)->postJson(route('sales.store'), $payload, $headers)->assertForbidden();
+        $statusUrl = route('operation-drafts.pos-sale-status', ['branch_id' => $branchId, 'idempotency_key' => $payload['idempotency_key']]);
+        $this->getJson($statusUrl)->assertForbidden();
+        $otherCashier = User::factory()->create(['business_id' => $business->id, 'is_active' => true]);
+        Permissions::assignRole($otherCashier, 'cashier');
+        $this->actingAs($otherCashier)->getJson($statusUrl)->assertOk()->assertJsonPath('status', 'not_found')->assertJsonMissingPath('sale_id');
+        $otherBranch = \App\Models\Branch::query()->create(['business_id' => $business->id, 'name' => 'Otra sucursal', 'code' => 'NORTH', 'is_active' => true]);
+        TenantModule::query()->create(['business_id' => $business->id, 'module' => 'branches', 'is_enabled' => true, 'enabled_at' => now()]);
+        $business->tenantSetting()->update(['use_branches' => true]);
+        app(\App\Services\BranchAccessService::class)->replaceAccess($user, false, [$branchId, $otherBranch->id], $otherBranch->id);
+        $this->actingAs($user->fresh())->withSession(['active_branch_id' => $otherBranch->id])
+            ->postJson(route('sales.store'), $payload, $headers)->assertAccepted()
+            ->assertJsonPath('status', 'verification_required')->assertJsonMissingPath('safe_to_edit')->assertJsonMissingPath('print_url');
+        app(\App\Services\BranchAccessService::class)->replaceAccess($user, false, [$branchId], $branchId);
+        $this->actingAs($user->fresh())->withSession(['active_branch_id' => $branchId])->getJson(route('operation-drafts.pos-sale-status', [
+            'branch_id' => $otherBranch->id, 'idempotency_key' => $payload['idempotency_key'],
+        ]))->assertForbidden();
+        $this->getJson($statusUrl)->assertOk()->assertJsonPath('receipt_url', route('sales.receipt', $sale));
+        Permissions::assignRole($user, 'pre_seller');
+        Permissions::assignDirectPermissions($user, [Permissions::POS_SELL]);
+        $this->actingAs($user->fresh())->getJson($statusUrl)->assertOk()->assertJsonPath('status', 'finalized')->assertJsonPath('receipt_url', null);
+        $this->postJson(route('sales.store'), $payload, $headers)->assertOk()
+            ->assertJsonPath('status', 'finalized')->assertJsonPath('print_url', null)->assertJsonPath('replayed', true);
+        $this->assertDatabaseCount('sales', 1);
+        $this->assertDatabaseCount('sale_payments', 1);
+        $this->assertDatabaseCount('stock_movements', 1);
+        $this->assertDatabaseCount('cash_movements', 1);
+    }
+
+    public function test_json_checkout_with_a_running_key_cannot_release_an_uncommitted_operation(): void
+    {
+        config(['pos.json_checkout' => true]);
+        [$business, $user] = $this->tenant();
+        $product = $this->product($business);
+        $payload = $this->salePayload($product, 'json-pos-in-flight') + ['branch_id' => BranchInventory::defaultBranch($business->id)->id];
+        $payload['payments'] = [];
+        $headers = ['X-POS-Checkout' => '1'];
+        $lock = "pos-checkout:{$business->id}:{$user->id}:{$payload['idempotency_key']}";
+        config(['database.connections.pos_checkout_peer' => config('database.connections.'.DB::getDefaultConnection())]);
+        $peer = DB::connection('pos_checkout_peer');
+        try {
+            $peer->selectOne('SELECT pg_advisory_lock(hashtextextended(?, 0))', [$lock]);
+            $this->actingAs($user)->postJson(route('sales.store'), $payload, $headers)->assertConflict()
+                ->assertJsonPath('kind', 'processing')->assertJsonMissingPath('safe_to_edit');
+            $this->getJson(route('operation-drafts.pos-sale-status', [
+                'branch_id' => $payload['branch_id'], 'idempotency_key' => $payload['idempotency_key'],
+            ]))->assertOk()->assertJsonPath('status', 'not_found')->assertJsonMissingPath('safe_to_edit');
+        } finally {
+            DB::purge('pos_checkout_peer');
+        }
+        $this->postJson(route('sales.store'), $payload, $headers)->assertUnprocessable()->assertJsonPath('safe_to_edit', true);
+        $this->assertDatabaseCount('sales', 0);
+    }
+
+    public function test_pos_trace_accepts_individual_and_batched_events_with_scope_and_limits(): void
+    {
+        [$business, $user] = $this->tenant();
+        [, $foreign] = $this->tenant();
+        config(['logging.operations.enabled' => true, 'logging.operations.businesses' => (string) $business->id]);
+        $logger = Mockery::mock(\Psr\Log\LoggerInterface::class);
+        $logger->shouldReceive('info')->times(12)->withArgs(fn (string $event, array $context) =>
+            $event === 'pos.sale.trace' && $context['business_id'] === $business->id && $context['user_id'] === $user->id);
+        Log::partialMock()->shouldReceive('channel')->with(config('logging.operations.channel', 'blunk_operations'))->andReturn($logger);
+        $url = route('sales.trace.timing');
+        $trace = ['trace_id' => Str::uuid()->toString()];
+        $event = ['phase' => 'post_started', 'duration_ms' => 15.26];
+        $this->actingAs($user)->postJson($url, $trace + $event)->assertNoContent();
+        foreach ([8, 8] as $count) {
+            $this->postJson($url, $trace + ['events' => array_fill(0, $count, $event)])->assertNoContent();
+        }
+        $this->postJson($url, $trace + ['events' => array_fill(0, 9, $event)])->assertUnprocessable();
+        $this->postJson($url, $trace + ['events' => [['phase' => 'bad', 'duration_ms' => -5]]])
+            ->assertUnprocessable()->assertJsonValidationErrors(['events.0.phase', 'events.0.duration_ms']);
+        $this->postJson($url, $trace + ['events' => [$event], 'padding' => str_repeat('x', 8192)])->assertStatus(413);
+        $this->actingAs($foreign)->postJson($url, $trace + $event)->assertNoContent();
+        $this->assertDatabaseCount('sales', 0);
+        $this->assertDatabaseCount('fiscal_document_intents', 0);
+        config(['logging.operations.enabled' => false, 'pos.json_checkout' => true]);
+        $product = $this->product($business);
+        $this->openCashRegister($business, $user);
+        $this->actingAs($user)->postJson(route('sales.store'), $this->salePayload($product, 'sale-after-invalid-trace'), ['X-POS-Checkout' => '1'])
+            ->assertOk()->assertJsonPath('status', 'finalized');
+        $this->assertDatabaseCount('sales', 1);
+    }
+
+    public function test_trace_log_failure_does_not_interrupt_json_checkout(): void
+    {
+        [$business, $user] = $this->tenant();
+        $product = $this->product($business);
+        $this->openCashRegister($business, $user);
+        config(['logging.operations.enabled' => true, 'logging.operations.businesses' => (string) $business->id, 'pos.json_checkout' => true]);
+        $failedWrites = 0;
+        $logger = Mockery::mock(\Psr\Log\LoggerInterface::class);
+        $logger->shouldReceive('info')->andReturnUsing(function (string $event) use (&$failedWrites) {
+            if (in_array($event, ['pos.sale.trace', 'pos.sale.received', 'pos.sale.operation_completed'], true)) {
+                $failedWrites++;
+                throw new \RuntimeException('Almacenamiento de telemetría no disponible.');
+            }
+        });
+        $log = Log::partialMock();
+        $log->shouldReceive('channel')->with(config('logging.operations.channel', 'blunk_operations'))->andReturn($logger);
+        $log->shouldReceive('info')->byDefault()->andReturnNull();
+        foreach (['idempotency.created', 'idempotency.completed', 'Sale transaction completed'] as $name) {
+            $log->shouldReceive('info')->once()->with($name, Mockery::type('array'))->andThrow(new \RuntimeException('Log general no disponible.'));
+        }
+
+        $this->actingAs($user)->postJson(route('sales.store'), $this->salePayload($product, 'sale-trace-sink-failed')
+            + ['trace_id' => Str::uuid()->toString()], ['X-POS-Checkout' => '1'])
+            ->assertOk()->assertJsonPath('status', 'finalized');
+        $this->assertGreaterThan(0, $failedWrites);
+        $this->assertDatabaseCount('sales', 1);
+        $this->assertDatabaseCount('stock_movements', 1);
+        $this->assertDatabaseCount('cash_movements', 1);
     }
 
     public function test_decimal_sale_idempotency_canonicalizes_equivalent_quantities_and_rejects_a_different_quantity(): void
@@ -598,8 +802,21 @@ class SaleDuplicateIdempotencyTest extends TestCase
 
         $intent = FiscalDocumentIntent::query()->where('business_id', $business->id)->sole();
         $this->assertSame(FiscalDocumentIntent::UNKNOWN, $intent->status);
+        $record = OperationIdempotencyKey::query()->where('idempotency_key', $payload['idempotency_key'])->sole();
+        $historical = $this->preLineDiscountPayload($payload, $record->branch_id, $business->id, $user->id);
+        $historicalHash = IdempotencyService::requestHash($historical);
+        $record->update(['request_hash' => $historicalHash]);
+        config(['pos.json_checkout' => true]);
+        $this->postJson(route('sales.store'), $payload, ['X-POS-Checkout' => '1'])->assertAccepted()
+            ->assertJsonPath('status', 'fiscal_unknown')->assertJsonPath('fiscal_intent_id', $intent->id)->assertJsonMissingPath('print_url');
+        $this->postJson(route('sales.store'), [...$payload, 'payments' => []], ['X-POS-Checkout' => '1'])->assertAccepted()
+            ->assertJsonPath('status', 'verification_required')->assertJsonMissingPath('safe_to_edit');
+        $this->getJson(route('operation-drafts.pos-sale-status', [
+            'branch_id' => $intent->branch_id, 'idempotency_key' => $payload['idempotency_key'],
+        ]))->assertOk()->assertJsonPath('status', 'fiscal_unknown')->assertJsonMissingPath('sale_id');
+        $this->assertSame($historicalHash, $record->fresh()->request_hash);
         $this->assertSame(0, Sale::query()->where('business_id', $business->id)->count());
-        $this->assertSame(1, OperationIdempotencyKey::query()
+        $this->assertSame(2, OperationIdempotencyKey::query()
             ->where('business_id', $business->id)
             ->where('idempotency_key', 'idem-unknown-fiscal-intent')
             ->value('replay_count'));
@@ -975,6 +1192,36 @@ class SaleDuplicateIdempotencyTest extends TestCase
                     'amount' => 100,
                 ],
             ],
+        ];
+    }
+
+    /** Frozen format from c7a2587^, independently of the current checkout hash. */
+    private function preLineDiscountPayload(array $data, int $branchId, int $businessId, int $userId): array
+    {
+        $items = array_map(fn (array $item) => [
+            'product_id' => (int) $item['product_id'],
+            'quantity' => (int) $item['quantity'],
+            'price_type_id' => $item['price_type_id'] ?? null,
+            'unit_price' => isset($item['unit_price']) ? round((float) $item['unit_price'], 4) : null,
+            'price_source' => $item['price_source'] ?? null,
+            'manual_price' => (bool) ($item['manual_price'] ?? false),
+            'quotation_item_id' => $item['quotation_item_id'] ?? null,
+            'credit_line_id' => $item['credit_line_id'] ?? null,
+        ], $data['items']);
+        $key = fn (array $item): string => implode('|', [
+            $item['product_id'], $item['quotation_item_id'], $item['credit_line_id'],
+            $item['price_type_id'], $item['unit_price'], $item['quantity'],
+        ]);
+        usort($items, fn ($left, $right) => strcmp($key($left), $key($right)));
+
+        return [
+            'business_id' => $businessId, 'branch_id' => $branchId, 'user_id' => $userId,
+            'operation_type' => 'pos_sale', 'document_type' => $data['document_type'] ?? null,
+            'payment_condition' => $data['payment_condition'] ?? 'paid', 'due_date' => $data['due_date'] ?? null,
+            'note' => $data['note'] ?? null, 'customer' => $data['customer'] ?? null,
+            'payments' => $data['payments'] ?? [], 'items' => $items, 'discount' => $data['discount'] ?? null,
+            'quotation_id' => $data['quotation_id'] ?? null,
+            'quotation_expired_confirmed' => (bool) ($data['quotation_expired_confirmed'] ?? false),
         ];
     }
 

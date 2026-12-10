@@ -59,7 +59,7 @@
     <button type="button" class="primary" onclick="window.print()">Imprimir</button>
 </div>
 
-<main class="document-page">
+<main class="document-page" data-pos-print-document>
     <header class="document-header">
         <div class="document-brand">
             @include('print.partials.company-logo')
@@ -175,9 +175,7 @@
 
 <script>
     window.addEventListener('load', function () {
-        window.setTimeout(function () {
-            window.print();
-        }, 300);
+        window.print();
     });
 </script>
 </body>

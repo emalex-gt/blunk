@@ -61,6 +61,7 @@ use App\Support\PriceLists;
 use App\Support\CheckoutPaymentMethods;
 use App\Support\StockAvailability;
 use App\Support\GuatemalaLocations;
+use App\Support\IdempotencyConflictException;
 use App\Support\IdempotencyService;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\JsonResponse;
@@ -85,9 +86,7 @@ class SaleController extends Controller
 
         if (is_string($posTraceId) && OperationsLog::enabledForBusiness($businessId)) {
             app()->terminating(function () use ($businessId, $posTraceId, $posDestinationStarted): void {
-                OperationsLog::event('pos.sale.trace', $businessId, [
-                    'trace_id' => $posTraceId,
-                    'phase' => 'destination_get_finished',
+                PosFelTrace::record($businessId, $posTraceId, 'destination_get_finished', [
                     'duration_ms' => round((microtime(true) - $posDestinationStarted) * 1000, 2),
                 ]);
             });
@@ -167,12 +166,13 @@ class SaleController extends Controller
                 'pos_trace_enabled' => OperationsLog::enabledForBusiness($businessId),
                 'pos_trace_id' => is_string($posTraceId) ? $posTraceId : null,
             ],
+            'json_checkout' => (bool) config('pos.json_checkout'),
             'products' => [],
-            'categories' => Category::query()
+            'categories' => fn () => Category::query()
                 ->where('business_id', $businessId)
                 ->orderBy('name')
                 ->get(['id', 'name']),
-            'customers' => Customer::query()
+            'customers' => fn () => Customer::query()
                 ->where('business_id', $businessId)
                 ->with('creditAccount:id,customer_id,credit_limit,current_balance,is_blocked')
                 ->latest()
@@ -350,7 +350,65 @@ class SaleController extends Controller
         ]);
     }
 
-    public function store(Request $request): RedirectResponse
+    public function store(Request $request): RedirectResponse|JsonResponse
+    {
+        $enabled = config('pos.json_checkout');
+        $jsonCheckout = $enabled && $request->header('X-POS-Checkout') === '1'
+            && $request->expectsJson() && ! $request->header('X-Inertia');
+        $key = $request->input('idempotency_key');
+        if (! $enabled || ! is_string($key) || mb_strlen($key) < 8 || mb_strlen($key) > 120) {
+            return $this->respondToPosCheckout($request, $jsonCheckout);
+        }
+
+        $businessId = (int) currentBusinessId();
+        $userId = (int) $request->user()->id;
+        // Share the lock with conventional checkout, including changes of active branch.
+        // This is a session lock. Fiscal network calls remain outside DB transactions.
+        return app(IdempotencyService::class)->withPosCheckoutLock($businessId, $userId, $key,
+            fn () => $this->respondToPosCheckout($request, $jsonCheckout, $key));
+    }
+
+    private function respondToPosCheckout(Request $request, bool $jsonCheckout, ?string $key = null): RedirectResponse|JsonResponse
+    {
+        $existing = null;
+        if ($jsonCheckout && $key !== null) {
+            $businessId = (int) currentBusinessId();
+            $userId = (int) $request->user()->id;
+            $records = \App\Models\OperationIdempotencyKey::query()->where('business_id', $businessId)
+                ->where('user_id', $userId)->where('operation_type', 'pos_sale')->where('idempotency_key', $key);
+            $existing = $records->get();
+            if ($existing->isNotEmpty()) {
+                $activeBranchId = BranchInventory::activeBranch($businessId)->id;
+                if ($existing->contains(fn ($record) => (int) $record->branch_id !== (int) $activeBranchId)) {
+                    return response()->json(['status' => 'verification_required'], 202);
+                }
+            }
+            if (! $existing->contains(fn ($record) => $record->result_type === 'fiscal_document_intent')
+                && FiscalDocumentIntent::query()->where('business_id', $businessId)
+                    ->where('idempotency_key', $key)->exists()) {
+                return response()->json(['status' => 'verification_required'], 202);
+            }
+        }
+
+        try {
+            return $this->storePosSale($request, $jsonCheckout);
+        } catch (ValidationException $exception) {
+            if (! $jsonCheckout) {
+                throw $exception;
+            }
+
+            if ($request->attributes->get('pos.verify_outcome') || $existing?->contains(
+                fn ($record) => ! IdempotencyService::isSafelyRecoverableFailure($record),
+            ) || ($key !== null && FiscalDocumentIntent::query()->where('business_id', $businessId)
+                ->where('idempotency_key', $key)->exists())) {
+                return response()->json(['status' => 'verification_required', 'errors' => $exception->errors()], 202);
+            }
+
+            return response()->json(['status' => 'validation_failed', 'safe_to_edit' => true, 'errors' => $exception->errors()], 422);
+        }
+    }
+
+    private function storePosSale(Request $request, bool $jsonCheckout): RedirectResponse|JsonResponse
     {
         $saleRequestStarted = microtime(true);
         abort_unless(module_enabled('pos'), 403, 'Este módulo no está habilitado para esta empresa.');
@@ -433,9 +491,12 @@ class SaleController extends Controller
 
         $posTraceId = $data['trace_id'] ?? null;
         if ($posTraceId && OperationsLog::enabledForBusiness($business->id)) {
-            OperationsLog::event('pos.sale.trace', $business->id, [
-                'trace_id' => $posTraceId,
-                'phase' => 'post_started',
+            if ($jsonCheckout) {
+                PosFelTrace::record($business->id, $posTraceId, 'json_checkout_started', [
+                    'duration_ms' => round((microtime(true) - $saleRequestStarted) * 1000, 2),
+                ]);
+            }
+            PosFelTrace::record($business->id, $posTraceId, 'post_started', [
                 'branch_id' => $data['branch_id'] ?? null,
                 'user_id' => $request->user()?->id,
                 'document_type' => $data['document_type'] ?? 'receipt',
@@ -443,9 +504,7 @@ class SaleController extends Controller
 
             $traceBusinessId = $business->id;
             app()->terminating(function () use ($traceBusinessId, $posTraceId, $saleRequestStarted): void {
-                OperationsLog::event('pos.sale.trace', $traceBusinessId, [
-                    'trace_id' => $posTraceId,
-                    'phase' => 'post_finished',
+                PosFelTrace::record($traceBusinessId, $posTraceId, 'post_finished', [
                     'duration_ms' => round((microtime(true) - $saleRequestStarted) * 1000, 2),
                 ]);
             });
@@ -554,6 +613,13 @@ class SaleController extends Controller
             'pos_sale',
             $data['idempotency_key'],
             $idempotencyPayloads,
+            fn () => array_filter(array_map(
+                fn (array $candidate) => $this->salePayloadBeforeLineDiscounts(
+                    array_replace($data, ['customer' => $candidate['customer']]),
+                    $activeBranch->id, $business->id, $request->user()->id,
+                ),
+                $idempotencyPayloads,
+            )),
         );
         $completedReplay = $completedPayload !== null;
         $idempotencyPayload = $completedPayload ?? $idempotencyPayloads[0];
@@ -617,7 +683,13 @@ class SaleController extends Controller
         $idempotencyResult = null;
 
         try {
-            $idempotencyResult = app(IdempotencyService::class)->run(
+            $idempotency = app(IdempotencyService::class);
+            $historicalReplay = $completedReplay && ! in_array($idempotencyPayload, $idempotencyPayloads, true);
+            $idempotencyResult = $historicalReplay
+                ? ($idempotency->replayCompleted($business->id, $activeBranch->id, $request->user()->id,
+                    'pos_sale', $data['idempotency_key'], $idempotencyPayload)
+                    ?? throw new IdempotencyConflictException(IdempotencyConflictException::PAYLOAD_MISMATCH, 'El resultado histórico ya no está disponible.'))
+                : $idempotency->run(
                 $business->id,
                 $activeBranch->id,
                 $request->user()->id,
@@ -1320,6 +1392,7 @@ class SaleController extends Controller
             );
         } catch (ValidationException $exception) {
             if ($pendingFelReconciliation) {
+                $request->attributes->set('pos.verify_outcome', true);
                 $this->createFelReconciliationRequest($pendingFelReconciliation);
             }
 
@@ -1337,17 +1410,18 @@ class SaleController extends Controller
             ]);
         }
 
+        $request->attributes->set('pos.verify_outcome', true);
         $saleId = $idempotencyResult->resultId;
         $saleTransactionMs = round((microtime(true) - $saleTransactionStarted) * 1000, 2);
 
-        Log::info('Sale transaction completed', [
+        OperationsLog::bestEffort(fn () => Log::info('Sale transaction completed', [
             'business_id' => $business->id,
             'result_id' => $saleId,
             'result_type' => $idempotencyResult->resultType,
             'document_type' => $data['document_type'],
             'idempotency_replayed' => $idempotencyResult->replayed,
             'sale_transaction_ms' => $saleTransactionMs,
-        ]);
+        ]));
 
         OperationsLog::event('pos.sale.operation_completed', $business->id, [
             'branch_id' => $activeBranch->id,
@@ -1377,8 +1451,19 @@ class SaleController extends Controller
 
             if ($intent->status === FiscalDocumentIntent::PENDING && ! $idempotencyResult->replayed) {
                 $intent = $intentService->certify($intent, allowCommercialFinalization: true, traceId: $posTraceId);
-            } elseif ($intent->status === FiscalDocumentIntent::CERTIFIED) {
+            } elseif ($intent->status === FiscalDocumentIntent::CERTIFIED && ! $jsonCheckout) {
                 $intent = $intentService->finalize($intent, traceId: $posTraceId);
+            }
+
+            if ($jsonCheckout && $intent->status !== FiscalDocumentIntent::FINALIZED) {
+                if ($intent->hasDefinitiveCheckoutRejection()) {
+                    return response()->json([
+                        'status' => 'fiscal_rejected', 'fiscal_intent_id' => $intent->id, 'safe_to_edit' => true,
+                        'errors' => ['fiscal_intent_status' => ['rejected'], 'document_type' => ['Digifact rechazó explícitamente la certificación.']],
+                    ], 422);
+                }
+
+                return response()->json(['status' => 'fiscal_'.$intent->status, 'fiscal_intent_id' => $intent->id], 202);
             }
 
             if ($intent->status === FiscalDocumentIntent::UNKNOWN) {
@@ -1419,6 +1504,10 @@ class SaleController extends Controller
                 $message .= ' Serie '.($document?->series ?: '-').' Número '.($document?->number ?: '-').'.';
             }
 
+            if ($jsonCheckout) {
+                return $this->posCheckoutResult($sale, $business->id, $activeBranch->id, $idempotencyResult->replayed, $posTraceId, $message);
+            }
+
             $redirect = redirect()->route('sales.create')
                 ->with('success', $message)
                 ->with('fel_success_message', $message)
@@ -1451,6 +1540,9 @@ class SaleController extends Controller
                 ->first();
 
             if (! $certifiedDocument) {
+                if ($jsonCheckout) {
+                    return response()->json(['status' => 'verification_required'], 202);
+                }
                 throw ValidationException::withMessages([
                     'document_type' => 'La venta ya fue registrada, pero la factura FEL no esta certificada. Revisa la venta antes de reintentar.',
                 ]);
@@ -1501,6 +1593,10 @@ class SaleController extends Controller
                     'created_by' => $request->user()->id,
                 ]);
 
+                if ($jsonCheckout) {
+                    return response()->json(['status' => 'verification_required'], 202);
+                }
+
                 throw ValidationException::withMessages([
                     'document_type' => $exception->getMessage() ?: 'No se pudo certificar la factura.',
                 ]);
@@ -1512,6 +1608,12 @@ class SaleController extends Controller
         }
         if ($completedInvoiceContext && ! $idempotencyResult->replayed) {
             PosReservationInvoiceContext::clear($request, $business->id, $activeBranch->id, $completedInvoiceContext);
+        }
+
+        if ($jsonCheckout) {
+            $sale = Sale::query()->where('business_id', $business->id)->where('branch_id', $activeBranch->id)->findOrFail($saleId);
+
+            return $this->posCheckoutResult($sale, $business->id, $activeBranch->id, $idempotencyResult->replayed, $posTraceId, 'Venta finalizada.');
         }
 
         $redirect = redirect()->route('sales.create')->with('success', 'Venta finalizada.');
@@ -1540,16 +1642,35 @@ class SaleController extends Controller
         }
 
         if (($data['document_type'] ?? null) === 'receipt') {
-            Log::info('Sale request timing', [
+            OperationsLog::bestEffort(fn () => Log::info('Sale request timing', [
                 'business_id' => $business->id,
                 'sale_id' => $saleId,
                 'document_type' => $data['document_type'],
                 'sale_transaction_ms' => $saleTransactionMs,
                 'total_sale_request_ms' => round((microtime(true) - $saleRequestStarted) * 1000, 2),
-            ]);
+            ]));
         }
 
         return $redirect;
+    }
+
+    private function posCheckoutResult(Sale $sale, int $businessId, int $branchId, bool $replayed, ?string $traceId, string $message): JsonResponse
+    {
+        abort_unless((int) $sale->business_id === $businessId && (int) $sale->branch_id === $branchId, 404);
+        if ($sale->status !== 'completed' || ($sale->document_type === 'invoice'
+            && ($sale->certification_status !== 'certified' || $sale->electronicDocument?->status !== 'certified'
+                || ! filled($sale->electronicDocument->uuid)))) {
+            return response()->json(['status' => 'verification_required'], 202);
+        }
+
+        $url = $sale->document_type === 'invoice'
+            ? URL::temporarySignedRoute('sales.fel-document', now()->addMinutes(10), ['sale' => $sale->id, 'trace_id' => $traceId])
+            : (Permissions::userHas(request()->user(), Permissions::SALES_PRINT) ? route('sales.receipt', $sale) : null);
+
+        return response()->json([
+            'status' => 'finalized', 'sale_id' => $sale->id, 'document_type' => $sale->document_type,
+            'print_url' => $url, 'replayed' => $replayed, 'trace_id' => $traceId, 'message' => $message,
+        ])->header('Cache-Control', 'no-store');
     }
 
     public function prewarmFelToken(): JsonResponse
@@ -1796,10 +1917,20 @@ class SaleController extends Controller
 
     public function recordTraceTiming(Request $request): JsonResponse
     {
-        $data = $request->validate([
-            'trace_id' => ['required', 'uuid'],
+        abort_if(strlen($request->getContent()) > 8192, 413);
+        $eventRules = [
             'phase' => ['required', 'string', 'in:'.implode(',', PosFelTrace::BROWSER_PHASES)],
             'duration_ms' => ['required', 'numeric', 'min:0', 'max:300000'],
+        ];
+        $batch = $request->has('events');
+        $data = $request->validate([
+            'trace_id' => ['required', 'uuid'],
+            ...($batch ? [
+                'events' => ['required', 'array', 'list', 'min:1', 'max:8'],
+                'events.*' => ['required', 'array:phase,duration_ms'],
+                'events.*.phase' => $eventRules['phase'],
+                'events.*.duration_ms' => $eventRules['duration_ms'],
+            ] : $eventRules),
         ]);
 
         $businessId = currentBusinessId();
@@ -1809,12 +1940,17 @@ class SaleController extends Controller
 
         $userId = (int) ($request->user()?->id ?? 0);
         $key = "pos-trace:{$businessId}:{$userId}:{$data['trace_id']}";
+        $userKey = "pos-trace:{$businessId}:{$userId}";
 
-        if (! RateLimiter::tooManyAttempts($key, 12)) {
+        foreach ($batch ? $data['events'] : [$data] as $event) {
+            if (RateLimiter::tooManyAttempts($key, 12) || RateLimiter::tooManyAttempts($userKey, 480)) {
+                break;
+            }
             RateLimiter::hit($key, 60);
-            PosFelTrace::record($businessId, $data['trace_id'], $data['phase'], [
+            RateLimiter::hit($userKey, 60);
+            PosFelTrace::record($businessId, $data['trace_id'], $event['phase'], [
                 'user_id' => $userId ?: null,
-                'duration_ms' => round((float) $data['duration_ms'], 2),
+                'duration_ms' => round((float) $event['duration_ms'], 2),
             ]);
         }
 
@@ -2538,7 +2674,25 @@ class SaleController extends Controller
         ], JSON_THROW_ON_ERROR), (string) config('app.key'));
     }
 
-    private function saleIdempotencyPayload(array $data, int $branchId, int $businessId, int $userId): array
+    private function salePayloadBeforeLineDiscounts(array $data, int $branchId, int $businessId, int $userId): ?array
+    {
+        if (isset($data['reservation_invoice_version']) || isset($data['reservation_general_discount'])) {
+            return null;
+        }
+        foreach ($data['items'] as $item) {
+            // Before c7a2587 the request accepted integral quantities and had
+            // neither of these keys. Never truncate a decimal or remove a discount.
+            if (! is_int(ProductQuantityPolicy::canonicalForIdempotency($item['quantity']))
+                || (float) ($item['line_discount_amount'] ?? 0) !== 0.0
+                || isset($item['line_discount_reason']) || isset($item['reservation_commercial'])) {
+                return null;
+            }
+        }
+
+        return $this->saleIdempotencyPayload($data, $branchId, $businessId, $userId, legacy: true);
+    }
+
+    private function saleIdempotencyPayload(array $data, int $branchId, int $businessId, int $userId, bool $legacy = false): array
     {
         return [
             'business_id' => $businessId,
@@ -2559,15 +2713,17 @@ class SaleController extends Controller
                     'product_id' => (int) ($item['product_id'] ?? 0),
                     // Keeps historical integer payload types for existing hashes,
                     // while canonical decimal quantities remain distinguishable.
-                    'quantity' => ProductQuantityPolicy::canonicalForIdempotency($item['quantity'] ?? 0),
+                    'quantity' => $legacy ? (int) $item['quantity'] : ProductQuantityPolicy::canonicalForIdempotency($item['quantity'] ?? 0),
                     'price_type_id' => $item['price_type_id'] ?? null,
                     'unit_price' => isset($item['unit_price']) ? round((float) $item['unit_price'], 4) : null,
                     'price_source' => $item['price_source'] ?? null,
                     'manual_price' => (bool) ($item['manual_price'] ?? false),
                     'quotation_item_id' => $item['quotation_item_id'] ?? null,
                     'credit_line_id' => $item['credit_line_id'] ?? null,
-                    'line_discount_amount' => isset($item['line_discount_amount']) ? round((float) $item['line_discount_amount'], 2) : null,
-                    'line_discount_reason' => $item['line_discount_reason'] ?? null,
+                    ...($legacy ? [] : [
+                        'line_discount_amount' => isset($item['line_discount_amount']) ? round((float) $item['line_discount_amount'], 2) : null,
+                        'line_discount_reason' => $item['line_discount_reason'] ?? null,
+                    ]),
                     ...(isset($item['reservation_commercial']) ? [
                         'reservation_commercial' => $this->normalizeReservationCommercialChanges($item['reservation_commercial']),
                     ] : []),
@@ -2579,8 +2735,7 @@ class SaleController extends Controller
                     $item['price_type_id'] ?? '',
                     $item['unit_price'] ?? '',
                     $item['quantity'],
-                    $item['line_discount_amount'] ?? '',
-                    $item['line_discount_reason'] ?? '',
+                    ...($legacy ? [] : [$item['line_discount_amount'] ?? '', $item['line_discount_reason'] ?? '']),
                 ]))
                 ->values()
                 ->all(),

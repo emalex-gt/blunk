@@ -16,6 +16,9 @@ final class PosFelTrace
         'inertia_on_success',
         'inertia_on_error',
         'inertia_on_finish',
+        'json_on_success',
+        'json_on_error',
+        'json_on_finish',
         'destination_first_frame',
         'print_open_started',
         'print_document_loaded',
@@ -38,10 +41,14 @@ final class PosFelTrace
             return;
         }
 
-        OperationsLog::event('pos.sale.trace', $businessId, [
-            ...$context,
-            'trace_id' => $traceId,
-            'phase' => $phase,
-        ]);
+        try {
+            OperationsLog::event('pos.sale.trace', $businessId, [
+                ...$context,
+                'trace_id' => $traceId,
+                'phase' => $phase,
+            ]);
+        } catch (\Throwable) {
+            // Timing is best effort, including when the log sink is unavailable.
+        }
     }
 }
