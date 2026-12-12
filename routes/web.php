@@ -339,6 +339,9 @@ Route::middleware('auth')->group(function () {
             Route::get('/credits', [CreditReceiptController::class, 'index'])
                 ->middleware('permission:credits.view')
                 ->name('credits.index');
+            Route::get('/credits/receipts/customer-identity', [CreditReceiptController::class, 'recoverCustomerIdentity'])
+                ->middleware(['module:pos', 'permission:pos.view', 'permission:credits.create'])
+                ->name('credits.receipts.customer-identity');
             Route::post('/credits/receipts', [CreditReceiptController::class, 'store'])
                 ->middleware('permission:credits.create')
                 ->name('credits.receipts.store');

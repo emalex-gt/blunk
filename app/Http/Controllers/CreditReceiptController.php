@@ -181,6 +181,35 @@ class CreditReceiptController extends Controller
         };
     }
 
+    public function recoverCustomerIdentity(Request $request, GuatemalaCustomerIdentityPolicy $policy): JsonResponse
+    {
+        $this->ensureCreditsAvailable($request, Permissions::CREDITS_CREATE);
+        $business = Business::query()->findOrFail(currentBusinessId());
+        abort_unless(strtoupper((string) $business->country) === 'GT', 403);
+
+        $data = $request->validate([
+            'customer_id' => ['required', 'integer', 'min:1'],
+            'doc_type' => ['required', 'in:NIT,CUI'],
+            'doc_number' => ['required', 'string', 'max:64'],
+        ]);
+        $docType = $data['doc_type'];
+        $docNumber = CustomerIdentity::normalizeDocument($docType, $data['doc_number']) ?? '';
+        $customer = Customer::query()->where('business_id', $business->id)
+            ->whereNull('merged_into_customer_id')->findOrFail($data['customer_id']);
+
+        $verified = $docNumber !== '' && $docNumber !== CustomerIdentity::CF
+            && ($docType === CustomerIdentity::CUI ? CustomerIdentity::isValidCui($docNumber) : preg_match('/^[A-Z0-9]+$/', $docNumber))
+            && $policy->isExactVerifiedIdentity($business, $customer, $docType, $docNumber);
+
+        return response()->json(['identity' => $verified ? [
+            'customer_id' => $customer->id,
+            'doc_type' => $docType,
+            'doc_number' => $docNumber,
+            'name' => $customer->name,
+            'tax_lookup_verified_at' => $customer->tax_lookup_verified_at->toIso8601String(),
+        ] : null])->header('Cache-Control', 'no-store');
+    }
+
     public function store(Request $request): RedirectResponse
     {
         $businessId = currentBusinessId();

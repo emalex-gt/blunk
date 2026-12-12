@@ -8,6 +8,7 @@ import { useToast } from '@/hooks/useToast';
 import { t } from '@/lib/i18n';
 import { clearDraft, loadDraft, makeDraftKey, saveDraft } from '@/lib/draftStorage';
 import { forgetPosCheckout, persistPosCheckout, readPosCheckout, type FrozenPosCheckout } from '@/lib/posCheckoutStorage';
+import { recoverPosCustomerIdentity } from '@/lib/posCustomerIdentity';
 import { reservationInvoiceContract } from '@/lib/reservationInvoiceContract';
 import { discardOperationDraft, formatOperationDraftUpdatedAt, listOperationDrafts, OperationDraftRecord, saveOperationDraft } from '@/lib/operationDrafts';
 import { formatCurrency } from '@/utils/currency';
@@ -580,6 +581,10 @@ function sanitizeGuatemalaIdentity(docType: string, value: string) {
 
 function normalizedFiscalNit(value: string | null | undefined) {
     return sanitizeNit(String(value ?? '')).toUpperCase();
+}
+
+function normalizedSavedIdentityDocument(value: string) {
+    return value.trim().replace(/[\s\-/]+/g, '').toUpperCase();
 }
 
 function hasCurrentVerifiedGuatemalaIdentity(customer: Partial<CustomerForm>): boolean {
@@ -2193,6 +2198,69 @@ export default function POS({
     }, [creditInvoiceContracts, creditInvoiceContractsVerified, creditInvoicePreviews]);
     const reservationFiscalLocked = frozenCheckoutPending || pendingV2SubmissionKeyRef.current === idempotencyKey
         || ((useReservationV2 || hasV2Draft) && (fiscalDraftRecoveryBlocked || activeDraftRecoveryStatus?.status === 'finalized'));
+    const identityCustomerId = data.customer.id;
+    const identityDocType = data.customer.doc_type.trim().toUpperCase();
+    const identityDocument = normalizedSavedIdentityDocument(data.customer.doc_number);
+    const identityScope = JSON.stringify([checkoutScope, identityCustomerId, identityDocType, identityDocument, data.customer.consumidor_final]);
+    const identityScopeRef = useRef(identityScope);
+    identityScopeRef.current = identityScope;
+    const needsSavedIdentity = canGenerateCreditReservation && !reservationFiscalLocked && country === 'GT'
+        && Boolean(identityCustomerId) && !data.customer.consumidor_final
+        && (identityDocType === 'CUI' ? /^\d{13}$/.test(identityDocument)
+            : identityDocType === 'NIT' && /^[A-Z0-9]+$/.test(identityDocument) && identityDocument !== 'CF')
+        && !hasCurrentVerifiedGuatemalaIdentity(data.customer);
+    const [identityRecovery, setIdentityRecovery] = useState<{ scope: string; status: 'unverified' | 'unavailable' } | null>(null);
+    const [identityRecoveryRetry, setIdentityRecoveryRetry] = useState(0);
+    const identityRecoveryStatus = identityRecovery?.scope === identityScope ? identityRecovery.status : 'checking';
+    const identityRecoveryMessage = identityRecoveryStatus === 'checking'
+        ? 'Comprobando la identidad fiscal guardada del cliente.'
+        : 'No se pudo recuperar la identidad fiscal guardada. Intenta nuevamente. El carrito se conserva.';
+
+    useEffect(() => {
+        if (!needsSavedIdentity || nitLookupLoading || !identityCustomerId || (identityDocType !== 'NIT' && identityDocType !== 'CUI')) return;
+
+        const controller = new AbortController();
+        const timeout = window.setTimeout(() => controller.abort(), 8_000);
+        let active = true;
+        const isCurrent = () => active && identityScopeRef.current === identityScope;
+        setIdentityRecovery(null);
+        void recoverPosCustomerIdentity(route('credits.receipts.customer-identity'), {
+            customer_id: identityCustomerId,
+            doc_type: identityDocType,
+            doc_number: identityDocument,
+        }, controller.signal, isCurrent).then((result) => {
+            window.clearTimeout(timeout);
+            if (!result || !isCurrent()) return;
+            if (result.status !== 'verified') {
+                setIdentityRecovery({ scope: identityScope, status: result.status });
+                return;
+            }
+            setNitLookupMessage('');
+            setData((current) => {
+                const customer = current.customer;
+                if (!isCurrent() || customer.id !== identityCustomerId || customer.consumidor_final
+                    || customer.doc_type.trim().toUpperCase() !== identityDocType
+                    || normalizedSavedIdentityDocument(customer.doc_number) !== identityDocument) return current;
+
+                return { ...current, customer: {
+                    ...customer,
+                    name: result.name,
+                    name_locked: true,
+                    tax_lookup_verified_at: result.tax_lookup_verified_at,
+                    tax_lookup_verified_doc_number: identityDocument,
+                } };
+            });
+        });
+
+        return () => {
+            active = false;
+            window.clearTimeout(timeout);
+            controller.abort();
+        };
+    }, [identityCustomerId, identityDocType, identityDocument, identityRecoveryRetry, identityScope, needsSavedIdentity, nitLookupLoading, setData]);
+
+    useEffect(() => setNitLookupLoading(false), [identityScope]);
+
     const isSnapshotItem = (item: CartItem) => item.credit_line_id != null
         && creditInvoiceContracts[item.credit_line_id]?.snapshot_version === 1;
     const canEditReservationTerms = (item: CartItem) => useReservationV2 && creditInvoiceContractsVerified
@@ -3334,8 +3402,9 @@ export default function POS({
         if (creditReservationCustomerLocked) return;
         renewOperationKeyAfterFailedMutation();
         const invalidatesSelectedCustomer = ['name', 'commercial_name', 'doc_type', 'doc_number', 'consumidor_final', 'country'].includes(field);
-        if (field === 'doc_type' || field === 'doc_number' || field === 'consumidor_final') {
+        if (invalidatesSelectedCustomer) {
             identityLookupRequestRef.current += 1;
+            setNitLookupLoading(false);
         }
         setData('customer', {
             ...data.customer,
@@ -3411,6 +3480,7 @@ export default function POS({
         if (creditReservationCustomerLocked || reservationFiscalLocked) return;
         renewOperationKeyAfterFailedMutation();
         identityLookupRequestRef.current += 1;
+        setNitLookupLoading(false);
         setData('customer', normalizeCustomerValidationState({
             id: customer.id,
             consumidor_final: customer.doc_type === 'CF' || customer.doc_type === 'Consumidor Final',
@@ -3497,6 +3567,19 @@ export default function POS({
             return;
         }
 
+        if (hasCurrentVerifiedGuatemalaIdentity(data.customer)) {
+            setNitLookupMessage('La identidad fiscal del cliente ya está verificada.');
+            return;
+        }
+        if (needsSavedIdentity && identityRecoveryStatus !== 'unverified') {
+            if (identityRecoveryStatus === 'unavailable') {
+                setIdentityRecovery(null);
+                setIdentityRecoveryRetry((retry) => retry + 1);
+            }
+            setNitLookupMessage(identityRecoveryMessage);
+            return;
+        }
+
         renewOperationKeyAfterFailedMutation();
 
         if (docType === 'CUI' && !/^\d{13}$/.test(docNumber)) {
@@ -3509,6 +3592,7 @@ export default function POS({
 
         const requestId = identityLookupRequestRef.current + 1;
         identityLookupRequestRef.current = requestId;
+        const isCurrent = () => identityLookupRequestRef.current === requestId && identityScopeRef.current === identityScope;
         setData('customer', {
             ...data.customer,
             doc_number: docNumber,
@@ -3525,7 +3609,7 @@ export default function POS({
                 throw new Error(message);
             }
 
-            if (identityLookupRequestRef.current !== requestId) {
+            if (!isCurrent()) {
                 return;
             }
 
@@ -3553,14 +3637,14 @@ export default function POS({
             setNitLookupMessage(result.name ? 'Nombre obtenido automáticamente' : `No se encontró nombre para el ${docType}.`);
             setCustomerEditing(false);
         } catch (error) {
-            if (identityLookupRequestRef.current !== requestId) {
+            if (!isCurrent()) {
                 return;
             }
             const message = error instanceof Error ? error.message : `No se pudo consultar el ${docType}.`;
             setNitLookupMessage(message);
             showError(message);
         } finally {
-            if (identityLookupRequestRef.current === requestId) {
+            if (isCurrent()) {
                 setNitLookupLoading(false);
             }
         }
@@ -4531,6 +4615,15 @@ export default function POS({
                     : 'Para crédito debes ingresar un NIT válido.';
                 showError(message);
                 toast.error(message);
+                return;
+            }
+
+            if (!isFinalConsumer && needsSavedIdentity && identityRecoveryStatus !== 'unverified') {
+                if (identityRecoveryStatus === 'unavailable') {
+                    setIdentityRecovery(null);
+                    setIdentityRecoveryRetry((retry) => retry + 1);
+                }
+                showError(identityRecoveryMessage);
                 return;
             }
 

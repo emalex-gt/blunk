@@ -23,6 +23,7 @@ use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Validation\ValidationException;
+use Inertia\Testing\AssertableInertia as Assert;
 use RuntimeException;
 use Tests\TestCase;
 
@@ -281,6 +282,71 @@ class CreditReceiptCustomerIdentityTest extends TestCase
 
         $this->storeCreditReceipt($user, $product, 'CF', 'Cliente CF contador adelantado');
         $this->assertSame(10, CreditReceipt::query()->max('receipt_number'));
+    }
+
+    public function test_pos_recovers_verified_customer_identity_and_replays_the_credit_reservation_once(): void
+    {
+        [$business, $user, $product] = $this->creditTenant();
+        TenantModule::query()->create(['business_id' => $business->id, 'module' => 'customers', 'is_enabled' => true]);
+        $customer = Customer::query()->create([
+            'business_id' => $business->id, 'country' => 'GT', 'doc_type' => 'NIT', 'doc_number' => '57289085',
+            'name' => 'Cliente fiscal de prueba', 'name_locked' => true, 'tax_lookup_verified_at' => now()->subDay(),
+        ]);
+        Http::fake();
+        $this->actingAs($user)->get(route('sales.create'))->assertOk()->assertInertia(fn (Assert $page) => $page
+            ->where('customers.0.id', $customer->id)
+            ->where('customers.0.tax_lookup_verified_doc_number', '57289085'));
+        $this->getJson(route('customers.search', ['search' => '57289085']))->assertOk()
+            ->assertJsonPath('customers.0.id', $customer->id)
+            ->assertJsonPath('customers.0.tax_lookup_verified_doc_number', '57289085');
+
+        // A restored cart supplies only the selected ID and document as lookup coordinates.
+        $this->getJson(route('credits.receipts.customer-identity', [
+            'customer_id' => $customer->id, 'doc_type' => 'NIT', 'doc_number' => '5728-9085',
+        ]))->assertOk()->assertExactJson(['identity' => [
+            'customer_id' => $customer->id, 'doc_type' => 'NIT', 'doc_number' => '57289085',
+            'name' => $customer->name, 'tax_lookup_verified_at' => $customer->tax_lookup_verified_at->toIso8601String(),
+        ]]);
+        $this->assertDatabaseCount('credit_receipts', 0);
+
+        $payload = $this->creditReceiptPayload($product, '57289085', $customer->name, $customer->id, 'pos-recovered-identity', 'NIT');
+        $this->post(route('credits.receipts.store'), $payload)->assertRedirect()->assertSessionHasNoErrors();
+        $this->post(route('credits.receipts.store'), $payload)->assertRedirect()->assertSessionHasNoErrors();
+        $this->assertDatabaseCount('credit_receipts', 1);
+        $this->assertDatabaseCount('credit_receipt_lines', 1);
+        $this->assertDatabaseHas('credit_receipts', ['customer_id' => $customer->id, 'customer_doc_number' => '57289085']);
+        Http::assertNothingSent();
+    }
+
+    public function test_pos_identity_recovery_rejects_changed_unverified_and_foreign_customers(): void
+    {
+        [$business, $user] = $this->creditTenant();
+        [$foreignBusiness] = $this->creditTenant();
+        $attributes = ['country' => 'GT', 'doc_type' => 'NIT', 'doc_number' => '57289085', 'name' => 'Cliente sintético'];
+        $customer = Customer::query()->create($attributes + [
+            'business_id' => $business->id, 'name_locked' => true, 'tax_lookup_verified_at' => now(),
+        ]);
+        $foreign = Customer::query()->create($attributes + [
+            'business_id' => $foreignBusiness->id, 'name_locked' => true, 'tax_lookup_verified_at' => now(),
+        ]);
+        Http::fake();
+        $this->actingAs($user);
+        $lookup = fn (array $parameters) => $this->getJson(route('credits.receipts.customer-identity', $parameters + [
+            'customer_id' => $customer->id, 'doc_type' => 'NIT', 'doc_number' => '57289085',
+        ]));
+
+        $lookup(['customer_id' => $foreign->id])->assertNotFound();
+        $lookup(['doc_type' => 'CUI', 'doc_number' => '5728908500000'])->assertOk()->assertExactJson(['identity' => null]);
+        $customer->update(['doc_number' => '57289086']);
+        $lookup([])->assertOk()->assertExactJson(['identity' => null]);
+
+        $customer->update(['name_locked' => false, 'tax_lookup_verified_at' => null]);
+        $lookup([
+            'doc_number' => '57289086', 'name_locked' => 1, 'tax_lookup_verified_at' => now()->toIso8601String(),
+            'tax_lookup_verified_doc_number' => '57289086',
+        ])->assertOk()->assertExactJson(['identity' => null]);
+        $this->assertDatabaseCount('credit_receipts', 0);
+        Http::assertNothingSent();
     }
 
     public function test_credit_reservation_reuses_normalized_real_nit_without_partial_unique_index(): void
