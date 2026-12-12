@@ -4,6 +4,15 @@
 // Evidence describes this repository only, not production or acceptance testing.
 return [
     ['core-decimals', 'Cantidades decimales en compras y ventas.', 'POS y ventas', 'partial', 'PurchaseController valida cantidades numeric decimal:0,4 y usa ProductQuantityPolicy; existe migración 2026_11_04_000001_add_decimal_product_quantities.php. Pendiente validación integral de compras y ventas.', 'task_type' => 'feature'],
+    ['com-01', 'COM-01 — Auditoría y caracterización del motor comercial.', 'Core y arquitectura', 'partial', 'Auditoría estática y pruebas preparadas en docs/commercial-engine-discovery.md. Pendiente su ejecución y revisión.', 'task_type' => 'audit'],
+    ['com-02', 'COM-02 — Política decimal y monetaria.', 'Core y arquitectura', 'partial', 'Propuesta en docs/commercial-engine-discovery.md. Pendiente validar y aprobar la autoridad de importes derivados y la compatibilidad fiscal.', 'task_type' => 'improvement'],
+    ['com-03', 'COM-03 — Extracción del motor de cálculo.', 'Core y arquitectura', 'not_started', 'Depende de COM-01 y COM-02. Extraer primero cálculo puro con paridad demostrada.', 'task_type' => 'improvement'],
+    ['com-04', 'COM-04 — Integración del cálculo en POS.', 'Core y arquitectura', 'not_started', 'Depende de COM-03. Comparar resultados y activar gradualmente por flujo.', 'task_type' => 'improvement'],
+    ['com-05', 'COM-05 — Finalizador transaccional compartido.', 'Core y arquitectura', 'not_started', 'Depende de COM-04. Reutilizar servicios y preservar el orden de bloqueos y la recuperación fiscal.', 'task_type' => 'improvement'],
+    ['com-06', 'COM-06 — Integración del finalizador en POS.', 'Core y arquitectura', 'not_started', 'Depende de COM-05. Adoptar primero en un flujo no fiscal con reversión controlada.', 'task_type' => 'improvement'],
+    ['com-07', 'COM-07 — Integración comercial Fuel.', 'Core y arquitectura', 'not_started', 'Depende de COM-06 y del contrato de autoridad monetaria y vínculo persistente despacho–venta.', 'task_type' => 'feature'],
+    ['com-08', 'COM-08 — Auditoría integral del motor comercial.', 'Core y arquitectura', 'not_started', 'Depende de COM-07. Verificar reconciliación, recuperación, concurrencia y consumidores históricos.', 'task_type' => 'audit'],
+    ['com-09', 'COM-09 — Internacionalización de contratos comerciales.', 'Core y arquitectura', 'not_started', 'Depende de COM-08. Validar moneda, unidad y reglas de cada país mediante contratos versionados.', 'task_type' => 'feature'],
     ['core-isolation', 'Aislamiento tenant/sucursal.', 'Core y arquitectura', 'task_type' => 'audit'],
     ['core-reservation-audit', 'Auditoría final de reservas y preventas.', 'Rutas y preventas', 'partial', 'Existe app/Support/Inventory/StockReservationService.php; auditoría final pendiente.', 'task_type' => 'audit'],
     ['core-idempotency-audit', 'Auditoría de idempotencia.', 'Core y arquitectura', 'partial', 'Existen app/Support/IdempotencyService.php y app/Models/OperationIdempotencyKey.php; verificar cobertura de operaciones.', 'task_type' => 'audit'],

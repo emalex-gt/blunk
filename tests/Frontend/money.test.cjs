@@ -26,6 +26,7 @@ new Function('module', 'exports', compiled)(
 const { multiplyMoney, percentageMoney } = loaded.exports;
 
 const multiplicationCases = [
+    ['31.50', '0.032', 1.01],
     ['10', '1', 10.00],
     ['10', '1.0001', 10.00],
     ['10', '1.0004', 10.00],

@@ -331,6 +331,37 @@ class FuelPumpsApiTest extends TestCase
         }
     }
 
+    public function test_fuel_amount_and_liters_modes_keep_distinct_authoritative_values(): void
+    {
+        $this->withHeaders($this->headers());
+        $productId = DB::table('fuel_product_configs')->where('id', $this->fuel)->value('product_id');
+        Product::query()->findOrFail($productId)->update(['sale_price' => '31.50']);
+        $amount = array_replace($this->payload(), [
+            'entry_mode' => 'amount', 'value' => '1.00', 'expected_price_per_liter' => '31.50',
+        ]);
+
+        $this->record(array_replace($amount, ['expected_price_per_liter' => '30.00']))->assertUnprocessable()
+            ->assertJsonValidationErrors('expected_price_per_liter');
+        $this->assertDatabaseCount('fuel_dispenses', 0);
+
+        $id = $this->record($amount)->assertCreated()
+            ->assertJsonPath('data.liters', '0.032')->assertJsonPath('data.price_per_liter', '31.50')
+            ->assertJsonPath('data.total', '1.00')->assertJsonPath('data.entry_mode', 'amount')
+            ->assertJsonPath('data.currency', 'GTQ')->assertJsonPath('data.status', 'recorded')
+            ->assertJsonPath('data.payment_status', 'unpaid')->assertJsonPath('data.invoice_status', 'not_requested')
+            ->json('data.id');
+        $this->record($amount)->assertOk()->assertJsonPath('data.id', $id)->assertJsonPath('data.total', '1.00')
+            ->assertJsonPath('idempotent_replay', true);
+        $this->record(array_replace($this->payload(), ['value' => '0.032', 'expected_price_per_liter' => '31.50']))
+            ->assertCreated()->assertJsonPath('data.entry_mode', 'liters')->assertJsonPath('data.liters', '0.032')
+            ->assertJsonPath('data.total', '1.01');
+
+        $row = DB::table('fuel_dispenses')->where('id', $id)->sole();
+        $this->assertSame('0.032', (string) $row->liters);
+        $this->assertSame('1.00', (string) $row->total);
+        $this->assertSame(2, DB::table('fuel_dispenses')->where('business_id', $this->business->id)->count());
+    }
+
     public function test_database_rejects_cross_scope_links_and_partial_pump_nozzle_pairs(): void
     {
         $otherBranch = $this->branch($this->business, 'Otra');

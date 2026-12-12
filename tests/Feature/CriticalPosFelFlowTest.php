@@ -176,6 +176,33 @@ class CriticalPosFelFlowTest extends TestCase
         ]);
     }
 
+    public function test_pos_reprices_a_fuel_sized_quantity_by_volume_and_requires_the_rounded_total(): void
+    {
+        [$business, $user] = $this->tenant(modules: ['pos', 'cash_register']);
+        $product = $this->product($business, stock: 10, salePrice: 31.50);
+        $product->update(['allow_decimal_quantity' => true]);
+        $this->openCashRegister($business, $user);
+
+        $this->actingAs($user)->from(route('sales.create'))
+            ->post(route('sales.store'), $this->salePayload($product, quantity: '0.032', total: 1.00))
+            ->assertRedirect(route('sales.create'))->assertSessionHasErrors('payments');
+        $this->assertDatabaseMissing('sales', ['business_id' => $business->id]);
+        $this->assertDatabaseMissing('stock_movements', ['business_id' => $business->id, 'product_id' => $product->id, 'type' => 'sale']);
+
+        $payload = $this->salePayload($product, quantity: '0.032', total: 1.01);
+        $payload['payments'] = [['method' => 'cash', 'amount' => '0.50'], ['method' => 'card', 'amount' => '0.51']];
+        $this->post(route('sales.store'), $payload)->assertRedirect(route('sales.create'))->assertSessionHasNoErrors();
+        $sale = Sale::query()->where('business_id', $business->id)->sole();
+        $line = $sale->items()->sole();
+        $this->assertSame('1.01', $sale->total);
+        $this->assertSame('0.0320', $line->quantity);
+        $this->assertSame('31.50', $line->unit_price);
+        $this->assertSame('1.01', $line->total);
+        $this->assertSame(['card' => '0.51', 'cash' => '0.50'], $sale->payments()->orderBy('method')->pluck('amount', 'method')->all());
+        $this->assertDatabaseHas('cash_movements', ['business_id' => $business->id, 'type' => 'sale_cash', 'amount' => '0.50', 'reference_id' => $sale->id]);
+        $this->assertDatabaseHas('stock_movements', ['business_id' => $business->id, 'product_id' => $product->id, 'type' => 'sale', 'quantity' => '-0.0320']);
+    }
+
     public function test_fractional_quantity_linked_to_an_integer_credit_reservation_is_rejected_before_commercial_effects(): void
     {
         [$business, $user] = $this->tenant(modules: ['pos', 'cash_register', 'credits'], role: 'owner', enableCredits: true);

@@ -22,7 +22,7 @@ El comando sin opciones también simula. `--apply` crea solo orígenes ausentes;
 - Archivado reversible, checklist, comentarios y protección contra sobrescritura de otra sesión. Responsables: usuarios Super Admin.
 - El orden numérico manual puede usarse dentro de cada prioridad o globalmente mediante el filtro Orden.
 - Actividades con campos permitidos; las descripciones y notas técnicas no se duplican en el historial. Se registran sus modificaciones y los IDs, títulos, estados y orden de subtareas antes/después. No introducir secretos en campos ni comentarios.
-- La carga inicial contiene 66 entradas. Las prioridades P2 son provisionales. Las tareas sin evidencia suficiente incluyen una nota de verificación; no se ha auditado todo el ERP. Ninguna se importa como desplegada, validada o cerrada.
+- El catálogo contiene 75 entradas, incluidas las nueve fases del [motor comercial compartido](commercial-engine-discovery.md). Las prioridades P2 son provisionales. Las tareas sin evidencia suficiente incluyen una nota de verificación. Ninguna se importa como desplegada, validada o cerrada.
 - La entrada de recibos MYJ corresponde a aceptación del cliente; su nota referencia el desarrollo general para evitar duplicar implementación.
 - Sin sincronización GitHub, automatizaciones, sprints ni nuevas dependencias. Pendiente validar comportamiento en ejecución y diseño en navegador antes de publicar.
 
