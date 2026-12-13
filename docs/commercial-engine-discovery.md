@@ -1,6 +1,6 @@
-# COM-01 y COM-02 · Motor comercial compartido
+# COM-01 a COM-03 · Motor comercial compartido
 
-**Estado.** Auditoría estática del árbol local de `main` y caracterización escrita. Los resultados esperados se deducen del código. Quedan pendientes la ejecución en PostgreSQL de pruebas y la aprobación de la política propuesta. El trabajo está separado de la publicación en curso. El alcance Fuel es el servidor de Blunk y su contrato HTTP. No se inspeccionó el código Android ni se verificaron mediciones de surtidores reales.
+**Estado.** COM-01 aprobado con la caracterización indicada abajo. COM-02 aprobado en sus principios de arquitectura, representación decimal y separación de autoridad física y monetaria. Quedan pendientes las decisiones de inventario y fiscalidad de Fuel por importe. COM-03 tiene su operación pura y sus pruebas preparadas, pendientes de ejecución. El alcance Fuel es el servidor de Blunk y su contrato HTTP. No se inspeccionó el código Android ni se verificaron mediciones de surtidores reales.
 
 ## Inventario del flujo comercial actual
 
@@ -56,7 +56,7 @@
 | Aritmética PHP y frontend | Los precios resueltos por listas vuelven como `float`. POS antiguo suma, prorratea y aplica dinero con intermedios `float`; V2 usa BCMath en sus asignaciones y convierte al cruzar algunos límites de persistencia. El frontend multiplica con enteros `BigInt` y vuelve a `number` para render/operaciones existentes. Evitar en el futuro transportar un monto autoritativo como JSON `number` o pasar por `Number(...)` antes de validar. |
 | Fiscal y lectura histórica | El adaptador NUC serializa varios campos como números y aplica escalas propias. Los snapshots, cargos, reembolsos y DTE ya emitidos deben consumirse como evidencia. La reconstrucción a partir de precios actuales o de `cantidad × precio` puede cambiar neto, IVA, historial de pagos y conciliación. |
 
-## COM-02 · propuesta para aprobación
+## COM-02 · principios aprobados y decisiones pendientes
 
 | Alternativa | Evaluación |
 |---|---|
@@ -75,24 +75,33 @@
 
 | Fase | Entrega y puerta de aceptación |
 |---|---|
-| COM-01 | Auditoría y pruebas preparadas. Ejecutar caracterización en PostgreSQL aislado y verificar alcance y resultados. |
-| COM-02 | Aprobar autoridad del monto y del volumen, tipos y política de redondeo. Validar límites, diferencias de medición y compatibilidad fiscal de la modalidad por importe. |
-| COM-03 | Extraer una función pura de multiplicación monetaria positiva con paridad frente a POS/Checkout de cotización. Probar resultados y representación antes de conectar tráfico. |
-| COM-04 | Adaptar primero una línea ordinaria en POS. Comparar valores con el camino legado antes de la activación. Exigir paridad de neto, descuentos, payloads, errores, permisos y huellas. |
+| COM-01 | Aprobado. Caracterización ejecutada por el operador en el entorno de pruebas. |
+| COM-02 | Principios aprobados. Pendientes consumo de inventario por volumen derivado y compatibilidad fiscal de la modalidad por importe. |
+| COM-03 | Operación pura y pruebas preparadas. Ejecutar la paridad contra POS y cotizaciones antes de conectar tráfico. |
+| COM-04 | Adaptar primero el bruto de una línea ordinaria en POS y después cotizaciones. Comparar con el camino legado antes de la activación. Exigir paridad de neto, descuentos, payloads, errores, permisos y huellas. |
 | COM-05 | Extraer finalización local usando los servicios existentes. Definir un solo dueño de transacción/reintento. El caso de uso reclama idempotencia, bloquea y revalida condiciones y registra resultado y efectos en el límite acordado. La prueba de concurrencia cubre efectivo, stock, cobros y cuenta → venta. El proveedor queda fuera de esa transacción y conserva sus mecanismos de recuperación. |
 | COM-06 | Enchufar POS directo sin FEL primero, con transiciones y efectos equivalentes. Separar luego los intents, V1/V2 y conversiones. La reversión operativa reusa servicios actuales y la reversión de versión conserva operaciones en curso. |
 | COM-07 | Consumir un despacho Fuel inmutable, con un vínculo único a la operación comercial en su empresa/sucursal y una clave de finalización distinta de la de captura. Verificar autoridad, cambios y alcance bajo bloqueo, y que dos cajas o terminales no generen ventas independientes. Validar pagos, crédito, inventario, impuestos y recuperación antes de habilitar cada combinación. |
 | COM-08 | Auditoría conjunta de POS, Fuel, rutas, cartera, caja, FEL, inventario y reportes. Exigir reconciliación de estados incompletos, simulación de pérdida de respuesta y resultados históricos idénticos. |
 | COM-09 | Validar contratos por país, moneda y unidad con adaptadores fiscales independientes. Versionar cambio de escalas y reglas de redondeo antes de nuevas operaciones, conservando el lector legado. |
 
-### Primera extracción de COM-03
+### COM-03 · contrato y prueba de paridad
 
-1. Ejecutar la caracterización y cerrar cualquier discrepancia de la línea base. Preparar vectores para entero, fracción de cuatro posiciones, cero, empate al medio centavo, importes próximos al límite de columna y dos líneas cuyo redondeo individual difiere del redondeo conjunto. Separar cantidades inválidas y faltas de permiso de los vectores aritméticos.
-2. Extraer únicamente la operación `cantidad decimal positiva × precio no negativo → bruto decimal a escala 2` para el camino legado. Usar la aritmética BCMath actual con escala de trabajo y redondeo explícitos. El resultado interno puede ser texto de 2 posiciones; las llamadas legadas mantienen su tipo de retorno y serialización en el adaptador. No integrar todavía precios, descuentos, Fuel ni cálculo fiscal. Mantener la asignación de centavos V2 en su servicio existente.
-3. Comparar función y comportamiento anterior comprobante por comprobante en fixtures representativos, en particular Q1.01 por volumen, descuento sobre líneas redondeadas, historial cotizado y exactitud de cantidades. Copiar lo mínimo requerido para probar equivalencia y usar los puntos de llamada existentes cuando se autorice COM-04. Diferencias monetarias, de tipos expuestos o de huella bloquean la conexión.
-4. Incorporar por camino desde un punto de llamada, con vuelta al comportamiento anterior si aparece divergencia. Si en próximas fases se guarda una versión nueva de plan, la operación en curso conserva el plan, la clave y la versión de su origen. Revertir activaciones futuras para nuevas operaciones y permitir terminar las ya iniciadas por su ruta original. La reversión de versión no reescribe ventas, intent ni evidencia histórica.
+[`CommercialMoney::lineGross`](../app/Support/CommercialMoney.php) vive en `App\Support`. `ReportMoney` convierte a `float` y redondea una cifra ya calculada. Los redondeos equivalentes encontrados en créditos o fiscalidad son privados y están ligados a esos flujos. La utilidad compartida solo depende de BCMath.
+
+- **Entrada.** Dos cadenas decimales sin signo, con parte entera obligatoria y punto opcional. Se admiten ceros iniciales y operandos cero. El precio admite hasta 10 posiciones enteras y hasta 8 fraccionarias, la cantidad hasta 14 enteras y 4 fraccionarias. El contrato rechaza `float`, `int`, espacios, coma, notación científica, signo y exceso de rango o escala con `InvalidArgumentException`. El cero es una operación aritmética y sigue sujeto a las reglas comerciales del llamador.
+- **Operación y salida.** `bcmul` a escala 8, suma positiva de `0.005` a escala 8 y truncado a 2 con `bcdiv`. Devuelve texto decimal canónico con dos posiciones. Lanza `OverflowException` si el bruto redondeado supera `9999999999.99`. El rango de cantidad corresponde a `numeric(18,4)` y el límite interno de dinero cubre cotizaciones (`numeric(12,2)`). El POS conserva su límite más estrecho en las columnas `numeric(10,2)`. La utilidad no valida que un documento completo quepa en todas sus columnas ni autoriza a almacenar un precio de ocho decimales.
+- **Referencia de paridad.** [`CommercialMoneyTest`](../tests/Unit/CommercialMoneyTest.php) invoca ambos `quantityLineAmount` privados mediante reflexión, sin constructor ni arranque de Laravel. Comprueba el tipo `float` legado por separado y compara su valor a escala 2 con la cadena nueva. Prepara 336 pares deterministas y otros 47 casos contados con repeticiones entre grupos: 15 vectores de multiplicación de `money.test.cjs`, 10 casos de borde, 5 precios originalmente `float`, 2 resultados de redondeo por línea/conjunto, 12 operandos inválidos y 3 desbordamientos. La coma del vector frontend se normaliza al entrar al contrato PHP. Los vectores de porcentaje conservan su prueba anterior y quedan fuera de COM-03.
+
+### Conexión propuesta para COM-04
+
+1. Ejecutar los filtros y revisar cualquier discrepancia antes de cambiar producción. En `SaleController::storePosSale`, comparar primero el bruto ordinario del bloque de cálculo de líneas con `CommercialMoney::lineGross((string) $unitPrice, $quantity)`, conservando el cast final a `float` en el adaptador. [`PriceLists::priceForProduct`](../app/Support/PriceLists.php#L283) ya convierte y redondea precios a `float`; los helpers actuales pasan su cast directo a texto a BCMath. Evitar `number_format` previo o redondeos intermedios que cambien ese operando. Si el cast produce notación científica o el valor queda fuera del contrato, conservar el camino anterior hasta caracterizar y resolver ese caso expresamente.
+2. Conectar después el bruto ordinario de `QuotationController::store` y `update`, con la misma adaptación. Preservar el tratamiento de líneas históricas y límites de almacenamiento. Evitar sustituir globalmente el helper privado de POS, que también calcula costes y participa en V2. Descuentos, prorrateos, checkout JSON, contratos, snapshots y huellas siguen usando su flujo vigente. Una diferencia monetaria, de representación pública o de huella bloquea la adopción.
+3. Medir paridad por flujo antes de cada activación y mantener el camino previo como reversión. Una operación en curso conserva su plan y su clave. Las decisiones de inventario y fiscalidad de Fuel por importe forman parte de COM-07 y no condicionan esta extracción.
 
 ## Evidencia de pruebas y ejecución pendiente
+
+**Resultados COM-01 reportados por el operador.** Fuel ejecutó 1 prueba con 24 aserciones, POS 1 con 17 aserciones y frontend de dinero 24 pruebas, todos correctos. La sintaxis del catálogo y la revisión de diferencias también fueron correctas. Los filtros PHPUnit se documentan sin anclajes para que coincidan con el nombre cualificado de PHPUnit.
 
 | Cobertura | Pruebas que se reutilizan |
 |---|---|
@@ -107,7 +116,13 @@
 Ejecutar desde el repositorio en Windows PowerShell 5.1 con la configuración de PHPUnit apuntando a PostgreSQL de pruebas y sin credenciales fiscales reales:
 
 ```powershell
-php vendor/bin/phpunit tests/Feature/FuelPumpsApiTest.php --filter '^test_fuel_amount_and_liters_modes_keep_distinct_authoritative_values$'
-php vendor/bin/phpunit tests/Feature/CriticalPosFelFlowTest.php --filter '^test_pos_reprices_a_fuel_sized_quantity_by_volume_and_requires_the_rounded_total$'
+php vendor/bin/phpunit tests/Feature/FuelPumpsApiTest.php --filter test_fuel_amount_and_liters_modes_keep_distinct_authoritative_values
+php vendor/bin/phpunit tests/Feature/CriticalPosFelFlowTest.php --filter test_pos_reprices_a_fuel_sized_quantity_by_volume_and_requires_the_rounded_total
 node --test --test-name-pattern 'Money: 31\.50 x 0\.032' tests/Frontend/money.test.cjs
+```
+
+La prueba nueva de COM-03 se ejecuta sin base de datos:
+
+```powershell
+php vendor/bin/phpunit tests/Unit/CommercialMoneyTest.php
 ```
