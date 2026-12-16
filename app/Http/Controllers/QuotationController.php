@@ -11,6 +11,7 @@ use App\Models\Quotation;
 use App\Models\TenantSetting;
 use App\Support\BranchInventory;
 use App\Support\BusinessCounter;
+use App\Support\CommercialMoney;
 use App\Support\DocumentCompanyHeader;
 use App\Support\ManualPricePolicy;
 use App\Support\OperationDrafts;
@@ -171,7 +172,7 @@ class QuotationController extends Controller
             $priceType = PriceType::query()
                 ->where('business_id', $business->id)
                 ->findOrFail($resolvedPrice['price_type_id']);
-            $lineTotal = $this->quantityLineAmount($resolvedPrice['unit_price'], $quantity);
+            $lineTotal = CommercialMoney::lineGrossForLegacy($resolvedPrice['unit_price'], $quantity);
             $lineDiscount = $this->validatedLineDiscount($item, $lineTotal, $itemIndex);
             $lineNetTotal = round($lineTotal - $lineDiscount, 2);
             $subtotal += $lineNetTotal;
@@ -391,7 +392,7 @@ class QuotationController extends Controller
                 $priceType = $preserveSnapshot ? null : PriceType::query()
                     ->where('business_id', $business->id)
                     ->findOrFail($resolvedPrice['price_type_id']);
-                $lineTotal = $this->quantityLineAmount($resolvedPrice['unit_price'], $quantity);
+                $lineTotal = CommercialMoney::lineGrossForLegacy($resolvedPrice['unit_price'], $quantity);
                 $lineDiscount = $this->validatedLineDiscount($item, $lineTotal, $itemIndex);
                 $lineNetTotal = round($lineTotal - $lineDiscount, 2);
                 $subtotal += $lineNetTotal;
@@ -618,14 +619,6 @@ class QuotationController extends Controller
                 "items.{$itemIndex}.quantity" => $errors['quantity'],
             ]);
         }
-    }
-
-    /** Monetary rounding occurs only after multiplying the exact quantity. */
-    private function quantityLineAmount(float|string $unitPrice, string $quantity): float
-    {
-        $amount = bcmul((string) $unitPrice, $quantity, 8);
-
-        return (float) bcdiv(bcadd($amount, '0.005', 8), '1', 2);
     }
 
     private function validatedLineDiscount(array $item, float $lineTotal, int $itemIndex): float

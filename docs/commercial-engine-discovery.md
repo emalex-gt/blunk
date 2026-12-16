@@ -1,6 +1,6 @@
-# COM-01 a COM-03 · Motor comercial compartido
+# COM-01 a COM-04 · Motor comercial compartido
 
-**Estado.** COM-01 aprobado con la caracterización indicada abajo. COM-02 aprobado en sus principios de arquitectura, representación decimal y separación de autoridad física y monetaria. Quedan pendientes las decisiones de inventario y fiscalidad de Fuel por importe. COM-03 tiene su operación pura y sus pruebas preparadas, pendientes de ejecución. El alcance Fuel es el servidor de Blunk y su contrato HTTP. No se inspeccionó el código Android ni se verificaron mediciones de surtidores reales.
+**Estado.** COM-01 y COM-03 aprobados por el operador. COM-02 aprobado en sus principios, con decisiones pendientes de inventario y fiscalidad de Fuel por importe. COM-04 integrado y pendiente de pruebas. El alcance Fuel es el servidor de Blunk y su contrato HTTP. No se inspeccionó el código Android ni se verificaron mediciones de surtidores reales.
 
 ## Inventario del flujo comercial actual
 
@@ -77,8 +77,8 @@
 |---|---|
 | COM-01 | Aprobado. Caracterización ejecutada por el operador en el entorno de pruebas. |
 | COM-02 | Principios aprobados. Pendientes consumo de inventario por volumen derivado y compatibilidad fiscal de la modalidad por importe. |
-| COM-03 | Operación pura y pruebas preparadas. Ejecutar la paridad contra POS y cotizaciones antes de conectar tráfico. |
-| COM-04 | Adaptar primero el bruto de una línea ordinaria en POS y después cotizaciones. Comparar con el camino legado antes de la activación. Exigir paridad de neto, descuentos, payloads, errores, permisos y huellas. |
+| COM-03 | Aprobado. El operador reportó 43 pruebas, 1514 aserciones, 383 casos y 336 combinaciones deterministas. Sintaxis PHP y `git diff --check` correctos. |
+| COM-04 | Implementación preparada. Pendiente comprobar paridad de neto, descuentos, payloads, errores, permisos y huellas en los flujos conectados. |
 | COM-05 | Extraer finalización local usando los servicios existentes. Definir un solo dueño de transacción/reintento. El caso de uso reclama idempotencia, bloquea y revalida condiciones y registra resultado y efectos en el límite acordado. La prueba de concurrencia cubre efectivo, stock, cobros y cuenta → venta. El proveedor queda fuera de esa transacción y conserva sus mecanismos de recuperación. |
 | COM-06 | Enchufar POS directo sin FEL primero, con transiciones y efectos equivalentes. Separar luego los intents, V1/V2 y conversiones. La reversión operativa reusa servicios actuales y la reversión de versión conserva operaciones en curso. |
 | COM-07 | Consumir un despacho Fuel inmutable, con un vínculo único a la operación comercial en su empresa/sucursal y una clave de finalización distinta de la de captura. Verificar autoridad, cambios y alcance bajo bloqueo, y que dos cajas o terminales no generen ventas independientes. Validar pagos, crédito, inventario, impuestos y recuperación antes de habilitar cada combinación. |
@@ -91,13 +91,25 @@
 
 - **Entrada.** Dos cadenas decimales sin signo, con parte entera obligatoria y punto opcional. Se admiten ceros iniciales y operandos cero. El precio admite hasta 10 posiciones enteras y hasta 8 fraccionarias, la cantidad hasta 14 enteras y 4 fraccionarias. El contrato rechaza `float`, `int`, espacios, coma, notación científica, signo y exceso de rango o escala con `InvalidArgumentException`. El cero es una operación aritmética y sigue sujeto a las reglas comerciales del llamador.
 - **Operación y salida.** `bcmul` a escala 8, suma positiva de `0.005` a escala 8 y truncado a 2 con `bcdiv`. Devuelve texto decimal canónico con dos posiciones. Lanza `OverflowException` si el bruto redondeado supera `9999999999.99`. El rango de cantidad corresponde a `numeric(18,4)` y el límite interno de dinero cubre cotizaciones (`numeric(12,2)`). El POS conserva su límite más estrecho en las columnas `numeric(10,2)`. La utilidad no valida que un documento completo quepa en todas sus columnas ni autoriza a almacenar un precio de ocho decimales.
-- **Referencia de paridad.** [`CommercialMoneyTest`](../tests/Unit/CommercialMoneyTest.php) invoca ambos `quantityLineAmount` privados mediante reflexión, sin constructor ni arranque de Laravel. Comprueba el tipo `float` legado por separado y compara su valor a escala 2 con la cadena nueva. Prepara 336 pares deterministas y otros 47 casos contados con repeticiones entre grupos: 15 vectores de multiplicación de `money.test.cjs`, 10 casos de borde, 5 precios originalmente `float`, 2 resultados de redondeo por línea/conjunto, 12 operandos inválidos y 3 desbordamientos. La coma del vector frontend se normaliza al entrar al contrato PHP. Los vectores de porcentaje conservan su prueba anterior y quedan fuera de COM-03.
+- **Referencia de paridad.** COM-03 comparó ambos helpers privados por reflexión. COM-04 mantiene todos los vectores, los compara con el helper POS que sigue activo para costes/caminos especiales y congela la rutina original de cotizaciones en [`CommercialMoneyTest`](../tests/Unit/CommercialMoneyTest.php), separada de `CommercialMoney`. Así se mantiene una referencia independiente al eliminar el helper de producción de cotizaciones. Se distingue el `float` del adaptador de la cadena canónica. La coma del vector frontend se normaliza antes de entrar al contrato PHP, y los porcentajes conservan su propia prueba.
 
-### Conexión propuesta para COM-04
+### COM-04 · puntos conectados y compatibilidad
 
-1. Ejecutar los filtros y revisar cualquier discrepancia antes de cambiar producción. En `SaleController::storePosSale`, comparar primero el bruto ordinario del bloque de cálculo de líneas con `CommercialMoney::lineGross((string) $unitPrice, $quantity)`, conservando el cast final a `float` en el adaptador. [`PriceLists::priceForProduct`](../app/Support/PriceLists.php#L283) ya convierte y redondea precios a `float`; los helpers actuales pasan su cast directo a texto a BCMath. Evitar `number_format` previo o redondeos intermedios que cambien ese operando. Si el cast produce notación científica o el valor queda fuera del contrato, conservar el camino anterior hasta caracterizar y resolver ese caso expresamente.
-2. Conectar después el bruto ordinario de `QuotationController::store` y `update`, con la misma adaptación. Preservar el tratamiento de líneas históricas y límites de almacenamiento. Evitar sustituir globalmente el helper privado de POS, que también calcula costes y participa en V2. Descuentos, prorrateos, checkout JSON, contratos, snapshots y huellas siguen usando su flujo vigente. Una diferencia monetaria, de representación pública o de huella bloquea la adopción.
-3. Medir paridad por flujo antes de cada activación y mantener el camino previo como reversión. Una operación en curso conserva su plan y su clave. Las decisiones de inventario y fiscalidad de Fuel por importe forman parte de COM-07 y no condicionan esta extracción.
+| Punto | Implementación |
+|---|---|
+| [`SaleController::storePosSale`, bruto ordinario](../app/Http/Controllers/SaleController.php#L1028) | Usa el adaptador después de resolver el precio de lista, sucursal, manual o último precio del cliente. El cálculo ocurre en el mismo sitio y conserva orden de líneas, validaciones y tipo. El protocolo de JSON usa sus verificaciones existentes. |
+| POS, cálculo histórico y especial | La conversión de cotización y las ventas con líneas de reserva conservan los caminos anteriores, también al mezclar artículos ordinarios y reservados. Los brutos de snapshot V1 y términos V2 siguen saliendo de sus fuentes originales. `reservationCommercialLine` y el cálculo de costes siguen invocando el helper legado de POS. |
+| [`QuotationController::store`](../app/Http/Controllers/QuotationController.php#L174) y [`update`](../app/Http/Controllers/QuotationController.php#L394) | El bruto pasa por el adaptador con el precio ya resuelto. Si la edición preserva el precio cotizado, se toma ese mismo precio persistido. La aritmética que ya ocurría al editar conserva su sitio. La lectura y la conversión posterior no se movieron. |
+
+[`CommercialMoney::lineGrossForLegacy`](../app/Support/CommercialMoney.php) conserva el cast directo `(string) $unitPrice` y devuelve `float`. Los precios resueltos en los flujos ordinarios normalmente llegan como floats redondeados a dos posiciones y la cantidad viene validada y canónica hasta cuatro decimales. El helper legado acepta también cadenas que exceden la escala o rango de la utilidad. Los casos preparados cubren ceros iniciales y finales, cantidades de más de cuatro posiciones y precios de más de ocho al nivel aritmético. Las escalas ampliadas quedan fuera de la entrada ordinaria validada. Los límites de importes de POS y cotización siguen siendo los de sus columnas.
+
+El adaptador captura exclusivamente las dos excepciones del contrato estricto de `lineGross` y repite la aritmética de BCMath con los mismos operandos, sin reformatearlos. La notación científica, incluida la que puede resultar del cast de un float pequeño, sigue provocando el `ValueError` legado de BCMath. Si un importe excede el límite nuevo, la vía compatible conserva el float legado y deja la decisión de persistencia en su flujo existente. No se añadieron flags, nuevos redondeos ni validaciones comerciales. Se añadieron 10 casos de operandos compatibles y 2 de rechazo de notación científica. Los casos COM-03 válidos comparan también con el adaptador.
+
+### Propuesta incremental para COM-05
+
+1. Partir de la venta POS directa con comprobante y sin reservas ni conversión. Inventariar el bloque de efectos locales y sus precondiciones. Mantener el reclamo idempotente, el bloqueo de configuración y los límites transaccionales en el caso de uso actual.
+2. Separar la escritura local de datos ya resueltos y validados. Recibir líneas, snapshot, sesión y pagos del contexto vigente. Delegar en `BranchInventory`, `CashRegister`, `AccountsReceivable`, contador y captura de control existentes. Retornar el ID y los efectos persistidos para que el llamador registre el resultado idempotente en la misma transacción. Preservar al inicio el orden real de adquisición de bloqueos.
+3. Exigir rollback ante fallo intermedio y pruebas con dos conexiones para replay, stock, caja y cuenta → venta. Luego caracterizar crédito, reservas y conversiones antes de mover sus escrituras. La certificación, recuperación de intent y compensaciones quedan en sus servicios actuales. Cualquier futura reutilización fiscal se hace desde el plan persistido, sin reenviar certificaciones ni abrir una transacción durante el acceso al proveedor.
 
 ## Evidencia de pruebas y ejecución pendiente
 
@@ -121,8 +133,11 @@ php vendor/bin/phpunit tests/Feature/CriticalPosFelFlowTest.php --filter test_po
 node --test --test-name-pattern 'Money: 31\.50 x 0\.032' tests/Frontend/money.test.cjs
 ```
 
-La prueba nueva de COM-03 se ejecuta sin base de datos:
+La paridad COM-03/04 se ejecuta sin base de datos. Para la regresión funcional de COM-04 usar además estos filtros en PostgreSQL aislado:
 
 ```powershell
 php vendor/bin/phpunit tests/Unit/CommercialMoneyTest.php
+php vendor/bin/phpunit tests/Feature/SaleDuplicateIdempotencyTest.php --filter 'test_(first_sale_request_with_idempotency_key_creates_sale|pre_line_discount_hash_replays_only_equivalent_integral_sales|decimal_sale_idempotency_canonicalizes_equivalent_quantities_and_rejects_a_different_quantity)'
+php vendor/bin/phpunit tests/Feature/CriticalPosFelFlowTest.php --filter 'test_(pos_sale_persists_decimal_quantity_and_exact_stock_for_a_decimal_product|pos_reprices_a_fuel_sized_quantity_by_volume_and_requires_the_rounded_total|default_price_list_is_used_and_stored_when_multiple_price_lists_exist|branch_pricing_uses_active_branch_price_in_pos|general_discount_is_distributed_proportionally_with_last_line_rounding|decimal_sale_applies_line_and_general_discounts_without_reapplying_them|ferrymas_pos_line_discount_preserves_manual_price_and_fel_totals|direct_fel_sale_preserves_a_decimal_quantity_in_the_payload_snapshot_sale_and_stock|real_credit_sale_creates_receivable_and_deducts_stock_without_cash_movement|ordinary_credit_reservation_invoice_keeps_partial_decimal_snapshot_allocations_exact|v2_reservation_preview_checkout_and_cancellation_keep_original_and_definitive_amounts_separate)'
+php vendor/bin/phpunit tests/Feature/QuotationTest.php --filter 'test_(creating_a_quotation_snapshots_customer_and_never_changes_stock|decimal_quotation_preserves_quantity_through_edit_duplicate_and_conversion|decimal_quotation_preserves_line_and_general_discounts_when_converted|editing_an_existing_line_preserves_its_historical_price_snapshot)'
 ```

@@ -36,6 +36,7 @@ use App\Services\Credits\CreditReservationCommercialInvoice;
 use App\Services\Credits\CreditReservationInvoicePlanService;
 use App\Support\CashRegister;
 use App\Support\CashRegisterClosingCorrections;
+use App\Support\CommercialMoney;
 use App\Support\AccountsReceivable;
 use App\Support\BranchInventory;
 use App\Support\BusinessCounter;
@@ -1024,9 +1025,12 @@ class SaleController extends Controller
                     || round($unitPrice, 2) !== round((float) $item['unit_price'], 2))) {
                     throw ValidationException::withMessages(["items.{$itemIndex}.unit_price" => 'El precio vigente difiere del envío original.']);
                 }
-                $lineTotal = $commercial ? (float) $commercial['terms']['gross'] : ($creditPlanLine && $creditPlanLine['commercial_mode'] === 'snapshot'
-                    ? (float) $creditPlanLine['gross']
-                    : $this->quantityLineAmount($unitPrice, $quantity));
+                $lineTotal = match (true) {
+                    $commercial !== null => (float) $commercial['terms']['gross'],
+                    $creditPlanLine && $creditPlanLine['commercial_mode'] === 'snapshot' => (float) $creditPlanLine['gross'],
+                    $hasCreditReservationLine || $quotation !== null => $this->quantityLineAmount($unitPrice, $quantity),
+                    default => CommercialMoney::lineGrossForLegacy($unitPrice, $quantity),
+                };
                 $lineDiscount = $commercial ? ['amount' => (float) $commercial['terms']['line_discount'], 'reason' => $commercial['reason']] : ($creditPlanLine && $creditPlanLine['commercial_mode'] === 'snapshot'
                     ? ['amount' => (float) $creditPlanLine['line_discount'], 'reason' => null]
                     : $this->resolveLineDiscount($item, $lineTotal));

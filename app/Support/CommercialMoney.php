@@ -29,13 +29,32 @@ final class CommercialMoney
             throw new InvalidArgumentException('Quantity must be an unsigned decimal string with at most 14 integer and 4 fractional digits.');
         }
 
-        $amount = bcmul($unitPrice, $quantity, self::WORK_SCALE);
-        $gross = bcdiv(bcadd($amount, '0.005', self::WORK_SCALE), '1', 2);
+        $gross = self::roundedGross($unitPrice, $quantity);
 
         if (bccomp($gross, self::MAX_GROSS, 2) > 0) {
             throw new OverflowException('The rounded line gross exceeds numeric(12,2).');
         }
 
         return $gross;
+    }
+
+    public static function lineGrossForLegacy(float|string $unitPrice, string $quantity): float
+    {
+        $decimalPrice = (string) $unitPrice;
+
+        try {
+            return (float) self::lineGross($decimalPrice, $quantity);
+        } catch (InvalidArgumentException|OverflowException) {
+            // Only bypass the new contract's bounds. BCMath still decides which
+            // operands it accepts and existing consumers own storage validation.
+            return (float) self::roundedGross($decimalPrice, $quantity);
+        }
+    }
+
+    private static function roundedGross(string $unitPrice, string $quantity): string
+    {
+        $amount = bcmul($unitPrice, $quantity, self::WORK_SCALE);
+
+        return bcdiv(bcadd($amount, '0.005', self::WORK_SCALE), '1', 2);
     }
 }

@@ -2,7 +2,6 @@
 
 namespace Tests\Unit;
 
-use App\Http\Controllers\QuotationController;
 use App\Http\Controllers\SaleController;
 use App\Support\CommercialMoney;
 use InvalidArgumentException;
@@ -10,6 +9,7 @@ use OverflowException;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use ReflectionClass;
+use ValueError;
 
 class CommercialMoneyTest extends TestCase
 {
@@ -96,6 +96,46 @@ class CommercialMoneyTest extends TestCase
         $this->assertSame('20.01', $combined);
     }
 
+    #[DataProvider('legacyCompatibilityOperands')]
+    public function test_ordinary_adapter_preserves_legacy_results_and_float_type(float|string $price, string $quantity): void
+    {
+        $this->assertSame($this->originalQuotationLineAmount($price, $quantity), CommercialMoney::lineGrossForLegacy($price, $quantity));
+    }
+
+    public static function legacyCompatibilityOperands(): array
+    {
+        return [
+            'resolved list price' => [31.50, '0.032'],
+            'padded decimals' => ['00031.50000000', '0000.0320'],
+            'price precision outside the new contract' => ['1.235000001', '1'],
+            'quantity precision outside the new contract' => ['10', '1.00050'],
+            'BCMath decimal without integer part' => ['.5', '0.1'],
+            'POS column limit' => ['99999999.99', '1'],
+            'quotation column limit' => ['9999999999.99', '1'],
+            'operand exceeds new price range' => ['10000000000', '0.5'],
+            'rounded amount exceeds new limit' => ['5000000000', '2'],
+            'rounded amount carries beyond new limit' => ['9999999999.995', '1'],
+        ];
+    }
+
+    #[DataProvider('scientificPrices')]
+    public function test_ordinary_adapter_preserves_bcmath_rejection_of_scientific_notation(float|string $price): void
+    {
+        try {
+            $this->originalQuotationLineAmount($price, '1');
+            $this->fail('The legacy cast should produce an operand rejected by BCMath.');
+        } catch (ValueError $exception) {
+            $this->expectExceptionObject($exception);
+        }
+
+        CommercialMoney::lineGrossForLegacy($price, '1');
+    }
+
+    public static function scientificPrices(): array
+    {
+        return [['1e-5'], [0.00001]];
+    }
+
     #[DataProvider('invalidOperands')]
     public function test_rejects_operands_outside_the_decimal_contract(mixed $price, mixed $quantity): void
     {
@@ -139,12 +179,21 @@ class CommercialMoneyTest extends TestCase
 
     private function assertLegacyParity(float|string $price, string $quantity, string $expected): void
     {
-        foreach ([SaleController::class, QuotationController::class] as $class) {
-            $controller = new ReflectionClass($class);
-            $legacy = $controller->getMethod('quantityLineAmount')->invoke($controller->newInstanceWithoutConstructor(), $price, $quantity);
-
+        $controller = new ReflectionClass(SaleController::class);
+        $pos = $controller->getMethod('quantityLineAmount')->invoke($controller->newInstanceWithoutConstructor(), $price, $quantity);
+        $quotation = $this->originalQuotationLineAmount($price, $quantity);
+        foreach (['sale' => $pos, 'quotation' => $quotation] as $source => $legacy) {
             $this->assertIsFloat($legacy);
-            $this->assertSame($expected, number_format($legacy, 2, '.', ''), "{$class}: {$price} × {$quantity}");
+            $this->assertSame($expected, number_format($legacy, 2, '.', ''), "{$source}: {$price} × {$quantity}");
         }
+        $this->assertSame($quotation, CommercialMoney::lineGrossForLegacy($price, $quantity));
+    }
+
+    // Frozen from QuotationController before COM-04. This must not call CommercialMoney.
+    private function originalQuotationLineAmount(float|string $unitPrice, string $quantity): float
+    {
+        $amount = bcmul((string) $unitPrice, $quantity, 8);
+
+        return (float) bcdiv(bcadd($amount, '0.005', 8), '1', 2);
     }
 }
