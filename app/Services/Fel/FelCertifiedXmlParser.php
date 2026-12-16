@@ -35,12 +35,16 @@ class FelCertifiedXmlParser
         $general = ($issuance[0]->xpath('./*[local-name()="DatosGenerales"]') ?: [])[0] ?? null;
         $total = ($issuance[0]->xpath('./*[local-name()="Totales"]/*[local-name()="GranTotal"]') ?: [])[0] ?? null;
         $phraseNodes = ($issuance[0]->xpath('./*[local-name()="Frases"]') ?: [])[0] ?? null;
+        $authorization = ($certification[0]->xpath('./*[local-name()="NumeroAutorizacion"]') ?: [])[0] ?? null;
         $phrases = $phraseNodes === null ? null : array_map(fn ($phrase) => ['phrase_type' => (string) $phrase['TipoFrase'], 'scenario_code' => (string) $phrase['CodigoEscenario'],
             'resolution_number' => (string) $phrase['NumeroResolucion'], 'resolution_date' => (string) $phrase['FechaResolucion']],
             $issuance[0]->xpath('./*[local-name()="Frases"]/*[local-name()="Frase"]') ?: []);
 
         return [
             'xml_authorization' => $read($certification[0], 'NumeroAutorizacion'),
+            'series' => $authorization === null ? null : $attribute($authorization, 'Serie'),
+            'number' => $authorization === null ? null : $attribute($authorization, 'Numero'),
+            'certification_date' => $read($certification[0], 'FechaHoraCertificacion'),
             'nit' => $attribute($issuer, 'NITEmisor'), 'issuer_name' => $attribute($issuer, 'NombreEmisor'),
             'trade_name' => $attribute($issuer, 'NombreComercial'), 'code' => $attribute($issuer, 'CodigoEstablecimiento'),
             'address' => $address ? $read($address, 'Direccion') : null, 'postal_code' => $address ? $read($address, 'CodigoPostal') : null,
@@ -48,6 +52,7 @@ class FelCertifiedXmlParser
             'country' => $address ? $read($address, 'Pais') : null, 'phrases' => $phrases,
             'certifier_name' => $read($certification[0], 'NombreCertificador'), 'certifier_nit' => $read($certification[0], 'NITCertificador'),
             'receiver' => $attribute($receiver, 'IDReceptor'), 'document_type' => $attribute($general, 'Tipo'),
+            'currency' => $attribute($general, 'CodigoMoneda'),
             'issued_at' => $attribute($general, 'FechaHoraEmision'),
             'total' => $total === null ? null : trim((string) $total),
         ];

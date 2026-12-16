@@ -98,8 +98,6 @@ class DigifactClient
             'base_url' => $this->baseUrl(),
             'endpoint' => $this->endpoint('token'),
             'full_url' => $this->buildUrl($this->endpoint('token')),
-            'issuer_tax_id' => DigifactNit::normalizeIssuerTaxId($settings->issuer_tax_id),
-            'username_part' => $settings->username,
         ]));
 
         $response = Http::connectTimeout((int) config('digifact.connect_timeout', 5))
@@ -118,8 +116,7 @@ class DigifactClient
                 'business_id' => $this->business->id,
                 'http_status' => $response->status(),
                 'token_ms' => $tokenMs,
-                'body_preview' => mb_substr(trim(strip_tags($response->body())), 0, 500),
-                'parsed_json' => $this->decodedResponse($response, false),
+                'parsed_json' => $this->safeLogPayload($this->decodedResponse($response, false)),
             ]));
 
             $message = $this->readableError($response) ?: 'respuesta no legible del proveedor';
@@ -191,10 +188,6 @@ class DigifactClient
                 'endpoint' => $this->endpoint('shared'),
                 'full_url' => $this->buildUrl($this->endpoint('shared')),
                 'method' => 'GET',
-                'query' => $query,
-                'issuer_tax_id' => $this->issuerTaxId(),
-                'username' => $this->settings->username,
-                'nit_to_lookup' => $receiverNit,
                 'has_token' => filled($token),
             ]);
         }
@@ -257,7 +250,6 @@ class DigifactClient
         if (! $strictIdentity) {
             Log::info('Digifact NIT lookup success', [
                 'business_id' => $this->business->id,
-                'receiver_nit' => $receiverNit,
                 'has_name' => true,
             ]);
         }
@@ -311,7 +303,6 @@ class DigifactClient
             'status' => $response->status(),
             'lookup_ms' => $this->recordTiming('lookup_ms', $started),
             'token_source' => $this->lastTokenSource(),
-            'cui_masked' => $this->maskCui($normalizedCui),
         ]);
 
         if ($response->status() === 401) {
@@ -483,8 +474,6 @@ class DigifactClient
             'endpoint' => $this->endpoint('certify_invoice'),
             'full_url' => $this->buildUrl($this->endpoint('certify_invoice')),
             'method' => 'POST',
-            'issuer_tax_id' => $this->issuerTaxId(),
-            'username_part' => $this->settings->username,
             'format' => $format,
         ]));
 
@@ -499,6 +488,7 @@ class DigifactClient
         TenantFelSetting $settings,
         string $internalReference,
         Carbon|string $issuedAt,
+        bool $preserveEmptyEnvelope = false,
     ): array {
         $this->ensureReadyForCalls();
 
@@ -520,11 +510,6 @@ class DigifactClient
             'endpoint' => $this->endpoint('shared'),
             'full_url' => $this->buildUrl($this->endpoint('shared')),
             'method' => 'GET',
-            'query' => $query,
-            'issuer_tax_id' => $query['TAXID'],
-            'username' => $settings->username,
-            'internal_reference' => $internalReference,
-            'issued_date' => $issuedDate,
         ]);
 
         $response = $this->authorizedRequest((int) config('digifact.lookup_timeout', 10))->get($this->buildUrl($this->endpoint('shared')), $query);
@@ -547,16 +532,47 @@ class DigifactClient
 
         $payload = $this->decodedResponse($response);
 
-        if (! is_array($payload)) {
+        if (! is_array($payload) || $payload === []) {
             throw new FelException('La respuesta de Digifact no es valida.');
         }
 
         if ($this->isConfirmedInternalReferenceNotFound($payload)) {
-            return [];
+            return $preserveEmptyEnvelope ? $payload : [];
         }
 
-        if (! $this->lookupResponseHasData($payload)) {
-            throw new FelException('Digifact no confirmó de forma inequívoca la ausencia del DTE por referencia interna.');
+        if (! self::isSuccessfulBusinessResponse($payload)
+            || $this->hasTechnicalFiscalError($payload) || ! $this->lookupResponseHasData($payload)) {
+            throw new FelException('Digifact devolvió un resultado no concluyente por referencia interna.', responsePayload: $payload);
+        }
+
+        return $payload;
+    }
+
+    public function dailyAcknowledgements(TenantFelSetting $settings, string $localDate): array
+    {
+        $this->ensureReadyForCalls();
+        $query = [
+            'COUNTRY' => 'GT',
+            'TAXID' => DigifactNit::padIssuerNitForApi($settings->issuer_tax_id),
+            'DATA1' => 'SHARED_GETREPORTDAILYACUSES',
+            'DATA2' => "FECHA|{$localDate}",
+            'USERNAME' => $settings->username,
+        ];
+        $url = $this->buildUrl($this->endpoint('shared'));
+        $timeout = (int) config('digifact.lookup_timeout', 10);
+        $response = $this->authorizedRequest($timeout)->get($url, $query);
+        if ($response->status() === 401) {
+            $settings->forceFill(['token' => null, 'token_expires_at' => null])->save();
+            $response = $this->authorizedRequest($timeout)->get($url, $query);
+        }
+
+        $payload = $this->decodedResponse($response, false);
+        if (! $response->successful() || ! is_array($payload)
+            || $this->hasTechnicalFiscalError($payload) || ! self::isSuccessfulBusinessResponse($payload)
+            || (string) data_get($payload, 'REQUEST_DATA.0.Respuesta') !== '1'
+            || (string) data_get($payload, 'REQUEST_DATA.0.Codigo') !== '1'
+            || ! is_array($payload['RESPONSE'] ?? null) || ! array_is_list($payload['RESPONSE'])) {
+            throw new FelException('Digifact no devolvió un reporte diario válido.');
         }
 
         return $payload;
@@ -591,8 +607,6 @@ class DigifactClient
             'endpoint' => $this->endpoint('get_document'),
             'full_url' => $this->buildUrl($this->endpoint('get_document')),
             'method' => 'GET',
-            'issuer_tax_id' => $this->issuerTaxId(),
-            'auth_number' => $authNumber,
             'format_requested' => strtoupper($format),
         ]);
 
@@ -638,7 +652,6 @@ class DigifactClient
             $documentTimingKey => $documentMs,
             'response_kind' => $looksJson ? 'json' : 'document',
             'parsed_json' => $looksJson ? $this->safeLogPayload($this->decodedResponse($response, false)) : null,
-            'error_body_preview' => $response->successful() ? null : mb_substr(trim(strip_tags($response->body())), 0, 500),
         ]);
 
         if (! $response->successful()) {
@@ -770,7 +783,6 @@ class DigifactClient
             'endpoint' => $endpoint,
             'full_url' => $url,
             'method' => 'POST',
-            'query' => $query,
             'http_status' => $response->status(),
             'format_requested' => $query['FORMAT'] ?? null,
             'token_source' => $this->lastTokenSource(),
@@ -801,7 +813,7 @@ class DigifactClient
             throw new FelException('La respuesta de Digifact no es valida.');
         }
 
-        if (! self::isSuccessfulBusinessResponse($data)) {
+        if ($this->hasTechnicalFiscalError($data) || ! self::isSuccessfulBusinessResponse($data)) {
             $message = $this->readableErrorFromArray($data) ?: 'Digifact no confirmó el resultado de la certificación.';
             throw $this->hasExplicitCertificationRejection($data)
                 ? new FelProviderRejectedException($message, responsePayload: $data)
@@ -853,7 +865,7 @@ class DigifactClient
             'http_status' => $response->status(),
             'token_source' => $this->lastTokenSource(),
             'cancellation_ms' => $cancellationMs,
-            'parsed_json' => is_array($decoded) ? \App\Services\Fel\FelCancellationDiagnostics::sanitize($decoded) : null,
+            'parsed_json' => $this->safeLogPayload($decoded),
         ]);
 
         if (! $response->successful()) {
@@ -1028,11 +1040,6 @@ class DigifactClient
         ];
     }
 
-    private function maskCui(string $cui): string
-    {
-        return strlen($cui) === 13 ? substr($cui, 0, 4).'*****'.substr($cui, -4) : '[invalid]';
-    }
-
     private function baseUrl(): string
     {
         return rtrim((string) $this->settings->baseUrl(), '/');
@@ -1149,7 +1156,7 @@ class DigifactClient
         return is_array($response) && count($response) > 0;
     }
 
-    private function isConfirmedInternalReferenceNotFound(array $payload): bool
+    public function isConfirmedInternalReferenceNotFound(array $payload): bool
     {
         $requestData = $payload['REQUEST_DATA'] ?? null;
         $response = $payload['RESPONSE'] ?? null;
@@ -1160,7 +1167,9 @@ class DigifactClient
 
         $result = $requestData[0] ?? null;
 
-        return is_array($result)
+        return count($requestData) === 1 && is_array($result)
+            && self::isSuccessfulBusinessResponse($payload)
+            && ! $this->hasTechnicalFiscalError($payload)
             && (string) ($result['Respuesta'] ?? '') === '1'
             && (string) ($result['Codigo'] ?? '') === '1';
     }
@@ -1257,9 +1266,38 @@ class DigifactClient
     {
         $code = self::businessResponseCode($payload);
 
+        $message = $this->readableErrorFromArray($payload);
+
         return $code !== null
+            && ! $this->hasTechnicalFiscalError($payload)
             && ! in_array($code, ['1', '200'], true)
-            && filled($this->readableErrorFromArray($payload));
+            && ! preg_match('/^(?:401|403|408|409|429|5\d{2})$/D', $code)
+            && filled($message)
+            && ! preg_match('/\b(?:timeout|temporal|no disponible|error interno|internal error|duplicad[ao]|duplicate|ya existe|ya fue certificad[ao])\b/iu', $message);
+    }
+
+    private function hasTechnicalFiscalError(array $payload): bool
+    {
+        return $this->technicalFiscalErrorCodes($payload) !== [];
+    }
+
+    private function technicalFiscalErrorCodes(array $payload): array
+    {
+        $rows = [$payload, data_get($payload, 'REQUEST_DATA.0'), data_get($payload, 'RESPONSE.0')];
+        $codes = [];
+        foreach (array_filter($rows, 'is_array') as $row) {
+            foreach ($row as $key => $value) {
+                if (is_scalar($value)
+                    && in_array(strtolower((string) $key), ['codeerror', 'codigo', 'code', 'error', 'mensaje', 'message', 'descripcion', 'description', 'descerror', 'descriptionglobal', 'messageglobal'], true)
+                    && preg_match_all('/\b(?:INT-002|5024)\b/i', (string) $value, $matches)) {
+                    foreach ($matches[0] as $code) {
+                        $codes[strtoupper($code)] = true;
+                    }
+                }
+            }
+        }
+
+        return array_keys($codes);
     }
 
     private static function businessResponseCode(array $payload): ?string
@@ -1374,31 +1412,21 @@ class DigifactClient
         return null;
     }
 
-    private function safeLogPayload(array|string|null $payload): array|string|null
+    private function safeLogPayload(array|string|null $payload): ?array
     {
         if (! is_array($payload)) {
-            return $payload;
+            return null;
         }
 
-        return $this->removeResponseDataPayloads($payload);
-    }
+        $code = self::businessResponseCode($payload);
+        $technicalCodes = $this->technicalFiscalErrorCodes($payload);
 
-    private function removeResponseDataPayloads(array $payload): array
-    {
-        $clean = [];
-
-        foreach ($payload as $key => $value) {
-            $normalized = mb_strtolower((string) $key);
-
-            if (in_array($normalized, ['responsedata1', 'responsedata2', 'responsedata3', 'responsedata4'], true)) {
-                $clean["has_{$normalized}"] = filled($value);
-                continue;
-            }
-
-            $clean[$key] = is_array($value) ? $this->removeResponseDataPayloads($value) : $value;
-        }
-
-        return $clean;
+        return [
+            'business_code' => $code !== null && preg_match('/^(?:\d{1,4}|[A-Z]{2,5}-\d{1,4})$/D', $code) ? $code : null,
+            'has_response' => array_key_exists('RESPONSE', $payload),
+            'technical_error' => $technicalCodes !== [],
+            'technical_codes' => $technicalCodes,
+        ];
     }
 
     private function rawBodyFragmentAroundNameMarker(string $body): array
@@ -1449,7 +1477,6 @@ class DigifactClient
                 'content_type' => $contentType,
                 'body_encoding' => $normalized['encoding'],
                 'body_converted' => $normalized['converted'],
-                'body_preview' => $preview,
             ]);
 
             if ($throwOnInvalid) {
@@ -1468,7 +1495,6 @@ class DigifactClient
                 'content_type' => $contentType,
                 'body_encoding' => $normalized['encoding'],
                 'body_converted' => $normalized['converted'],
-                'body_preview' => mb_substr($body, 0, 500),
             ]);
 
             if ($throwOnInvalid) {

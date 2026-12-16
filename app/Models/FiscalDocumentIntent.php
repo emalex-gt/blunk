@@ -13,6 +13,7 @@ class FiscalDocumentIntent extends Model
     public const REJECTED = 'rejected';
     public const RETRYABLE = 'retryable';
     public const FINALIZED = 'finalized';
+    public const CANCELLED_NO_DTE = 'cancelled_no_dte';
 
     protected $fillable = [
         'business_id', 'branch_id', 'finalized_sale_id', 'cash_register_session_id', 'credit_customer_id', 'credit_hold_amount', 'created_by', 'country', 'provider',
@@ -24,7 +25,7 @@ class FiscalDocumentIntent extends Model
         'certification_send_ready', 'certification_dispatched_at', 'certification_dispatch', 'certification_dispatch_response',
     ];
 
-    protected $hidden = ['fiscal_identity_context'];
+    protected $hidden = ['fiscal_identity_context', 'last_reconciliation_result', 'certification_dispatch_response'];
 
     protected $casts = [
         'operation_payload' => 'array',
@@ -56,6 +57,27 @@ class FiscalDocumentIntent extends Model
     public function isUnresolved(): bool
     {
         return in_array($this->status, [self::PENDING, self::UNKNOWN, self::CERTIFIED, self::RETRYABLE], true);
+    }
+
+    public function certificationResponseForFinalization(): array
+    {
+        if (data_get($this->last_reconciliation_result, 'outcome') === 'found') {
+            return data_get($this->last_reconciliation_result, 'response.raw') ?? $this->provider_response ?? [];
+        }
+
+        return $this->provider_response ?? [];
+    }
+
+    public function xmlForFinalization(?string $existingXml, ?string $ordinaryXml): ?string
+    {
+        if (data_get($this->last_reconciliation_result, 'outcome') === 'found') {
+            // Only this result passed reconciliation. Earlier conflicting evidence is retained separately.
+            $xml = data_get($this->last_reconciliation_result, 'response.xml');
+
+            return is_string($xml) && filled($xml) ? $xml : $existingXml;
+        }
+
+        return $existingXml ?? $ordinaryXml;
     }
 
     public function hasDefinitiveCheckoutRejection(): bool

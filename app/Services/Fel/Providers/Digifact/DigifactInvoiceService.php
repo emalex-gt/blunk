@@ -17,7 +17,6 @@ use App\Services\Fel\FelProviderRejectedException;
 use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
-use Illuminate\Support\Facades\File;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Schema;
 
@@ -88,17 +87,6 @@ class DigifactInvoiceService
         $client = null;
 
         try {
-            if (config('app.debug') && app()->environment('local')) {
-                $this->writeDebugPayload($payload);
-
-                Log::debug('Digifact certification debug payload', [
-                    'seller_json' => json_encode($payload['Seller'] ?? null, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE),
-                    'buyer_json' => json_encode($payload['Buyer'] ?? null, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE),
-                    'api_taxid_padded' => DigifactNit::padIssuerNitForApi($settings->issuer_tax_id),
-                    'payload_seller_taxid' => $payload['Seller']['TaxID'] ?? null,
-                ]);
-            }
-
             $client = DigifactClient::forBusiness($business, $settings);
             $response = $client->certify($payload, 'XML');
             $normalized = $this->extractCertificationIdentifiers($response);
@@ -123,10 +111,7 @@ class DigifactInvoiceService
                 'business_id' => $business->id,
                 'sale_id' => $sale->id,
                 'electronic_document_id' => $document->id,
-                'response_keys' => array_keys($response),
-                'detected_uuid' => $normalized['uuid'],
-                'detected_series' => $normalized['series'],
-                'detected_number' => $normalized['number'],
+                'authorization_present' => filled($normalized['uuid']),
             ]));
 
             if (! filled($normalized['uuid'])) {
@@ -241,7 +226,6 @@ class DigifactInvoiceService
                 'business_id' => $business->id,
                 'sale_id' => $sale->id,
                 'electronic_document_id' => $document->id,
-                'error' => $exception->getMessage(),
                 'environment' => $settings->environment,
                 'document_type' => $sale->document_type,
                 'format_requested' => 'XML',
@@ -285,7 +269,6 @@ class DigifactInvoiceService
                 'business_id' => $business->id,
                 'sale_id' => $sale->id,
                 'electronic_document_id' => $document->id,
-                'error' => $message,
                 'environment' => $settings->environment,
                 'document_type' => $sale->document_type,
                 'format_requested' => 'XML',
@@ -434,7 +417,10 @@ class DigifactInvoiceService
             $lookup = app(DigifactReconciliationService::class)->findByInternalReference($business, $internalReference, $issuedAt);
             $response = $lookup['raw'];
 
-            if ($response !== []) {
+            if (($lookup['found'] ?? false) === true) {
+                if (! DigifactReconciliationService::verifiesFrozenDocument($lookup, $document->request_payload ?? [], $internalReference)) {
+                    throw new FelException('La consulta no aportó evidencia suficiente para vincular el DTE a la venta.');
+                }
                 $knownUuid = $document->uuid ?: $sale->fel_uuid;
                 if ($knownUuid && strcasecmp((string) $knownUuid, (string) ($lookup['authNumber'] ?? '')) !== 0) {
                     throw new FelException('La autorización consultada difiere de la evidencia fiscal de la venta.');
@@ -458,6 +444,8 @@ class DigifactInvoiceService
                 ]);
 
                 return $document;
+            } elseif (($lookup['outcome'] ?? null) !== DigifactReconciliationService::CONFIRMED_ABSENCE) {
+                throw new FelException('La consulta por referencia no es concluyente. Se requiere revisión fiscal.');
             }
         } catch (ConnectionException $exception) {
             $attempt->update([
@@ -963,20 +951,6 @@ class DigifactInvoiceService
         throw new FelException('Payload FEL invalido: FACT debe incluir TipoFrase 1 y Escenario 2 con el mismo Data.');
     }
 
-    private function writeDebugPayload(array $payload): void
-    {
-        $directory = storage_path('app/debug');
-
-        if (! File::isDirectory($directory)) {
-            File::makeDirectory($directory, 0755, true);
-        }
-
-        File::put(
-            $directory.'/digifact-last-payload.json',
-            json_encode($payload, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE),
-        );
-    }
-
     private function settings(Business $business): TenantFelSetting
     {
         if ($business->country !== 'GT') {
@@ -1005,7 +979,7 @@ class DigifactInvoiceService
     {
         $flat = $this->flattenResponse($response);
 
-        return [
+        $identifiers = [
             'uuid' => $this->firstValue($flat, [
                 'uuid',
                 'UUID',
@@ -1070,6 +1044,8 @@ class DigifactInvoiceService
                 'serieDocumento',
                 'RESPONSE.Serie',
                 'RESPONSE.0.Serie',
+                'RESPONSE.SERIE',
+                'RESPONSE.0.SERIE',
             ]),
             'number' => $this->firstValue($flat, [
                 'serial',
@@ -1084,19 +1060,23 @@ class DigifactInvoiceService
                 'Numero_Documento',
                 'RESPONSE.Numero',
                 'RESPONSE.0.Numero',
+                'RESPONSE.NUMERO',
+                'RESPONSE.0.NUMERO',
                 'RESPONSE.NumeroDocumento',
                 'RESPONSE.0.NumeroDocumento',
             ]),
-            'issued_at' => $this->parseProviderTimestamp($this->firstValue($flat, [
+            'issued_at' => DigifactReconciliationService::fiscalTimestamp($this->firstValue($flat, [
+                'FECHA_DE_EMISION', 'RESPONSE.FECHA_DE_EMISION', 'RESPONSE.0.FECHA_DE_EMISION',
+            ])) ?? $this->parseProviderTimestamp($this->firstValue($flat, [
                 'issuedTimeStamp',
                 'issuedtimestamp',
                 'issued_at',
             ])),
-            'certification_date' => $this->parseProviderTimestamp($this->firstValue($flat, [
+            'certification_date' => DigifactReconciliationService::fiscalTimestamp($this->firstValue($flat, [
+                'FECHA_DE_CERTIFICACION', 'RESPONSE.FECHA_DE_CERTIFICACION', 'RESPONSE.0.FECHA_DE_CERTIFICACION',
+            ])) ?? $this->parseProviderTimestamp($this->firstValue($flat, [
                 'enrolledTimeStamp',
                 'enrolledtimestamp',
-                'issuedTimeStamp',
-                'issuedtimestamp',
                 'fecha_certificacion',
                 'FechaCertificacion',
                 'Fecha_de_certificacion',
@@ -1107,12 +1087,24 @@ class DigifactInvoiceService
                 'RESPONSE.FechaCertificacion',
                 'RESPONSE.0.FechaCertificacion',
             ])),
-            'xml_base64' => $this->firstValue($flat, ['responseData1', 'responsedata1', 'ResponseData1', 'RESPONSE.responseData1', 'RESPONSE.0.ResponseData1', 'xml', 'XML', 'Xml', 'xml_base64', 'XMLBase64', 'XmlBase64', 'RESPONSE.XML', 'RESPONSE.0.XML']),
+            'xml_base64' => $this->firstValue($flat, ['DTE', 'RESPONSE.DTE', 'RESPONSE.0.DTE', 'responseData1', 'responsedata1', 'ResponseData1', 'RESPONSE.responseData1', 'RESPONSE.0.ResponseData1', 'xml', 'XML', 'Xml', 'xml_base64', 'XMLBase64', 'XmlBase64', 'RESPONSE.XML', 'RESPONSE.0.XML']),
             'html_base64' => $this->firstValue($flat, ['responseData2', 'responsedata2', 'ResponseData2', 'RESPONSE.responseData2', 'RESPONSE.0.ResponseData2', 'html_base64', 'HTMLBase64', 'HtmlBase64']),
             'pdf_base64' => $this->firstValue($flat, ['responseData3', 'responsedata3', 'ResponseData3', 'RESPONSE.responseData3', 'RESPONSE.0.ResponseData3', 'pdf', 'PDF', 'Pdf', 'pdf_base64', 'PDFBase64', 'PdfBase64', 'RESPONSE.PDF', 'RESPONSE.0.PDF']),
             'pdf_url' => $this->firstValue($flat, ['url', 'URL', 'Url', 'pdf_url', 'pdfUrl', 'PDFUrl', 'document_url', 'documentUrl', 'download_url', 'downloadUrl', 'RESPONSE.url', 'RESPONSE.0.url']),
             'html' => $this->firstValue($flat, ['html', 'HTML', 'Html', 'HtmlDte', 'HTMLDTE', 'RESPONSE.HTML', 'RESPONSE.0.HTML']),
         ];
+        if (is_string($identifiers['xml_base64']) && filled($identifiers['uuid'])
+            && (! filled($identifiers['series']) || ! filled($identifiers['number']) || ! $identifiers['certification_date'])) {
+            $xml = base64_decode($identifiers['xml_base64'], true);
+            $identity = $xml ? app(\App\Services\Fel\FelCertifiedXmlParser::class)->parseIdentity($xml) : [];
+            if (strcasecmp((string) ($identity['xml_authorization'] ?? ''), (string) $identifiers['uuid']) === 0) {
+                $identifiers['series'] ??= $identity['series'];
+                $identifiers['number'] ??= $identity['number'];
+                $identifiers['certification_date'] ??= DigifactReconciliationService::fiscalTimestamp($identity['certification_date']);
+            }
+        }
+
+        return $identifiers;
     }
 
     public function getDocumentContent(Sale $sale, string $format, bool $automaticPrint = false, ?string $traceId = null): array
@@ -1191,6 +1183,13 @@ class DigifactInvoiceService
         );
 
         return $content;
+    }
+
+    public function extractRecoveredXml(array|string $response): ?string
+    {
+        $document = $this->extractDocumentContent($response, 'XML');
+
+        return $document ? base64_encode($document['content']) : null;
     }
 
     private function extractDocumentContent(array|string $response, string $format, ?float &$decodeMs = null): ?array

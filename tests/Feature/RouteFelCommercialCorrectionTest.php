@@ -39,6 +39,7 @@ use Illuminate\Support\Facades\Http;
 use Illuminate\Validation\ValidationException;
 use Mockery;
 use Tests\Concerns\CreatesRoutePendingCollectionFixture;
+use Tests\Support\DigifactRecoveryEvidence;
 use Tests\TestCase;
 
 class RouteFelCommercialCorrectionTest extends TestCase
@@ -116,13 +117,29 @@ class RouteFelCommercialCorrectionTest extends TestCase
         $this->postJson($resume)->assertOk()->assertJsonPath('certification_status', FiscalDocumentIntent::UNKNOWN)
             ->assertJsonPath('commercial_applied', true)->assertJsonPath('complete', false);
         $intent = $plan->refresh()->intent;
+        $xml = base64_encode(
+            '<GTDocumento><DTE><DatosDTE><DatosEmision>'
+            .'<DatosGenerales Tipo="FACT" CodigoMoneda="GTQ" FechaHoraEmision="2026-10-30T15:33:25-06:00"/>'
+            .'<Emisor NITEmisor="5888492"/><Receptor IDReceptor="CF"/><Totales><GranTotal>80.00</GranTotal></Totales>'
+            .'</DatosEmision><Certificacion><NumeroAutorizacion>'.self::REPLACEMENT.'</NumeroAutorizacion></Certificacion>'
+            .'</DatosDTE></DTE></GTDocumento>',
+        );
         $lookup = Mockery::mock(DigifactReconciliationService::class);
         $lookup->shouldReceive('findByInternalReference')->once()->withArgs(fn ($business, $reference, $date) =>
             $business->id === $sale->business_id && $reference === $intent->internal_reference && $date === '2026-10-30T15:33:25-06:00')
-            ->andReturn(['found' => true, 'authNumber' => self::REPLACEMENT, 'raw' => ['GUID' => self::REPLACEMENT]]);
+            ->andReturn(DigifactRecoveryEvidence::candidate(
+                DigifactRecoveryEvidence::payload('80.00'),
+                $intent->internal_reference,
+                ['GUID' => self::REPLACEMENT, 'ResponseData1' => $xml],
+                $xml,
+            ));
         $this->app->instance(DigifactReconciliationService::class, $lookup);
         $this->postJson($resume)->assertOk()->assertJsonPath('complete', true);
         $this->postJson($resume)->assertOk()->assertJsonPath('complete', true);
+        $document = $intent->fresh()->finalizedSale->electronicDocument()->sole();
+        $this->assertSame(self::REPLACEMENT, $document->uuid);
+        $this->assertSame($intent->internal_reference, $document->internal_reference);
+        $this->assertSame($xml, $document->xml_base64);
         $this->assertDatabaseCount('fel_cancellation_requests', 1);
         $this->assertDatabaseCount('fiscal_document_intents', 1);
         $this->assertDatabaseCount('sales', 2);
@@ -554,7 +571,7 @@ class RouteFelCommercialCorrectionTest extends TestCase
             'FechaEmisionDocumentoAnular' => '2026-10-01T09:30:00', 'MotivoAnulacion' => 'Una unidad adicional entregada', 'Username' => 'demo',
         ]);
         $invoice->shouldReceive('buildIntentPayload')->andReturnUsing(fn ($sale, $reference) => [
-            'Header' => ['IssuedDateTime' => '2026-10-30T15:33:25-06:00'], 'Seller' => ['TaxID' => '5888492'],
+            ...DigifactRecoveryEvidence::payload((string) $sale->total),
             'AdditionalDocumentInfo' => ['AdditionalInfo' => [['Code' => $reference]]],
         ]);
         $invoice->shouldReceive('sendCancellation')->times($expectCancellation ? 1 : 0)->andReturnUsing(function () use ($cancellationStatus) {

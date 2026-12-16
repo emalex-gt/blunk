@@ -72,6 +72,7 @@ use Illuminate\Support\Facades\URL;
 use Illuminate\Support\Str;
 use Inertia\Testing\AssertableInertia as Assert;
 use Mockery;
+use Tests\Support\DigifactRecoveryEvidence;
 use Tests\TestCase;
 
 class CriticalPosFelFlowTest extends TestCase
@@ -8891,57 +8892,7 @@ class CriticalPosFelFlowTest extends TestCase
 
     public function test_provisional_receipt_requires_commercial_acceptance_and_remains_reprintable_with_current_fiscal_status(): void
     {
-        [$business, $user] = $this->tenant(country: 'GT', modules: ['fel_gt', 'pos', 'cash_register'], allowInvoices: true);
-        $product = $this->product($business, stock: 10, salePrice: 100);
-        $this->openCashRegister($business, $user);
-        $intent = $this->unknownFiscalIntent($business, $user);
-        $session = CashRegisterSession::query()->where('business_id', $business->id)->sole();
-        $intent->update([
-            'cash_register_session_id' => $session->id,
-            'operation_payload' => [
-                'sale' => [
-                    'business_id' => $business->id,
-                    'branch_id' => $intent->branch_id,
-                    'customer_name' => 'Consumidor Final',
-                    'customer_doc_type' => 'CF',
-                    'customer_doc_number' => 'CF',
-                    'customer_country' => 'GT',
-                    'subtotal_before_discount' => 100,
-                    'discount_amount' => 0,
-                    'total' => 100,
-                    'payment_method' => 'cash',
-                    'is_credit_sale' => false,
-                    'document_type' => 'invoice',
-                    'created_by' => $user->id,
-                ],
-                'items' => [[
-                    'product_id' => $product->id,
-                    'product_name' => $product->name,
-                    'quantity' => 1,
-                    'unit_price' => 100,
-                    'original_price' => 100,
-                    'unit_cost' => 50,
-                    'total_cost' => 50,
-                    'profit_amount' => 50,
-                    'total' => 100,
-                    'total_before_discount' => 100,
-                    'total_after_discount' => 100,
-                    'discount_amount' => 0,
-                ]],
-                'payments' => [['method' => 'cash', 'amount' => 100]],
-                'cash_register_session_id' => $session->id,
-            ],
-        ]);
-        StockReservation::query()->create([
-            'business_id' => $business->id,
-            'branch_id' => $intent->branch_id,
-            'product_id' => $product->id,
-            'source_type' => 'fiscal_document_intent',
-            'source_id' => $intent->id,
-            'quantity' => 1,
-            'status' => 'active',
-            'created_by' => $user->id,
-        ]);
+        [$business, $user, $intent, $product, $session] = $this->provisionalCashReceiptFixture();
 
         $this->actingAs($user)
             ->get(route('fiscal-intents.provisional-receipt', $intent))
@@ -8994,14 +8945,11 @@ class CriticalPosFelFlowTest extends TestCase
 
         $session->update(['status' => 'closed']);
         $reconciliation = Mockery::mock(DigifactReconciliationService::class);
-        $reconciliation->shouldReceive('findByInternalReference')->once()->andReturn([
-            'found' => true,
-            'raw' => ['GUID' => 'FEL-PROVISIONAL-UUID', 'Serie' => 'A', 'Numero' => '1'],
-        ]);
+        $reconciliation->shouldReceive('findByInternalReference')->once()->andReturn(DigifactRecoveryEvidence::candidate($intent->fiscal_payload, $intent->certification_dispatch['reference'] ?? $intent->internal_reference, ['GUID' => DigifactRecoveryEvidence::UUID, 'Serie' => 'A', 'Numero' => '1']));
         $invoice = Mockery::mock(DigifactInvoiceService::class);
         $invoice->shouldNotReceive('certifyIntent');
         $invoice->shouldReceive('extractCertificationIdentifiers')->twice()->andReturn([
-            'uuid' => 'FEL-PROVISIONAL-UUID',
+            'uuid' => DigifactRecoveryEvidence::UUID,
             'series' => 'A',
             'number' => '1',
             'certification_date' => now(),
@@ -9012,7 +8960,7 @@ class CriticalPosFelFlowTest extends TestCase
         $this->assertSame($sale->id, $result->finalized_sale_id);
         $this->assertDatabaseCount('sales', 1);
         $this->assertDatabaseCount('stock_movements', 1);
-        $this->assertDatabaseHas('electronic_documents', ['sale_id' => $sale->id, 'uuid' => 'FEL-PROVISIONAL-UUID']);
+        $this->assertDatabaseHas('electronic_documents', ['sale_id' => $sale->id, 'uuid' => DigifactRecoveryEvidence::UUID]);
 
         $this->actingAs($user)
             ->get(route('fiscal-intents.provisional-receipt', $intent))
@@ -9023,6 +8971,87 @@ class CriticalPosFelFlowTest extends TestCase
         $this->actingAs($otherUser)
             ->get(route('fiscal-intents.provisional-receipt', $intent))
             ->assertForbidden();
+    }
+
+    public function test_super_admin_closes_a_provisional_cash_sale_once_and_keeps_late_fiscal_evidence_separate(): void
+    {
+        [$business, $user, $intent, $product, $session] = $this->provisionalCashReceiptFixture();
+        $superAdmin = User::factory()->create(['role' => 'super_admin', 'is_super_admin' => true]);
+        $this->actingAs($user)->post(route('fiscal-intents.provisional-receipt.accept', $intent))->assertSessionHasNoErrors();
+        $sale = $intent->fresh()->finalizedSale;
+        $action = route('super-admin.fel-incidents.intents.cancel-provisional-cash', $intent);
+        $evidence = [
+            'reason' => 'Devolución completa de mercadería y efectivo',
+            'portal_evidence' => 'Revisión sintética de la referencia en el portal',
+            'portal_verified_at' => now()->toIso8601String(),
+            'portal_no_dte_confirmed' => true,
+            'cash_refund_confirmed' => true,
+            'physical_return_confirmed' => true,
+        ];
+        $this->actingAs($user)->post($action, $evidence)->assertForbidden();
+
+        $candidate = DigifactRecoveryEvidence::candidate(
+            $intent->fiscal_payload, $intent->internal_reference, ['GUID' => DigifactRecoveryEvidence::UUID],
+        );
+        $lookup = Mockery::mock(DigifactReconciliationService::class);
+        $lookup->shouldReceive('findByInternalReference')->times(3)->withArgs(fn (Business $scope, string $ref, string $date) =>
+            $scope->is($business) && $ref === $intent->internal_reference && $date === '2026-10-30T15:33:25-06:00')
+            ->andReturn(
+                ['found' => false, 'outcome' => DigifactReconciliationService::CONFIRMED_ABSENCE],
+                ['found' => false, 'outcome' => DigifactReconciliationService::CONFIRMED_ABSENCE],
+                $candidate,
+            );
+        $lookup->shouldReceive('findInDailyReport')->twice()->andReturn([
+            'outcome' => 'daily_no_match',
+            'daily' => ['reported_count' => '1 ITEMS', 'document_count' => 1, 'reference_matches' => 0],
+        ]);
+        $this->app->instance(DigifactReconciliationService::class, $lookup);
+        Http::fake();
+
+        $restoration = Mockery::mock(\App\Services\SaleStockCancellationService::class);
+        $restoration->shouldReceive('restore')->once()->andReturnUsing(function (Sale $sale, User $actor): void {
+            (new \App\Services\SaleStockCancellationService)->restore($sale, $actor, requireCompleteReturn: true);
+            throw new \RuntimeException('Fallo simulado después de restaurar inventario.');
+        });
+        $this->app->instance(\App\Services\SaleStockCancellationService::class, $restoration);
+        $this->actingAs($superAdmin)->post($action, $evidence)->assertSessionHasErrors('reconciliation');
+        $this->assertSame('completed', $sale->fresh()->status);
+        $this->assertSame(FiscalDocumentIntent::UNKNOWN, $intent->fresh()->status);
+        $this->assertNotNull($intent->fresh()->last_reconciliation_result['administrative_check']);
+        $this->assertDatabaseMissing('stock_movements', ['product_id' => $product->id, 'type' => 'sale_cancel']);
+        $this->assertDatabaseMissing('cash_movements', ['reference_id' => $sale->id, 'type' => 'sale_cash_cancel']);
+        $this->app->forgetInstance(\App\Services\SaleStockCancellationService::class);
+
+        $this->actingAs($superAdmin)->post($action, $evidence)->assertSessionHasNoErrors();
+        $this->actingAs($superAdmin)->post($action, $evidence)->assertSessionHasNoErrors();
+        $closed = $intent->fresh();
+        $this->assertSame(FiscalDocumentIntent::CANCELLED_NO_DTE, $closed->status);
+        $this->assertSame('cancelled', $sale->fresh()->status);
+        $this->assertNull($closed->next_reconciliation_at);
+        $this->assertNull($closed->certified_at);
+        $this->assertSame($superAdmin->id, $closed->last_reconciliation_result['administrative_resolution']['actor_id']);
+        $this->assertSame(0, bccomp('0.00', (string) CashMovement::query()
+            ->where('reference_type', 'sale')->where('reference_id', $sale->id)->sum('amount'), 2));
+        $this->assertDatabaseHas('cash_movements', [
+            'cash_register_session_id' => $session->id, 'type' => 'sale_cash_cancel', 'reference_id' => $sale->id, 'amount' => '-100.00',
+        ]);
+        $this->assertSame(1, CashMovement::query()->where('reference_type', 'sale')
+            ->where('reference_id', $sale->id)->where('type', 'sale_cash_cancel')->count());
+        $this->assertDatabaseHas('stock_movements', ['product_id' => $product->id, 'type' => 'sale_cancel', 'quantity' => 1]);
+        $this->assertSame(1, StockMovement::query()->where('product_id', $product->id)->where('type', 'sale_cancel')->count());
+        $this->assertDatabaseMissing('customer_account_movements', ['sale_id' => $sale->id]);
+        $this->assertDatabaseMissing('electronic_documents', ['sale_id' => $sale->id]);
+        $this->assertDatabaseMissing('fel_cancellation_requests', ['sale_id' => $sale->id]);
+        $this->actingAs($user)->get(route('fiscal-intents.provisional-receipt', $intent))->assertNotFound();
+
+        $this->actingAs($superAdmin)->post(route('super-admin.fel-incidents.intents.reconcile', $intent), [
+            'uuid' => DigifactRecoveryEvidence::UUID, 'reason' => 'Evidencia fiscal posterior al cierre administrativo',
+        ])->assertSessionHasNoErrors();
+        $this->assertSame(FiscalDocumentIntent::CANCELLED_NO_DTE, $intent->fresh()->status);
+        $this->assertSame($closed->last_reconciliation_result['administrative_resolution'], $intent->fresh()->last_reconciliation_result['administrative_resolution']);
+        $this->assertDatabaseHas('fel_incidents', ['sale_id' => $sale->id, 'type' => 'certification_found_after_internal_cancellation']);
+        $this->assertDatabaseMissing('electronic_documents', ['sale_id' => $sale->id]);
+        Http::assertNothingSent();
     }
 
     public function test_super_admin_retries_only_local_finalization_for_a_certified_intent(): void
@@ -9124,21 +9153,19 @@ class CriticalPosFelFlowTest extends TestCase
             'document_type' => 'invoice', 'operation_type' => 'certify_existing_sale',
             'internal_reference' => 'FIS-FOUND-'.uniqid(), 'status' => FiscalDocumentIntent::UNKNOWN,
             'operation_payload' => ['existing_sale_id' => $sale->id],
-            'fiscal_payload' => ['Header' => ['IssuedDateTime' => '2026-10-30T15:33:25-06:00']],
+            'fiscal_payload' => DigifactRecoveryEvidence::payload(),
         ]);
         $reconciliation = Mockery::mock(DigifactReconciliationService::class);
-        $reconciliation->shouldReceive('findByInternalReference')->once()->andReturn([
-            'found' => true, 'raw' => ['UUID' => 'UUID-FOUND', 'Serie' => 'A', 'Numero' => '10'],
-        ]);
+        $reconciliation->shouldReceive('findByInternalReference')->once()->andReturn(DigifactRecoveryEvidence::candidate($intent->fiscal_payload, $intent->internal_reference, ['UUID' => DigifactRecoveryEvidence::UUID, 'Serie' => 'A', 'Numero' => '10']));
         $invoice = Mockery::mock(DigifactInvoiceService::class);
         $invoice->shouldReceive('extractCertificationIdentifiers')->andReturn([
-            'uuid' => 'UUID-FOUND', 'series' => 'A', 'number' => '10', 'certification_date' => now(),
+            'uuid' => DigifactRecoveryEvidence::UUID, 'series' => 'A', 'number' => '10', 'certification_date' => now(),
         ]);
 
         $result = (new FiscalDocumentIntentService($invoice, $reconciliation))->reconcile($intent);
 
         $this->assertSame(FiscalDocumentIntent::FINALIZED, $result->status);
-        $this->assertDatabaseHas('electronic_documents', ['sale_id' => $sale->id, 'status' => 'certified', 'uuid' => 'UUID-FOUND']);
+        $this->assertDatabaseHas('electronic_documents', ['sale_id' => $sale->id, 'status' => 'certified', 'uuid' => DigifactRecoveryEvidence::UUID]);
         $this->assertSame(1, Sale::query()->where('business_id', $business->id)->count());
         $this->assertSame('completed', $sale->refresh()->status);
     }
@@ -9297,6 +9324,7 @@ class CriticalPosFelFlowTest extends TestCase
         $service = Mockery::mock(\App\Services\Fel\Providers\Digifact\DigifactReconciliationService::class);
         $service->shouldReceive('findByInternalReference')->once()->andReturn([
             'found' => false,
+            'outcome' => DigifactReconciliationService::CONFIRMED_ABSENCE,
             'raw' => [],
         ]);
         $this->app->instance(\App\Services\Fel\Providers\Digifact\DigifactReconciliationService::class, $service);
@@ -9395,13 +9423,11 @@ class CriticalPosFelFlowTest extends TestCase
         ]);
 
         $service = Mockery::mock(\App\Services\Fel\Providers\Digifact\DigifactReconciliationService::class);
-        $service->shouldReceive('findByInternalReference')->once()->andReturn([
-            'found' => true,
-            'authNumber' => 'UUID-FOUND',
-            'serial' => '123',
-            'batch' => 'A',
-            'raw' => ['Autorizacion' => 'UUID-FOUND', 'Serial' => '123', 'Batch' => 'A'],
-        ]);
+        $document->update(['request_payload' => DigifactRecoveryEvidence::payload()]);
+        $service->shouldReceive('findByInternalReference')->once()->andReturn(DigifactRecoveryEvidence::candidate(
+            $document->request_payload, $request->internal_reference,
+            ['Autorizacion' => DigifactRecoveryEvidence::UUID, 'Serial' => '123', 'Batch' => 'A'],
+        ));
         $this->app->instance(\App\Services\Fel\Providers\Digifact\DigifactReconciliationService::class, $service);
         $superAdmin = User::factory()->create(['role' => 'super_admin', 'is_super_admin' => true]);
 
@@ -9411,7 +9437,7 @@ class CriticalPosFelFlowTest extends TestCase
 
         $this->assertSame('resolved', $request->refresh()->status);
         $this->assertSame('certified', $sale->refresh()->certification_status);
-        $this->assertSame('UUID-FOUND', $sale->fel_uuid);
+        $this->assertSame(DigifactRecoveryEvidence::UUID, $sale->fel_uuid);
         $this->assertDatabaseHas('customer_account_movements', ['sale_id' => $sale->id, 'type' => 'charge', 'amount' => 100]);
     }
 
@@ -9825,6 +9851,7 @@ class CriticalPosFelFlowTest extends TestCase
         $reconciliation = Mockery::mock(DigifactReconciliationService::class);
         $reconciliation->shouldReceive('findByInternalReference')->once()->andReturn([
             'found' => false,
+            'outcome' => DigifactReconciliationService::CONFIRMED_ABSENCE,
             'raw' => [],
         ]);
         $invoice = Mockery::mock(DigifactInvoiceService::class);
@@ -9842,8 +9869,9 @@ class CriticalPosFelFlowTest extends TestCase
         [$business, $user] = $this->tenant(country: 'GT', modules: ['fel_gt'], allowInvoices: true);
         $intent = $this->unknownFiscalIntent($business, $user);
         $reconciliation = Mockery::mock(DigifactReconciliationService::class);
-        $reconciliation->shouldReceive('findByInternalReference')->times(3)->andReturn([
+        $reconciliation->shouldReceive('findByInternalReference')->times(4)->andReturn([
             'found' => false,
+            'outcome' => DigifactReconciliationService::CONFIRMED_ABSENCE,
             'raw' => [],
         ]);
         $invoice = Mockery::mock(DigifactInvoiceService::class);
@@ -9853,8 +9881,13 @@ class CriticalPosFelFlowTest extends TestCase
         $this->assertSame(FiscalDocumentIntent::UNKNOWN, $intent->status);
         $this->assertSame(1, $intent->negative_reconciliation_count);
         $intent = $service->reconcile($intent);
+        $this->assertSame(1, $intent->negative_reconciliation_count);
+        $this->assertSame('negative_interval_not_met', $intent->last_reconciliation_result['outcome']);
+        $this->travel(5)->minutes();
+        $intent = $service->reconcile($intent);
         $this->assertSame(FiscalDocumentIntent::UNKNOWN, $intent->status);
         $this->assertSame(2, $intent->negative_reconciliation_count);
+        $this->travel(5)->minutes();
         $intent = $service->reconcile($intent);
 
         $this->assertSame(FiscalDocumentIntent::UNKNOWN, $intent->status);
@@ -9971,6 +10004,41 @@ class CriticalPosFelFlowTest extends TestCase
         $this->submitRealDigifactInvoice($user, $product);
 
         $this->assertAmbiguousDigifactIntent($business, $product, 'No se pudo leer la respuesta');
+    }
+
+    public function test_digifact_internal_5024_on_certification_preserves_the_uncertain_dispatch(): void
+    {
+        [$business, $user, $product, $settings] = $this->realDigifactInvoiceContext();
+        $settings->update(['token' => 'cached-token', 'token_expires_at' => now()->addHour()]);
+        $response = [
+            'REQUEST_DATA' => [[
+                'Respuesta' => 0, 'Codigo' => 0, 'Mensaje' => 'No existe el recurso solicitado.',
+                'CodeError' => 'INT-002', 'DescriptionGlobal' => '[INT-002][5024]',
+            ]],
+            'RESPONSE' => [],
+        ];
+        Http::fake(['*v2/transform/nuc_json*' => Http::response($response)]);
+
+        $this->submitRealDigifactInvoice($user, $product);
+
+        $intent = FiscalDocumentIntent::query()->where('business_id', $business->id)->sole();
+        $this->assertSame(FiscalDocumentIntent::UNKNOWN, $intent->status);
+        $normalize = static function (array $value) use (&$normalize): array {
+            if (! array_is_list($value)) {
+                ksort($value);
+            }
+
+            return array_map(fn ($entry) => is_array($entry) ? $normalize($entry) : $entry, $value);
+        };
+        $this->assertSame(
+            $normalize($response['REQUEST_DATA']),
+            $normalize($intent->certification_dispatch_response['REQUEST_DATA']),
+        );
+        $this->assertSame('certification_ambiguous', $intent->last_reconciliation_result['initial_dispatch_failure']['reason']);
+        $this->assertSame(0, $intent->negative_reconciliation_count);
+        $this->assertDatabaseHas('stock_reservations', ['source_id' => $intent->id, 'status' => 'active']);
+        $this->assertDatabaseCount('sales', 0);
+        Http::assertSentCount(1);
     }
 
     public function test_digifact_explicit_fiscal_rejection_is_rejected_not_unknown(): void
@@ -10248,6 +10316,65 @@ class CriticalPosFelFlowTest extends TestCase
         } elseif ($status === FiscalDocumentIntent::REJECTED) {
             $this->assertSame(['code' => 'REJECTED'], $intent->certification_dispatch_response);
         }
+    }
+
+    private function provisionalCashReceiptFixture(): array
+    {
+        [$business, $user] = $this->tenant(country: 'GT', modules: ['fel_gt', 'pos', 'cash_register'], allowInvoices: true);
+        $this->felSettings($business);
+        $product = $this->product($business, stock: 10, salePrice: 100);
+        $this->openCashRegister($business, $user);
+        $intent = $this->unknownFiscalIntent($business, $user);
+        $session = CashRegisterSession::query()->where('business_id', $business->id)->sole();
+        $intent->update([
+            'cash_register_session_id' => $session->id,
+            'fiscal_payload' => DigifactRecoveryEvidence::payload(),
+            'operation_payload' => [
+                'sale' => [
+                    'business_id' => $business->id,
+                    'branch_id' => $intent->branch_id,
+                    'customer_name' => 'Consumidor Final',
+                    'customer_doc_type' => 'CF',
+                    'customer_doc_number' => 'CF',
+                    'customer_country' => 'GT',
+                    'subtotal_before_discount' => 100,
+                    'discount_amount' => 0,
+                    'total' => 100,
+                    'payment_method' => 'cash',
+                    'is_credit_sale' => false,
+                    'document_type' => 'invoice',
+                    'created_by' => $user->id,
+                ],
+                'items' => [[
+                    'product_id' => $product->id,
+                    'product_name' => $product->name,
+                    'quantity' => 1,
+                    'unit_price' => 100,
+                    'original_price' => 100,
+                    'unit_cost' => 50,
+                    'total_cost' => 50,
+                    'profit_amount' => 50,
+                    'total' => 100,
+                    'total_before_discount' => 100,
+                    'total_after_discount' => 100,
+                    'discount_amount' => 0,
+                ]],
+                'payments' => [['method' => 'cash', 'amount' => 100]],
+                'cash_register_session_id' => $session->id,
+            ],
+        ]);
+        StockReservation::query()->create([
+            'business_id' => $business->id,
+            'branch_id' => $intent->branch_id,
+            'product_id' => $product->id,
+            'source_type' => 'fiscal_document_intent',
+            'source_id' => $intent->id,
+            'quantity' => 1,
+            'status' => 'active',
+            'created_by' => $user->id,
+        ]);
+
+        return [$business, $user, $intent, $product, $session];
     }
 
     private function unknownFiscalIntent(Business $business, User $user, bool $sendReady = false): FiscalDocumentIntent

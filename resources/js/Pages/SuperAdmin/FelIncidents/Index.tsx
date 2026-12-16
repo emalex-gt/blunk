@@ -1,5 +1,6 @@
 import SuperAdminLayout from '@/Layouts/SuperAdminLayout';
-import { Link, router } from '@inertiajs/react';
+import Modal from '@/Components/Modal';
+import { Link, router, useForm } from '@inertiajs/react';
 import { useState, type FormEvent } from 'react';
 
 type Incident = {
@@ -19,6 +20,18 @@ type Paginated<T> = {
     data: T[];
     prev_page_url?: string | null;
     next_page_url?: string | null;
+};
+
+const incidentTableLayout = 'overflow-x-auto max-sm:[&_table]:block max-sm:[&_thead]:hidden max-sm:[&_tbody]:block max-sm:[&_tr]:block max-sm:[&_tr]:py-2 max-sm:[&_td]:block max-sm:[&_td]:break-words max-sm:[&_td]:py-1 max-sm:[&_td]:[overflow-wrap:anywhere]';
+
+const fiscalIntentStatus: Record<string, string> = {
+    pending: 'Pendiente de consulta',
+    unknown: 'Certificación en verificación',
+    retryable: 'Revisión fiscal pendiente',
+    certified: 'Certificada · cierre local pendiente',
+    finalized: 'Certificada y finalizada',
+    rejected: 'Rechazada por Digifact',
+    cancelled_no_dte: 'Anulada comercialmente sin DTE',
 };
 
 type CancellationRow = {
@@ -204,6 +217,12 @@ type FiscalIntent = {
     status: string;
     certification_dispatched_at: string | null;
     can_reconcile: boolean;
+    can_review_closed: boolean;
+    provisional_cash_total: string | null;
+    branch_name: string | null;
+    sale_status: string | null;
+    sale_total: string | null;
+    currency: string | null;
     negative_reconciliation_count: number;
     last_reconciliation_at: string | null;
     next_reconciliation_at: string | null;
@@ -271,12 +290,62 @@ function reconciliationSummary(result: Record<string, unknown> | null): string {
     return outcome ? (summaries[outcome] ?? 'Resultado de conciliación registrado. Revisa el detalle técnico.') : 'Sin resultado de conciliación disponible.';
 }
 
+function ProvisionalCashCancellation({ intent, onClose }: { intent: FiscalIntent; onClose: () => void }) {
+    const form = useForm({
+        reason: '',
+        portal_evidence: '',
+        portal_verified_at: '',
+        portal_no_dte_confirmed: false,
+        cash_refund_confirmed: false,
+        physical_return_confirmed: false,
+    });
+
+    function submit(event: FormEvent<HTMLFormElement>) {
+        event.preventDefault();
+        if (form.processing) {
+            return;
+        }
+        form.post(route('super-admin.fel-incidents.intents.cancel-provisional-cash', intent.id), {
+            preserveScroll: true,
+            onSuccess: onClose,
+        });
+    }
+
+    return (
+        <Modal show onClose={() => { if (!form.processing) onClose(); }}>
+            <form onSubmit={submit} className="space-y-4 p-5 sm:p-6">
+                <h2 className="text-lg font-semibold">Anular comercialmente sin DTE</h2>
+                <p className="text-sm text-gray-600">{intent.business?.name} · Venta #{intent.sale_id} · Q{intent.provisional_cash_total}</p>
+                <p className="text-sm text-gray-600">Se verificará la referencia original y el reporte diario. El cierre registra la devolución en la caja original y deja abierta la revisión fiscal.</p>
+                <label className="block text-sm">Motivo<textarea required minLength={10} maxLength={500} className="mt-1 block w-full rounded-md border-gray-300" value={form.data.reason} onChange={(event) => form.setData('reason', event.target.value)} /></label>
+                <label className="block text-sm">Referencia o descripción de la evidencia del portal<textarea required minLength={10} maxLength={500} className="mt-1 block w-full rounded-md border-gray-300" value={form.data.portal_evidence} onChange={(event) => form.setData('portal_evidence', event.target.value)} /></label>
+                <label className="flex items-start gap-2 text-sm"><input type="checkbox" required checked={form.data.portal_no_dte_confirmed} onChange={(event) => {
+                    form.setData({
+                        ...form.data,
+                        portal_no_dte_confirmed: event.target.checked,
+                        portal_verified_at: event.target.checked ? new Date().toISOString().replace(/\.\d{3}Z$/, '+00:00') : '',
+                    });
+                }} />Acabo de verificar en el portal de Digifact que la referencia original no tiene DTE.</label>
+                <label className="flex items-start gap-2 text-sm"><input type="checkbox" required checked={form.data.cash_refund_confirmed} onChange={(event) => form.setData('cash_refund_confirmed', event.target.checked)} />Confirmo la devolución efectiva del importe completo desde la caja original.</label>
+                <label className="flex items-start gap-2 text-sm"><input type="checkbox" required checked={form.data.physical_return_confirmed} onChange={(event) => form.setData('physical_return_confirmed', event.target.checked)} />Confirmo la devolución física de todos los productos.</label>
+                {Object.values(form.errors).map((error) => <p role="alert" key={error} className="text-sm text-red-700">{error}</p>)}
+                <div className="flex flex-wrap justify-end gap-2">
+                    <button type="button" onClick={onClose} disabled={form.processing} className="rounded-md border px-3 py-2 text-sm">Cerrar</button>
+                    <button type="submit" disabled={form.processing} className="rounded-md bg-red-700 px-3 py-2 text-sm font-semibold text-white disabled:opacity-60">Registrar anulación comercial</button>
+                </div>
+            </form>
+        </Modal>
+    );
+}
+
 export default function Index({ incidents, intents, reconciliations, cancellations, cancellation }: {
     incidents: Paginated<Incident>; intents: Paginated<FiscalIntent>; reconciliations: Paginated<LegacyReconciliation>;
     cancellations: Paginated<CancellationRow>; cancellation: CancellationDetail | null;
 }) {
     const [activeIntentAction, setActiveIntentAction] = useState<number | null>(null);
     const [actionFeedback, setActionFeedback] = useState<ActionFeedback | null>(null);
+    const [uuidReview, setUuidReview] = useState<{ id: number; uuid: string; reason: string } | null>(null);
+    const [cashCancellation, setCashCancellation] = useState<FiscalIntent | null>(null);
 
     function markReviewed(id: number) {
         router.post(route('super-admin.fel-incidents.review', id), {}, { preserveScroll: true });
@@ -286,14 +355,14 @@ export default function Index({ incidents, intents, reconciliations, cancellatio
         router.post(route('super-admin.fel-incidents.resolve', id), {}, { preserveScroll: true });
     }
 
-    function reconcileIntent(id: number) {
+    function reconcileIntent(id: number, evidence?: { uuid: string; reason: string }) {
         if (activeIntentAction !== null) {
             return;
         }
 
         setActionFeedback(null);
         setActiveIntentAction(id);
-        router.post(route('super-admin.fel-incidents.intents.reconcile', id), {}, {
+        router.post(route('super-admin.fel-incidents.intents.reconcile', id), { daily_fallback: true, ...evidence }, {
             preserveScroll: true,
             onSuccess: (page) => {
                 const flash = page.props.flash as {
@@ -360,22 +429,42 @@ export default function Index({ incidents, intents, reconciliations, cancellatio
                 {intents.data.length === 0 ? (
                     <p className="py-6 text-sm text-gray-500">No hay intenciones fiscales pendientes de revisión.</p>
                 ) : (
-                    <div className="overflow-x-auto">
+                    <div className={incidentTableLayout}>
                         <table className="min-w-full divide-y divide-gray-200 text-sm">
                             <thead><tr className="text-left text-xs font-semibold uppercase tracking-wide text-gray-500"><th className="px-3 py-2">Empresa / sucursal</th><th className="px-3 py-2">Intent / referencia</th><th className="px-3 py-2">Estado fiscal / causa</th><th className="px-3 py-2">Consulta Digifact</th><th className="px-3 py-2 text-right">Acciones</th></tr></thead>
                             <tbody className="divide-y divide-gray-100">
                                 {intents.data.map((intent) => (
                                     <tr key={intent.id} className="align-top">
-                                        <td className="px-3 py-3 font-semibold text-gray-900">{intent.business?.name ?? '-'}<div className="text-xs font-normal text-gray-500">Sucursal #{intent.branch_id ?? '-'}</div></td>
-                                        <td className="px-3 py-3 font-mono text-xs text-gray-700">#{intent.id}<br />{intent.internal_reference}<div className="mt-1 font-sans text-gray-500">Venta final: {intent.sale_id ?? '-'}</div><div className="font-sans text-gray-500">{intent.provider} / {intent.environment}</div></td>
-                                        <td className="px-3 py-3"><div className="font-medium text-gray-800">{intent.status}</div><div className="mt-1 max-w-md text-xs text-gray-500">{intent.last_reconciliation_error ?? '-'}</div>{intent.last_finalization_error && <div className="mt-1 max-w-md text-xs text-red-700">Finalización: {intent.last_finalization_error}</div>}{intent.provisional_accepted_at && <div className="mt-1 max-w-md text-xs text-amber-700">Constancia aceptada: {formatLocalDateTime(intent.provisional_accepted_at)} · {intent.provisional_accepted_by ?? 'Usuario no registrado'}</div>}</td>
+                                        <td className="px-3 py-3 font-semibold text-gray-900">{intent.business?.name ?? '-'}<div className="text-xs font-normal text-gray-500">{intent.branch_name ?? (intent.branch_id ? `Sucursal #${intent.branch_id}` : 'Sucursal sin identificar')}</div></td>
+                                        <td className="px-3 py-3 text-xs text-gray-700">
+                                            <div className="font-mono">#{intent.id} · <span className="break-all">{intent.internal_reference}</span></div>
+                                            <div className="mt-1 text-gray-500">Venta #{intent.sale_id ?? '—'}{intent.sale_total && ` · ${intent.sale_total} ${intent.currency ?? ''}`}</div>
+                                            {intent.sale_status && <div>{intent.sale_status === 'cancelled' ? 'Venta anulada' : intent.sale_status === 'completed' ? 'Venta completada' : 'Venta pendiente'}</div>}
+                                            <div className="text-gray-500">{intent.provider} / {intent.environment} · {formatLocalDateTime(intent.created_at)}</div>
+                                        </td>
+                                        <td className="px-3 py-3"><div className="font-medium text-gray-800">{fiscalIntentStatus[intent.status] ?? intent.status}</div><div className="mt-1 max-w-md text-xs text-gray-500">{intent.last_reconciliation_error ?? '-'}</div>{intent.last_finalization_error && <div className="mt-1 max-w-md text-xs text-red-700">Finalización: {intent.last_finalization_error}</div>}{intent.provisional_accepted_at && <div className="mt-1 max-w-md text-xs text-amber-700">Constancia aceptada: {formatLocalDateTime(intent.provisional_accepted_at)} · {intent.provisional_accepted_by ?? 'Usuario no registrado'}</div>}</td>
                                         <td className="px-3 py-3 text-xs text-gray-600"><div>Negativas válidas: {intent.negative_reconciliation_count}</div><div>Última: {formatLocalDateTime(intent.last_reconciliation_at)}</div>{intent.status !== 'finalized' && intent.next_reconciliation_at && <div>Siguiente: {formatLocalDateTime(intent.next_reconciliation_at)}</div>}<div className="mt-1 max-w-md">Resultado: {reconciliationSummary(intent.last_reconciliation_result)}</div>{intent.last_reconciliation_result && <details className="mt-1"><summary className="cursor-pointer font-medium text-orange-700">Ver detalle técnico</summary><pre className="mt-1 max-h-48 max-w-md overflow-auto whitespace-pre-wrap break-all rounded bg-gray-50 p-2 text-[11px] text-gray-500">{JSON.stringify(intent.last_reconciliation_result, null, 2)}</pre></details>}</td>
                                         <td className="px-3 py-3">
                                             {intent.certification_dispatched_at && <p className="mb-1 text-right text-xs text-gray-500">Intento registrado: {formatLocalDateTime(intent.certification_dispatched_at)}</p>}
                                             <div className="flex flex-wrap justify-end gap-2">
                                                 {intent.can_reconcile && <button type="button" onClick={() => reconcileIntent(intent.id)} disabled={activeIntentAction !== null} className="rounded-md border border-orange-200 px-3 py-1.5 text-xs font-semibold text-orange-700 hover:bg-orange-50 disabled:cursor-not-allowed disabled:opacity-60">{activeIntentAction === intent.id ? 'Consultando Digifact...' : 'Consultar Digifact ahora'}</button>}
+                                                {(intent.can_reconcile || intent.can_review_closed) && <button type="button" onClick={() => setUuidReview({ id: intent.id, uuid: '', reason: '' })} disabled={activeIntentAction !== null} className="rounded-md border border-gray-200 px-3 py-1.5 text-xs font-semibold text-gray-700">Verificar por UUID</button>}
+                                                {intent.provisional_cash_total && <button type="button" onClick={() => setCashCancellation(intent)} disabled={activeIntentAction !== null} className="rounded-md border border-red-200 px-3 py-1.5 text-xs font-semibold text-red-700">Anular comercialmente</button>}
                                                 {intent.status === 'certified' && <button type="button" onClick={() => finalizeIntent(intent.id)} className="rounded-md border border-orange-200 px-3 py-1.5 text-xs font-semibold text-orange-700 hover:bg-orange-50">Reintentar finalización local</button>}
                                             </div>
+                                            {uuidReview?.id === intent.id && (
+                                                <form className="mt-2 grid gap-2 text-xs" onSubmit={(event) => {
+                                                    event.preventDefault();
+                                                    reconcileIntent(intent.id, { uuid: uuidReview.uuid.trim(), reason: uuidReview.reason.trim() });
+                                                }}>
+                                                    <label>Autorización fiscal<input required maxLength={36} value={uuidReview.uuid} onChange={(event) => setUuidReview({ ...uuidReview, uuid: event.target.value })} className="mt-1 block w-full min-w-44 rounded-md border-gray-300 text-xs" /></label>
+                                                    <label>Motivo<textarea required minLength={10} maxLength={500} value={uuidReview.reason} onChange={(event) => setUuidReview({ ...uuidReview, reason: event.target.value })} className="mt-1 block w-full rounded-md border-gray-300 text-xs" /></label>
+                                                    <div className="flex flex-wrap gap-2">
+                                                        <button type="submit" disabled={activeIntentAction !== null} className="rounded-md bg-orange-600 px-3 py-1.5 font-semibold text-white disabled:opacity-60">{intent.can_review_closed ? 'Verificar DTE' : 'Verificar y conciliar'}</button>
+                                                        <button type="button" onClick={() => setUuidReview(null)} className="rounded-md border px-3 py-1.5">Cerrar</button>
+                                                    </div>
+                                                </form>
+                                            )}
                                         </td>
                                     </tr>
                                 ))}
@@ -464,6 +553,7 @@ export default function Index({ incidents, intents, reconciliations, cancellatio
                     </div>
                 )}
             </div>
+            {cashCancellation && <ProvisionalCashCancellation key={cashCancellation.id} intent={cashCancellation} onClose={() => setCashCancellation(null)} />}
         </SuperAdminLayout>
     );
 }

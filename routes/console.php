@@ -34,26 +34,39 @@ Artisan::command('inspire', function () {
     $this->comment(Inspiring::quote());
 })->purpose('Display an inspiring quote');
 
-Artisan::command('fel:reconcile-unknown-intents {--limit=100}', function (FiscalDocumentIntentService $service) {
+Artisan::command('fel:reconcile-unknown-intents {--limit=10}', function (FiscalDocumentIntentService $service) {
     $processed = 0;
-    FiscalDocumentIntent::query()
+    $failures = 0;
+    $due = FiscalDocumentIntent::query()
+        ->select('fiscal_document_intents.*')
+        ->selectRaw('row_number() over (partition by business_id order by coalesce(next_reconciliation_at, created_at), id) as tenant_position')
+        ->selectRaw('coalesce(next_reconciliation_at, created_at) as due_at')
         ->where(fn ($query) => $query
             ->where(fn ($due) => $due->where('status', FiscalDocumentIntent::UNKNOWN)
                 ->where('next_reconciliation_at', '<=', now()))
             ->orWhere('status', FiscalDocumentIntent::RETRYABLE)
             ->orWhere(fn ($historical) => $historical->where('status', FiscalDocumentIntent::PENDING)
-                ->where('certification_send_ready', false)->where('created_at', '<=', now()->subMinutes(5))))
-        ->orderBy('next_reconciliation_at')
-        ->limit((int) $this->option('limit'))
+                ->where('certification_send_ready', false)->where('created_at', '<=', now()->subMinutes(5))));
+    FiscalDocumentIntent::query()->fromSub($due, 'fiscal_document_intents')
+        ->orderBy('tenant_position')->orderBy('due_at')->orderBy('id')
+        ->limit(max(1, min((int) $this->option('limit'), 20)))
         ->get()
-        ->each(function (FiscalDocumentIntent $intent) use ($service, &$processed) {
-            $service->reconcile($intent);
-            $processed++;
+        ->each(function (FiscalDocumentIntent $intent) use ($service, &$processed, &$failures) {
+            try {
+                $service->reconcile($intent);
+                $processed++;
+            } catch (\Throwable $exception) {
+                $failures++;
+                \App\Support\OperationsLog::bestEffort(fn () => \Illuminate\Support\Facades\Log::warning(
+                    'FEL scheduled reconciliation failed',
+                    ['intent_id' => $intent->id, 'business_id' => $intent->business_id, 'exception_type' => $exception::class],
+                ));
+            }
         });
 
-    $this->info("Intenciones fiscales conciliadas: {$processed}");
+    $this->info("Intenciones fiscales revisadas: {$processed}. Errores de ejecución: {$failures}.");
 
-    return self::SUCCESS;
+    return $failures ? self::FAILURE : self::SUCCESS;
 })->purpose('Reconcile due unknown fiscal intents without issuing a replacement document');
 
 Schedule::command('fel:reconcile-unknown-intents')->everyFiveMinutes()->withoutOverlapping();

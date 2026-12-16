@@ -158,7 +158,7 @@ class RoutePreSaleInvoiceFiscalFinalizer
             AccountsReceivable::createCharge($sale, $sale->created_by);
         }
 
-        $ids = app(DigifactInvoiceService::class)->extractCertificationIdentifiers($intent->provider_response ?? []);
+        $ids = app(DigifactInvoiceService::class)->extractCertificationIdentifiers($intent->certificationResponseForFinalization());
         $identity = FelPrintIdentity::forIntent($intent, $ids);
         $document = ElectronicDocument::query()->create([
             'business_id' => $intent->business_id,
@@ -175,9 +175,12 @@ class RoutePreSaleInvoiceFiscalFinalizer
             'issued_at' => $this->frozenIssuedAt($intent),
             'request_payload' => $intent->fiscal_payload,
             'fiscal_identity' => $identity,
-            'xml_base64' => in_array($identity['xml_status'] ?? null, ['invalid', 'conflict'], true)
-                ? ($intent->fiscal_identity_context['review_xml_base64'] ?? $ids['xml_base64'] ?? null)
-                : null,
+            'xml_base64' => $intent->xmlForFinalization(
+                null,
+                in_array($identity['xml_status'] ?? null, ['invalid', 'conflict'], true)
+                    ? ($intent->fiscal_identity_context['review_xml_base64'] ?? $ids['xml_base64'] ?? null)
+                    : null,
+            ),
             'response_payload' => $intent->provider_response,
             'created_by' => $intent->created_by,
         ]);

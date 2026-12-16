@@ -25,7 +25,9 @@ use Illuminate\Database\QueryException;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Http\Client\Request;
 use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Log;
 use Mockery;
+use Tests\Support\DigifactRecoveryEvidence;
 use Tests\TestCase;
 
 class DigifactInternalReferenceContractTest extends TestCase
@@ -296,14 +298,10 @@ class DigifactInternalReferenceContractTest extends TestCase
             'internal_reference' => self::PROVIDER_REFERENCE,
             'status' => FiscalDocumentIntent::UNKNOWN,
             'operation_payload' => ['existing_sale_id' => $sale->id],
-            'fiscal_payload' => ['Header' => ['IssuedDateTime' => '2026-10-30T15:33:25-06:00']],
+            'fiscal_payload' => DigifactRecoveryEvidence::payload(),
         ]);
         $reconciliation = Mockery::mock(DigifactReconciliationService::class);
-        $reconciliation->shouldReceive('findByInternalReference')->once()->andReturn([
-            'found' => true,
-            'authNumber' => strtolower($authorizationUuid),
-            'raw' => ['GUID' => strtolower($authorizationUuid), 'ReferenciaInterna' => self::PROVIDER_REFERENCE],
-        ]);
+        $reconciliation->shouldReceive('findByInternalReference')->once()->andReturn(DigifactRecoveryEvidence::candidate($intent->fiscal_payload, self::PROVIDER_REFERENCE,['GUID' => strtolower($authorizationUuid), 'ReferenciaInterna' => self::PROVIDER_REFERENCE]));
 
         $resolved = (new FiscalDocumentIntentService(
             app(DigifactInvoiceService::class),
@@ -549,7 +547,7 @@ class DigifactInternalReferenceContractTest extends TestCase
         $reconciliation->shouldReceive('findByInternalReference')->once()
             ->withArgs(fn (Business $scope, string $actual, mixed $date) => $scope->is($business)
                 && $actual === $reference && $date->equalTo($sale->fel_issued_at))
-            ->andReturn(['found' => false, 'raw' => []]);
+            ->andReturn(['found' => false, 'outcome' => DigifactReconciliationService::CONFIRMED_ABSENCE, 'raw' => []]);
         $this->app->instance(DigifactReconciliationService::class, $reconciliation);
         Http::fake();
 
@@ -627,6 +625,164 @@ class DigifactInternalReferenceContractTest extends TestCase
         }
 
         Http::assertSent(fn (Request $request): bool => str_contains($request->url(), 'SHARED_GETDTEINFO_BY_INTERNALID'));
+    }
+
+    public function test_nested_recovery_response_preserves_the_original_reference_and_guatemala_timestamps(): void
+    {
+        [$business] = $this->saleFixture();
+        $xml = $this->recoveryXml();
+        Http::fake(['*Shared*' => Http::response([
+            'REQUEST_DATA' => [['Respuesta' => 1, 'Codigo' => 1]],
+            'RESPONSE' => [[
+                'GUID' => DigifactRecoveryEvidence::UUID, 'SERIE' => 'A', 'NUMERO' => '13',
+                'ReferenciaInterna' => self::PROVIDER_REFERENCE, 'NIT_EMISOR' => '5888492',
+                'NIT_COMPRADOR' => 'CF', 'NOMBRE_COMPRADOR' => 'Cliente sintético',
+                'TIPO_DTE' => 'FACT', 'TOTAL' => '100.000000',
+                'FECHA_DE_EMISION' => '10/30/2026 03:33:25 PM',
+                'FECHA_DE_CERTIFICACION' => '10/30/2026 03:33:26 PM',
+                'ESTATUS' => '', 'ACUSE_RECIBO_SAT_DTE' => 'acuse-sintético',
+                'ACUSE_RECIBO_ANULACION' => '', 'DTE' => $xml,
+            ]],
+        ])]);
+
+        $result = app(DigifactReconciliationService::class)
+            ->findByInternalReference($business, self::PROVIDER_REFERENCE, '2026-10-30T15:33:25-06:00');
+        $frozen = DigifactRecoveryEvidence::payload();
+
+        $this->assertSame('document_candidate', $result['outcome']);
+        $this->assertSame(DigifactRecoveryEvidence::UUID, $result['authNumber']);
+        $this->assertSame('A', $result['batch']);
+        $this->assertSame('13', $result['serial']);
+        $this->assertSame('Cliente sintético', $result['receiverName']);
+        $this->assertSame('100.000000', $result['totalAmount']);
+        $this->assertSame('2026-10-30T21:33:25+00:00', $result['issuedTimeStamp']);
+        $this->assertSame('2026-10-30T21:33:26+00:00', $result['certificationTimeStamp']);
+        $this->assertSame($xml, $result['xml']);
+        $this->assertTrue(DigifactReconciliationService::verifiesFrozenDocument($result, $frozen, self::PROVIDER_REFERENCE));
+        foreach ([
+            'totalAmount' => '100.000001', 'issuerTaxID' => '1234567', 'receiverTaxID' => '1234567',
+            'reference' => 'another-reference', 'authNumber' => self::PROVIDER_REFERENCE,
+            'currency' => 'USD', 'documentType' => 'FCAM', 'cancellationAcknowledgement' => 'anulado',
+        ] as $field => $mismatch) {
+            $this->assertFalse(DigifactReconciliationService::verifiesFrozenDocument(
+                array_replace($result, [$field => $mismatch]), $frozen, self::PROVIDER_REFERENCE,
+            ), $field);
+        }
+    }
+
+    public function test_http_200_with_int_002_5024_keeps_the_provider_evidence_without_counting_a_negative(): void
+    {
+        [$business] = $this->saleFixture();
+        $payload = ['REQUEST_DATA' => [[
+            'Respuesta' => 1, 'Codigo' => 1, 'CodeError' => 'INT-002', 'DescriptionGlobal' => '[INT-002][5024]',
+        ]], 'RESPONSE' => []];
+        Http::fake(['*Shared*' => Http::response($payload)]);
+
+        $result = app(DigifactReconciliationService::class)->findByInternalReference(
+            $business, self::PROVIDER_REFERENCE, '2026-10-30T15:33:25-06:00',
+        );
+
+        $this->assertSame('ambiguous', $result['outcome']);
+        $this->assertFalse($result['found']);
+        $this->assertSame($payload, $result['raw']);
+    }
+
+    public function test_lookup_does_not_count_an_empty_envelope_invalid_json_or_incomplete_rows_as_absence(): void
+    {
+        [$business] = $this->saleFixture();
+        Http::fake(['*Shared*' => Http::sequence()
+            ->push([], 200)
+            ->push('{"RESPONSE":', 200, ['Content-Type' => 'application/json'])
+            ->push(['RESPONSE' => [['TOTAL' => '100', 'ReferenciaInterna' => self::PROVIDER_REFERENCE]]])
+            ->push(['RESPONSE' => [['GUID' => DigifactRecoveryEvidence::UUID], ['GUID' => self::PROVIDER_REFERENCE]]])
+            ->push(['REQUEST_DATA' => [['Respuesta' => 1, 'Codigo' => 1]], 'RESPONSE' => []])]);
+        $service = app(DigifactReconciliationService::class);
+
+        foreach (['unavailable', 'unavailable', 'invalid_document', 'multiple_matches', DigifactReconciliationService::CONFIRMED_ABSENCE] as $expected) {
+            $result = $service->findByInternalReference($business, self::PROVIDER_REFERENCE, '2026-10-30T15:33:25-06:00');
+            $this->assertSame($expected, $result['outcome']);
+            $this->assertFalse($result['found']);
+        }
+        $this->assertSame([['Respuesta' => 1, 'Codigo' => 1]], $result['raw']['REQUEST_DATA']);
+    }
+
+    public function test_lookup_logs_allow_only_technical_fields_and_keep_raw_document_evidence_private(): void
+    {
+        [$business] = $this->saleFixture();
+        $evidence = [
+            'REQUEST_DATA' => [['Respuesta' => 1, 'Codigo' => 1]],
+            'RESPONSE' => [['GUID' => DigifactRecoveryEvidence::UUID, 'DTE' => 'xml-marker', 'NOMBRE_COMPRADOR' => 'buyer-marker']],
+            'Authorization' => 'secret-marker',
+        ];
+        Log::spy();
+        Http::fake(['*Shared*' => Http::response($evidence)]);
+
+        $result = app(DigifactReconciliationService::class)->findByInternalReference(
+            $business, self::PROVIDER_REFERENCE, '2026-10-30T15:33:25-06:00',
+        );
+
+        $this->assertSame($evidence, $result['raw']);
+        Log::shouldHaveReceived('info')->withArgs(fn (string $message, array $context): bool =>
+            $message === 'Digifact internal reference reconciliation response'
+                && $context['parsed_json'] === ['business_code' => '1', 'has_response' => true, 'technical_error' => false, 'technical_codes' => []],
+        )->once();
+    }
+
+    public function test_daily_report_queries_the_frozen_local_day_and_never_treats_an_amount_match_as_a_reference_match(): void
+    {
+        [$business, , $settings] = $this->saleFixture();
+        Http::fake(['*Shared*' => Http::response([
+            'REQUEST_DATA' => [['Respuesta' => 1, 'Codigo' => 1, 'Descripcion' => '1 ITEMS']],
+            'RESPONSE' => [['GUID' => DigifactRecoveryEvidence::UUID, 'REFERENCIA_INTERNA' => 'OTHER', 'TOTAL' => '100']],
+        ])]);
+
+        $service = app(DigifactReconciliationService::class);
+        $result = $service->findInDailyReport($business, self::PROVIDER_REFERENCE, '2026-10-31T02:30:00+00:00');
+        $this->assertSame('daily_no_match', $result['outcome']);
+        $this->assertSame(1, $result['daily']['document_count']);
+        $this->assertSame(0, $result['daily']['reference_matches']);
+        Http::assertSent(function (Request $request) use ($settings): bool {
+            parse_str(parse_url($request->url(), PHP_URL_QUERY) ?? '', $query);
+
+            return $query['DATA1'] === 'SHARED_GETREPORTDAILYACUSES'
+                && $query['DATA2'] === 'FECHA|2026-10-30' && $query['COUNTRY'] === 'GT'
+                && $query['USERNAME'] === $settings->username && $request->hasHeader('Authorization');
+        });
+        Http::assertSentCount(1);
+    }
+
+    public function test_daily_report_retrieves_the_exact_uuid_and_checks_the_xml_before_recovery(): void
+    {
+        [$business] = $this->saleFixture();
+        $xml = $this->recoveryXml();
+        Http::fake(fn (Request $request) => str_contains($request->url(), 'SHARED_GETREPORTDAILYACUSES')
+            ? Http::response([
+                'REQUEST_DATA' => [['Respuesta' => 1, 'Codigo' => 1]],
+                'RESPONSE' => [[
+                    'GUID' => DigifactRecoveryEvidence::UUID, 'REFERENCIA_INTERNA' => self::PROVIDER_REFERENCE,
+                    'TOTAL' => '100', 'ESTATUS' => 'VIGENTE', 'ACUSE_RECEPCION_ESTADO' => 'ACEPTADO_SAT',
+                ]],
+            ])
+            : Http::response(base64_decode($xml), 200, ['Content-Type' => 'application/xml']));
+
+        $result = app(DigifactReconciliationService::class)->findInDailyReport(
+            $business, self::PROVIDER_REFERENCE, '2026-10-30T15:33:25-06:00', DigifactRecoveryEvidence::UUID,
+        );
+        $this->assertSame($xml, $result['xml']);
+        $this->assertTrue(DigifactReconciliationService::verifiesFrozenDocument(
+            $result, DigifactRecoveryEvidence::payload(), self::PROVIDER_REFERENCE,
+        ));
+        Http::assertSent(fn (Request $request) => str_contains($request->url(), 'AUTHNUMBER='.DigifactRecoveryEvidence::UUID));
+        Http::assertSentCount(2);
+    }
+
+    private function recoveryXml(): string
+    {
+        return base64_encode('<?xml version="1.0"?><GTDocumento><DTE><DatosDTE><DatosEmision>'
+            .'<DatosGenerales Tipo="FACT" CodigoMoneda="GTQ" FechaHoraEmision="2026-10-30T15:33:25-06:00"/>'
+            .'<Emisor NITEmisor="5888492"/><Receptor IDReceptor="CF"/><Totales><GranTotal>100.00</GranTotal></Totales>'
+            .'</DatosEmision><Certificacion><NumeroAutorizacion>'.DigifactRecoveryEvidence::UUID.'</NumeroAutorizacion>'
+            .'</Certificacion></DatosDTE></DTE></GTDocumento>');
     }
 
     /** @return array{Business, Sale, TenantFelSetting} */

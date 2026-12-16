@@ -14,10 +14,12 @@ use App\Services\Fel\FelCancellationIncidents;
 use App\Services\Fel\FelCancellationRequestService;
 use App\Services\Fel\FelException;
 use App\Services\Fiscal\FiscalDocumentIntentService;
+use App\Services\Fiscal\ProvisionalCashSaleCancellation;
 use App\Services\Fel\Providers\Digifact\DigifactReconciliationService;
 use App\Services\Fel\Providers\Digifact\DigifactInvoiceService;
 use App\Support\AccountsReceivable;
 use Carbon\CarbonInterface;
+use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
@@ -49,7 +51,7 @@ class FelIncidentController extends Controller
             ]);
 
         $intents = FiscalDocumentIntent::query()
-            ->with(['business:id,name', 'finalizedSale:id,business_id', 'provisionalAcceptedBy:id,name'])
+            ->with(['business:id,name,currency', 'branch:id,name', 'finalizedSale:id,business_id,total,status,payment_method,is_credit_sale', 'provisionalAcceptedBy:id,name'])
             ->whereIn('status', [
                 FiscalDocumentIntent::PENDING,
                 FiscalDocumentIntent::UNKNOWN,
@@ -57,6 +59,7 @@ class FelIncidentController extends Controller
                 FiscalDocumentIntent::REJECTED,
                 FiscalDocumentIntent::RETRYABLE,
                 FiscalDocumentIntent::FINALIZED,
+                FiscalDocumentIntent::CANCELLED_NO_DTE,
             ])
             ->latest()
             ->paginate(25, ['*'], 'intent_page')
@@ -65,6 +68,10 @@ class FelIncidentController extends Controller
                 'business' => $intent->business ? ['id' => $intent->business->id, 'name' => $intent->business->name] : null,
                 'sale_id' => $intent->finalized_sale_id,
                 'branch_id' => $intent->branch_id,
+                'branch_name' => $intent->branch?->name,
+                'sale_status' => $intent->finalizedSale?->status,
+                'sale_total' => $intent->finalizedSale?->total,
+                'currency' => $intent->business?->currency,
                 'internal_reference' => $intent->internal_reference,
                 'provider' => $intent->provider,
                 'environment' => $intent->environment,
@@ -72,10 +79,23 @@ class FelIncidentController extends Controller
                 'certification_dispatched_at' => $this->serializeTimestamp($intent->certification_dispatched_at),
                 'can_reconcile' => in_array($intent->status, [FiscalDocumentIntent::UNKNOWN, FiscalDocumentIntent::RETRYABLE], true)
                     || ($intent->status === FiscalDocumentIntent::PENDING && ! $intent->certification_send_ready),
+                'can_review_closed' => $intent->status === FiscalDocumentIntent::CANCELLED_NO_DTE,
+                'provisional_cash_total' => $intent->status === FiscalDocumentIntent::UNKNOWN
+                    && $intent->operation_type === 'sale' && $intent->provisional_accepted_at
+                    && $intent->finalizedSale?->status === 'completed' && $intent->finalizedSale->payment_method === 'cash'
+                    && ! $intent->finalizedSale->is_credit_sale ? $intent->finalizedSale->total : null,
                 'negative_reconciliation_count' => $intent->negative_reconciliation_count,
                 'last_reconciliation_at' => $this->serializeTimestamp($intent->last_reconciliation_at),
                 'next_reconciliation_at' => $this->serializeTimestamp($intent->next_reconciliation_at),
-                'last_reconciliation_result' => $intent->last_reconciliation_result,
+                'last_reconciliation_result' => [
+                    'outcome' => data_get($intent->last_reconciliation_result, 'outcome'),
+                    'initial_dispatch_failure' => data_get($intent->last_reconciliation_result, 'initial_dispatch_failure.reason'),
+                    'last_valid_negative_at' => data_get($intent->last_reconciliation_result, 'last_valid_negative_at'),
+                    'consecutive_technical_failures' => data_get($intent->last_reconciliation_result, 'consecutive_technical_failures'),
+                    'daily_document_count' => data_get($intent->last_reconciliation_result, 'response.daily.document_count'),
+                    'daily_reference_matches' => data_get($intent->last_reconciliation_result, 'response.daily.reference_matches'),
+                    'closed_intent_match' => data_get($intent->last_reconciliation_result, 'closed_intent_review.matched'),
+                ],
                 'last_reconciliation_error' => $intent->last_reconciliation_error,
                 'last_finalization_error' => $intent->last_finalization_error,
                 'provisional_accepted_at' => $this->serializeTimestamp($intent->provisional_accepted_at),
@@ -325,21 +345,37 @@ class FelIncidentController extends Controller
         return back()->with('success', 'Alerta administrativa cerrada. La conciliación fiscal mantiene su propio estado.');
     }
 
-    public function reconcileIntent(FiscalDocumentIntent $intent, FiscalDocumentIntentService $service): RedirectResponse
+    public function reconcileIntent(Request $request, FiscalDocumentIntent $intent, FiscalDocumentIntentService $service): RedirectResponse
     {
+        $validated = $request->validate([
+            'daily_fallback' => ['sometimes', 'boolean'],
+            'uuid' => ['nullable', 'uuid'],
+            'reason' => ['required_with:uuid', 'string', 'min:10', 'max:500'],
+        ]);
+        $review = $request->filled('uuid') ? [
+            'uuid' => $validated['uuid'], 'reason' => $validated['reason'], 'actor_id' => $request->user()->id,
+        ] : null;
         try {
-            $intent = $service->reconcile($intent);
+            $intent = $service->reconcile($intent, $request->boolean('daily_fallback'), $review);
         } catch (\Throwable $exception) {
-            return back()->withErrors(['reconciliation' => 'No se pudo conciliar la intención FEL: '.$exception->getMessage()]);
+            return back()->withErrors(['reconciliation' => 'No se pudo conciliar la intención FEL. Revisa el estado antes de intentar nuevamente.']);
         }
 
         $outcome = (string) data_get($intent->last_reconciliation_result, 'outcome');
+
+        if ($intent->status === FiscalDocumentIntent::CANCELLED_NO_DTE) {
+            return back()->with('warning', data_get($intent->last_reconciliation_result, 'closed_intent_review.matched')
+                ? 'Se verificó un DTE y se registró una incidencia fiscal. La operación continúa cerrada.'
+                : 'La operación continúa cerrada. La revisión no acreditó un DTE coincidente.');
+        }
 
         if ($intent->status === FiscalDocumentIntent::UNKNOWN) {
             $message = match ($outcome) {
                 'not_found' => 'Digifact aún no devuelve un DTE para la referencia original. La intención sigue en verificación.',
                 'manual_review_required' => 'Digifact aún no devuelve un DTE. La intención requiere revisión fiscal manual antes de autorizar cualquier nueva emisión.',
                 'reconciliation_unavailable' => 'La consulta a Digifact no está disponible o no devolvió una respuesta inequívoca. La intención sigue en verificación y no se reemitió.',
+                'daily_no_match' => 'El reporte diario no contiene la referencia. La ausencia solo se registró como evidencia para revisión.',
+                'reconciliation_identity_mismatch', 'multiple_matches', 'invalid_document' => 'La evidencia fiscal es incompleta o contradictoria. La intención sigue en revisión.',
                 default => 'La intención FEL sigue en verificación. No se reemitió ningún documento.',
             };
 
@@ -359,6 +395,34 @@ class FelIncidentController extends Controller
         }
 
         return back()->withErrors(['reconciliation' => "La conciliación terminó en estado fiscal {$intent->status}."]);
+    }
+
+    public function cancelProvisionalCashSale(Request $request, FiscalDocumentIntent $intent, FiscalDocumentIntentService $service, ProvisionalCashSaleCancellation $cancellation): RedirectResponse
+    {
+        abort_unless($request->user()->is_super_admin, 403);
+        $validated = $request->validate([
+            'reason' => ['required', 'string', 'min:10', 'max:500'],
+            'portal_evidence' => ['required', 'string', 'min:10', 'max:500'],
+            'portal_verified_at' => ['required', 'date_format:Y-m-d\TH:i:sP'],
+            'portal_no_dte_confirmed' => ['accepted'],
+            'cash_refund_confirmed' => ['accepted'],
+            'physical_return_confirmed' => ['accepted'],
+        ]);
+        try {
+            $intent = $service->cancelProvisionalCashSale(
+                $intent, $request->user(), $validated['reason'], $validated['portal_evidence'],
+                Carbon::parse($validated['portal_verified_at']), $cancellation,
+            );
+        } catch (FelException $exception) {
+            return back()->withErrors(['reconciliation' => $exception->responsePayload() === null
+                ? $exception->getMessage() : 'La evidencia fiscal no permite el cierre administrativo.']);
+        } catch (\Throwable) {
+            return back()->withErrors(['reconciliation' => 'No se pudo completar el cierre. Verifica el estado y la caja antes de reintentar.']);
+        }
+
+        return $intent->status === FiscalDocumentIntent::CANCELLED_NO_DTE
+            ? back()->with('success', 'Se registró la anulación comercial. La revisión fiscal sigue abierta.')
+            : back()->with('warning', 'La intención está siendo procesada. Consulta su estado antes de reintentar.');
     }
 
     public function retryIntent(FiscalDocumentIntent $intent, FiscalDocumentIntentService $service): RedirectResponse
@@ -403,10 +467,15 @@ class FelIncidentController extends Controller
         }
 
         if (! ($result['found'] ?? false)) {
+            $confirmed = ($result['outcome'] ?? null) === DigifactReconciliationService::CONFIRMED_ABSENCE;
             $reconciliation->update([
-                'status' => 'not_found', 'attempts' => $reconciliation->attempts + 1,
-                'last_error' => null, 'response_snapshot' => $result, 'checked_at' => now(),
+                'status' => $confirmed ? 'not_found' : $reconciliation->status, 'attempts' => $reconciliation->attempts + 1,
+                'last_error' => $confirmed ? null : 'La consulta por referencia no fue concluyente.',
+                'response_snapshot' => $result, 'checked_at' => now(),
             ]);
+            if (! $confirmed) {
+                return back()->withErrors(['reconciliation' => 'Digifact no devolvió evidencia concluyente.']);
+            }
             return back()->with('success', 'Digifact no reporta un DTE para la referencia consultada.');
         }
 
@@ -431,8 +500,27 @@ class FelIncidentController extends Controller
             return back()->withErrors(['reconciliation' => 'DTE encontrado para una venta anulada; requiere resolución manual.']);
         }
 
-        DB::transaction(function () use ($reconciliation, $invoiceService, $result) {
+        $resolved = DB::transaction(function () use ($reconciliation, $invoiceService, $result) {
+            $reconciliation = FelReconciliationRequest::query()->lockForUpdate()->findOrFail($reconciliation->id);
+            if ($reconciliation->status === 'resolved') {
+                return true;
+            }
             $sale = $reconciliation->sale()->lockForUpdate()->firstOrFail();
+            $document = $sale->electronicDocument;
+            $knownUuid = $document?->uuid ?: $sale->fel_uuid;
+            if ($sale->business_id !== $reconciliation->business_id || $sale->status !== 'completed'
+                || ($knownUuid && strcasecmp((string) $knownUuid, (string) ($result['authNumber'] ?? '')) !== 0)
+                || ! DigifactReconciliationService::verifiesFrozenDocument(
+                    $result, $document?->request_payload ?? [], $reconciliation->internal_reference,
+                )) {
+                $reconciliation->update([
+                    'status' => 'manual_resolution_required', 'attempts' => $reconciliation->attempts + 1,
+                    'last_error' => 'No se pudo vincular el DTE a la evidencia fiscal congelada de esta venta.',
+                    'response_snapshot' => $result, 'checked_at' => now(),
+                ]);
+
+                return false;
+            }
             $document = $invoiceService->applyReconciledResponse($sale, $result['raw'], $reconciliation->issued_date);
             if ($sale->is_credit_sale) {
                 AccountsReceivable::createCharge($sale->refresh(), $reconciliation->created_by);
@@ -443,8 +531,11 @@ class FelIncidentController extends Controller
                 'resolved_sale_id' => $sale->id, 'resolved_electronic_document_id' => $document->id,
                 'resolved_at' => now(),
             ]);
+
+            return true;
         });
 
-        return back()->with('success', 'DTE legacy conciliado correctamente.');
+        return $resolved ? back()->with('success', 'DTE legacy conciliado correctamente.')
+            : back()->withErrors(['reconciliation' => 'El DTE legacy requiere revisión de la evidencia fiscal.']);
     }
 }

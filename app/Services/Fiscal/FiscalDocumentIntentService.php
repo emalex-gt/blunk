@@ -16,6 +16,7 @@ use App\Models\RouteFelCorrectionPlan;
 use App\Models\Sale;
 use App\Models\SaleItem;
 use App\Models\StockReservation;
+use App\Models\User;
 use App\Services\Credits\CreditReservationFiscalHoldService;
 use App\Services\Credits\CreditReservationCommercialInvoice;
 use App\Services\Credits\CreditReservationInvoiceAllocationService;
@@ -269,7 +270,7 @@ class FiscalDocumentIntentService
             } catch (FelException $exception) {
                 return $this->recordCertificationFailure($intent, $exception);
             } catch (\Throwable $exception) {
-                return $this->markUnknown($intent, 'certification_exception', $exception->getMessage());
+                return $this->markUnknown($intent, 'certification_exception', $exception->getMessage(), fromDispatch: true);
             }
 
             PosFelTrace::record($intent->business_id, $traceId, 'intent_certification_completed', [
@@ -285,7 +286,7 @@ class FiscalDocumentIntentService
                 'provider_response' => $certification['response_payload'],
                 'certification_dispatch_response' => $certification['response_payload'],
                 'fiscal_identity_context' => $this->certifiedIdentityContext($intent, $certification['identifiers'] ?? []),
-                'certified_at' => $certification['identifiers']['certification_date'] ?? now(),
+                'certified_at' => $certification['identifiers']['certification_date'] ?? null,
                 'last_reconciliation_error' => null,
             ]);
 
@@ -310,72 +311,248 @@ class FiscalDocumentIntentService
         });
     }
 
-    public function reconcile(FiscalDocumentIntent $intent): FiscalDocumentIntent
+    public function reconcile(FiscalDocumentIntent $intent, bool $dailyFallback = false, ?array $administrativeReview = null): FiscalDocumentIntent
     {
-        return $this->withProviderLock($intent, fn () => $this->reconcileLocked($intent->refresh()));
+        return $this->withProviderLock($intent, fn () => $this->reconcileLocked($intent->refresh(), $dailyFallback, $administrativeReview));
     }
 
-    private function reconcileLocked(FiscalDocumentIntent $intent): FiscalDocumentIntent
+    public function cancelProvisionalCashSale(
+        FiscalDocumentIntent $intent,
+        User $actor,
+        string $reason,
+        string $portalEvidence,
+        Carbon $portalVerifiedAt,
+        ProvisionalCashSaleCancellation $cancellation,
+    ): FiscalDocumentIntent {
+        abort_unless($actor->is_super_admin, 403);
+
+        return $this->withProviderLock($intent, function () use ($intent, $actor, $reason, $portalEvidence, $portalVerifiedAt, $cancellation) {
+            $intent->refresh();
+            if ($intent->status === FiscalDocumentIntent::CANCELLED_NO_DTE) {
+                if (data_get($intent->last_reconciliation_result, 'administrative_resolution.reason') !== $reason
+                    || data_get($intent->last_reconciliation_result, 'administrative_resolution.portal_evidence') !== $portalEvidence) {
+                    throw new FelException('La operación ya tiene un cierre administrativo registrado.');
+                }
+
+                return $intent;
+            }
+            if ($portalVerifiedAt->isFuture() || $portalVerifiedAt->lt(now()->subMinutes(15))) {
+                throw new FelException('Registra una verificación del portal de Digifact realizada en los últimos 15 minutos.');
+            }
+            $cancellation->assertEligibleIntent($intent);
+            $this->assertProviderIdentity($intent);
+            $reference = $intent->certification_dispatch['reference'] ?? $this->providerInternalReference($intent);
+            $issuedDate = $intent->certification_dispatch['issued_date'] ?? data_get($intent->fiscal_payload, 'Header.IssuedDateTime');
+            if (blank($reference) || ! is_string($issuedDate) || ! DigifactReconciliationService::fiscalTimestamp($issuedDate)) {
+                throw new FelException('Falta la referencia o fecha fiscal original.');
+            }
+
+            $primary = $this->reconciliationService->findByInternalReference($intent->business, $reference, $issuedDate);
+            $outcome = $primary['outcome'] ?? null;
+            $technical = $outcome === 'ambiguous'
+                && data_get($primary, 'raw.REQUEST_DATA.0.CodeError') === 'INT-002'
+                && preg_match('/\[5024\]/', (string) data_get($primary, 'raw.REQUEST_DATA.0.DescriptionGlobal')) === 1
+                && data_get($primary, 'raw.RESPONSE') === [];
+            if ($outcome !== DigifactReconciliationService::CONFIRMED_ABSENCE && ! $technical) {
+                throw new FelException('La consulta individual no es compatible con un cierre administrativo sin DTE.');
+            }
+            $daily = $this->reconciliationService->findInDailyReport($intent->business, $reference, $issuedDate);
+            $reported = $daily['daily']['reported_count'] ?? null;
+            if (($daily['outcome'] ?? null) !== 'daily_no_match' || ! is_string($reported)
+                || ! preg_match('/^(\d+) ITEMS$/iD', trim($reported), $counts)
+                || (int) $counts[1] !== $daily['daily']['document_count']) {
+                throw new FelException('El reporte diario no acredita cobertura suficiente o contiene la referencia.');
+            }
+
+            $evidence = [
+                'checked_at' => now()->toIso8601String(), 'reference' => $reference, 'issued_date' => $issuedDate,
+                'lookup' => $primary, 'daily' => $daily['daily'], 'portal_source' => 'portal_digifact',
+                'portal_evidence' => $portalEvidence, 'portal_verified_at' => $portalVerifiedAt->toIso8601String(),
+                'cash_refund_confirmed' => true, 'physical_return_confirmed' => true,
+            ];
+            DB::transaction(function () use ($intent, $actor, $reason, $evidence, $cancellation) {
+                $current = FiscalDocumentIntent::query()->lockForUpdate()->findOrFail($intent->id);
+                $cancellation->assertEligibleIntent($current);
+                $current->update([
+                    'last_reconciliation_at' => $evidence['checked_at'],
+                    'last_reconciliation_result' => [
+                        ...($current->last_reconciliation_result ?? []),
+                        'administrative_check' => $evidence + ['actor_id' => $actor->id, 'reason' => $reason],
+                    ],
+                ]);
+            });
+
+            return $cancellation->apply($intent, $actor, $reason, $evidence);
+        });
+    }
+
+    private function reconcileLocked(FiscalDocumentIntent $intent, bool $dailyFallback, ?array $administrativeReview): FiscalDocumentIntent
     {
+        $closed = $intent->status === FiscalDocumentIntent::CANCELLED_NO_DTE;
+        if ($closed && $administrativeReview === null) {
+            return $intent;
+        }
         if ($intent->status === FiscalDocumentIntent::PENDING && ! $intent->certification_send_ready) {
             $intent = $this->markUnknown($intent, 'legacy_dispatch_unverified', 'No existe constancia del envío de esta intención histórica.');
         }
-        if (! in_array($intent->status, [FiscalDocumentIntent::UNKNOWN, FiscalDocumentIntent::RETRYABLE], true)) {
+        if (! $closed && ! in_array($intent->status, [FiscalDocumentIntent::UNKNOWN, FiscalDocumentIntent::RETRYABLE], true)) {
             return $intent;
         }
 
         $reference = $intent->certification_dispatch['reference'] ?? $this->providerInternalReference($intent);
         $issuedDate = $intent->certification_dispatch['issued_date'] ?? data_get($intent->fiscal_payload, 'Header.IssuedDateTime');
         if (blank($reference) || ! is_string($issuedDate) || blank($issuedDate)) {
+            if ($closed) {
+                throw new FelException('Falta la evidencia original para verificar esta operación cerrada.');
+            }
             return $this->requireManualReview($intent, 'Falta la referencia o fecha de emisión original para consultar Digifact.');
         }
 
         try {
             $this->assertProviderIdentity($intent);
+        } catch (FelException $exception) {
+            if ($closed) {
+                throw $exception;
+            }
+            return $this->requireManualReview($intent, $exception->getMessage());
+        }
+
+        try {
             $result = $this->reconciliationService->findByInternalReference(
                 $intent->business,
                 $reference,
                 $issuedDate,
             );
-        } catch (\Throwable $exception) {
-            return $this->markUnknown($intent, 'reconciliation_unavailable', $exception->getMessage());
+        } catch (\Throwable) {
+            $result = ['outcome' => 'reconciliation_unavailable'];
         }
 
-        if (($result['found'] ?? false) === true) {
-            $expectedReceiver = data_get($intent->fiscal_payload, 'Buyer.TaxID');
-            $receivedReceiver = $result['receiverTaxID'] ?? null;
-            $expectedTotal = data_get($intent->fiscal_payload, 'Totals.GrandTotal.InvoiceTotal');
-            $receivedTotal = $result['totalAmount'] ?? null;
-            if (($expectedReceiver && $receivedReceiver
-                && DigifactNit::normalizeIssuerTaxId((string) $expectedReceiver) !== DigifactNit::normalizeIssuerTaxId((string) $receivedReceiver))
-                || ($receivedTotal !== null && is_numeric($expectedTotal)
-                    && (! preg_match('/^\d+(?:\.\d+)?$/D', (string) $receivedTotal) || bccomp((string) $expectedTotal, (string) $receivedTotal, 2) !== 0))) {
-                return $this->markUnknown($intent, 'reconciliation_identity_mismatch',
-                    'El receptor o importe del DTE recuperado difiere del envío original.');
+        $outcome = $result['outcome'] ?? 'invalid_document';
+        $outcome = $outcome === 'document_candidate'
+            ? DigifactReconciliationService::recoveredDocumentOutcome($result, $intent->fiscal_payload ?? [], $reference)
+            : $outcome;
+        $matches = $outcome === 'verified_document';
+        $requestedUuid = $administrativeReview['uuid'] ?? null;
+        if ($requestedUuid !== null && $matches && strcasecmp($result['authNumber'], $requestedUuid) !== 0) {
+            $matches = false;
+            $outcome = 'authorization_mismatch';
+        }
+        $primary = null;
+        if (! $matches && in_array($outcome, [
+            'ambiguous', 'incomplete_document', 'unavailable', 'reconciliation_unavailable', DigifactReconciliationService::CONFIRMED_ABSENCE,
+        ], true) && ($requestedUuid !== null || ($dailyFallback && $outcome !== DigifactReconciliationService::CONFIRMED_ABSENCE))) {
+            $primary = array_replace($result, ['outcome' => $outcome]);
+            try {
+                $result = $this->reconciliationService->findInDailyReport($intent->business, $reference, $issuedDate, $requestedUuid);
+            } catch (\Throwable) {
+                $result = ['outcome' => 'daily_unavailable'];
             }
+            $outcome = $result['outcome'] ?? 'invalid_document';
+            $outcome = $outcome === 'document_candidate'
+                ? DigifactReconciliationService::recoveredDocumentOutcome($result, $intent->fiscal_payload ?? [], $reference)
+                : $outcome;
+            if ($outcome === 'verified_document' && isset($primary['authNumber'])
+                && strcasecmp((string) $primary['authNumber'], $result['authNumber']) !== 0) {
+                $outcome = 'reconciliation_identity_mismatch';
+            }
+            $matches = $outcome === 'verified_document';
+        }
+        $audit = $administrativeReview === null ? [] : ['last_uuid_review' => $administrativeReview + ['at' => now()->toIso8601String()]];
+
+        if ($closed) {
+            return $this->recordClosedIntentReview($intent, $result, $primary, $matches, $audit);
+        }
+
+        if ($matches) {
             if ($this->hasAuthorizationUuidDiscrepancy($intent, (string) ($result['authNumber'] ?? ''))) {
                 return $this->markUnknown(
                     $intent,
                     'reconciliation_authorization_mismatch',
                     'Digifact devolvió una autorización distinta de la autorización fiscal local.',
-                    $result['raw'] ?? null,
+                    details: ['response' => $result, 'primary' => $primary, ...$audit],
                 );
             }
-
+            $identifiers = $this->invoiceService->extractCertificationIdentifiers($result['raw']);
+            $identifiers['xml_base64'] = $result['xml'] ?? null;
             $intent = $this->persistCertification($intent, [
                 'status' => FiscalDocumentIntent::CERTIFIED,
-                'provider_response' => $result['raw'],
-                'fiscal_identity_context' => $this->certifiedIdentityContext($intent, $this->invoiceService->extractCertificationIdentifiers($result['raw'])),
-                'certified_at' => now(),
+                'provider_response' => DigifactReconciliationService::withoutFiscalXml($result['raw']),
+                'fiscal_identity_context' => $this->certifiedIdentityContext($intent, $identifiers),
+                'certified_at' => $result['certificationTimeStamp'] ?? null,
                 'last_reconciliation_at' => now(),
-                'last_reconciliation_result' => ['outcome' => 'found', 'response' => $result],
+                'last_reconciliation_result' => [
+                    ...($intent->last_reconciliation_result ?? []),
+                    'outcome' => 'found', 'response' => $result, 'primary' => $primary,
+                    ...$audit,
+                ],
                 'last_reconciliation_error' => null,
-            ]);
+            ], $result['authNumber']);
 
             return $this->finalizeSafely($intent);
         }
 
-        return $this->recordValidNegative($intent, $result);
+        if ($outcome === DigifactReconciliationService::CONFIRMED_ABSENCE) {
+            return $this->recordValidNegative($intent, $result);
+        }
+
+        return $this->markUnknown(
+            $intent,
+            $outcome,
+            'La consulta no aportó evidencia suficiente para conciliar el DTE. Requiere revisión fiscal.',
+            details: ['response' => $result, 'primary' => $primary, ...$audit,
+                ...($outcome === 'reconciliation_identity_mismatch' ? ['identity_conflict' => $result] : [])],
+        );
+    }
+
+    private function recordClosedIntentReview(FiscalDocumentIntent $intent, array $result, ?array $primary, bool $matches, array $audit): FiscalDocumentIntent
+    {
+        return DB::transaction(function () use ($intent, $result, $primary, $matches, $audit) {
+            $current = FiscalDocumentIntent::query()->lockForUpdate()->findOrFail($intent->id);
+            if ($current->status !== FiscalDocumentIntent::CANCELLED_NO_DTE) {
+                return $current;
+            }
+            if ($matches) {
+                FelIncident::query()->firstOrCreate([
+                    'business_id' => $current->business_id,
+                    'sale_id' => $current->finalized_sale_id,
+                    'internal_reference' => $current->internal_reference,
+                    'type' => 'certification_found_after_internal_cancellation',
+                ], [
+                    'severity' => 'critical',
+                    'status' => 'open',
+                    'message' => 'Se encontró un DTE para una operación cerrada administrativamente. Requiere revisión fiscal.',
+                    'metadata' => ['intent_id' => $current->id],
+                    'created_by' => $audit['last_uuid_review']['actor_id'],
+                ]);
+            }
+            $current->update([
+                'last_reconciliation_at' => now(),
+                'last_reconciliation_result' => [
+                    ...($current->last_reconciliation_result ?? []), ...$audit,
+                    'closed_intent_review' => ['matched' => $matches, 'response' => $result, 'primary' => $primary],
+                ],
+            ]);
+
+            return $current;
+        });
+    }
+
+    private function authorizationBelongsToAnotherSale(FiscalDocumentIntent $intent, string $authorization): bool
+    {
+        if (Sale::query()->where('business_id', $intent->business_id)
+            ->whereRaw('upper(CAST(fel_uuid AS text)) = ?', [strtoupper($authorization)])
+            ->when($intent->finalized_sale_id, fn ($query, $saleId) => $query->whereKeyNot($saleId))->exists()) {
+            return true;
+        }
+
+        return ElectronicDocument::query()
+            ->where('business_id', $intent->business_id)
+            ->where('provider', $intent->provider)
+            ->where('environment', $intent->environment)
+            ->whereRaw('upper(CAST(uuid AS text)) = ?', [strtoupper($authorization)])
+            ->when($intent->finalized_sale_id, fn ($query, $saleId) => $query
+                ->where(fn ($other) => $other->where('sale_id', '!=', $saleId)->orWhereNull('sale_id')))
+            ->exists();
     }
 
     /** Older clients can still request reconciliation from the former retry URL. */
@@ -396,11 +573,26 @@ class FiscalDocumentIntentService
         return $context;
     }
 
-    private function persistCertification(FiscalDocumentIntent $intent, array $evidence): FiscalDocumentIntent
+    private function persistCertification(FiscalDocumentIntent $intent, array $evidence, ?string $recoveredUuid = null): FiscalDocumentIntent
     {
-        return DB::transaction(function () use ($intent, $evidence) {
+        return DB::transaction(function () use ($intent, $evidence, $recoveredUuid) {
+            if ($recoveredUuid !== null) {
+                $key = implode(':', ['fel-recovered-uuid', $intent->business_id, $intent->environment, strtoupper($recoveredUuid)]);
+                DB::select('SELECT pg_advisory_xact_lock(hashtextextended(?, 0))', [$key]);
+            }
             $current = FiscalDocumentIntent::query()->lockForUpdate()->findOrFail($intent->id);
             if (in_array($current->status, [FiscalDocumentIntent::UNKNOWN, FiscalDocumentIntent::RETRYABLE], true)) {
+                if ($recoveredUuid !== null && ($this->authorizationBelongsToAnotherSale($current, $recoveredUuid)
+                    || FiscalDocumentIntent::query()->where('business_id', $current->business_id)
+                        ->where('environment', $current->environment)->where('provider', $current->provider)
+                        ->whereKeyNot($current->id)->whereIn('status', [FiscalDocumentIntent::CERTIFIED, FiscalDocumentIntent::FINALIZED])
+                        ->whereRaw("upper(last_reconciliation_result->'response'->>'authNumber') = ?", [strtoupper($recoveredUuid)])->exists())) {
+                    $details = $evidence['last_reconciliation_result'] ?? [];
+                    unset($details['outcome']);
+
+                    return $this->markUnknown($current, 'reconciliation_authorization_already_linked',
+                        'La autorización ya está vinculada a otra operación.', details: $details);
+                }
                 $current->update($evidence);
             }
 
@@ -457,7 +649,7 @@ class FiscalDocumentIntentService
                 $sale->load('items');
             }
 
-            if ($sale->status !== 'completed' && ! $allowCommercialFinalization) {
+            if ($sale->status === 'cancelled' || ($sale->status !== 'completed' && ! $allowCommercialFinalization)) {
                 return $this->blockLateCommercialFinalization($intent, 'sale_not_commercially_completed', $sale);
             }
 
@@ -623,7 +815,7 @@ class FiscalDocumentIntentService
             return $this->blockLateCommercialFinalization($intent, 'route_pre_sale_not_linked_to_completed_sale', $sale);
         }
 
-        $ids = $this->invoiceService->extractCertificationIdentifiers($intent->provider_response ?? []);
+        $ids = $this->invoiceService->extractCertificationIdentifiers($intent->certificationResponseForFinalization());
         $providerUuid = trim((string) ($ids['uuid'] ?? ''));
         $existingUuid = trim((string) ($sale->electronicDocument?->uuid ?: $sale->fel_uuid));
         if ($providerUuid === '' || ($existingUuid !== '' && ! $this->authorizationUuidsMatch($existingUuid, $providerUuid))) {
@@ -679,7 +871,10 @@ class FiscalDocumentIntentService
     private function finalizeExistingSaleCertification(FiscalDocumentIntent $intent): FiscalDocumentIntent
     {
         $sale = $intent->finalizedSale()->lockForUpdate()->firstOrFail();
-        $ids = $this->invoiceService->extractCertificationIdentifiers($intent->provider_response ?? []);
+        if ($sale->status !== 'completed' || (int) $sale->business_id !== (int) $intent->business_id) {
+            return $this->blockLateCommercialFinalization($intent, 'sale_not_commercially_completed', $sale);
+        }
+        $ids = $this->invoiceService->extractCertificationIdentifiers($intent->certificationResponseForFinalization());
         $document = $sale->electronicDocument ?: new ElectronicDocument([
             'business_id' => $sale->business_id,
             'sale_id' => $sale->id,
@@ -698,7 +893,10 @@ class FiscalDocumentIntentService
             'issued_at' => $this->frozenIssuedAt($intent),
             'request_payload' => $document->request_payload ?? $intent->fiscal_payload,
             'fiscal_identity' => $document->fiscal_identity ?? FelPrintIdentity::forIntent($intent, $ids, $document),
-            'xml_base64' => $document->xml_base64 ?? ($intent->fiscal_identity_context['review_xml_base64'] ?? null),
+            'xml_base64' => $intent->xmlForFinalization(
+                $document->xml_base64,
+                $ids['xml_base64'] ?? $intent->fiscal_identity_context['review_xml_base64'] ?? null,
+            ),
             'response_payload' => $intent->provider_response,
             'error_message' => null,
         ])->save();
@@ -1509,7 +1707,7 @@ class FiscalDocumentIntentService
 
     private function attachCertificationToSale(FiscalDocumentIntent $intent, Sale $sale): void
     {
-        $ids = $this->invoiceService->extractCertificationIdentifiers($intent->provider_response ?? []);
+        $ids = $this->invoiceService->extractCertificationIdentifiers($intent->certificationResponseForFinalization());
         $document = ElectronicDocument::query()
             ->where('business_id', $sale->business_id)
             ->where('sale_id', $sale->id)
@@ -1533,7 +1731,10 @@ class FiscalDocumentIntentService
             'issued_at' => $this->frozenIssuedAt($intent),
             'request_payload' => $document->request_payload ?? $intent->fiscal_payload,
             'fiscal_identity' => $document->fiscal_identity ?? FelPrintIdentity::forIntent($intent, $ids, $document),
-            'xml_base64' => $document->xml_base64 ?? ($intent->fiscal_identity_context['review_xml_base64'] ?? null),
+            'xml_base64' => $intent->xmlForFinalization(
+                $document->xml_base64,
+                $intent->fiscal_identity_context['review_xml_base64'] ?? null,
+            ),
             'response_payload' => $intent->provider_response,
             'error_message' => null,
         ])->save();
@@ -1752,18 +1953,35 @@ class FiscalDocumentIntentService
         return $intent->refresh();
     }
 
-    private function markUnknown(FiscalDocumentIntent $intent, string $reason, ?string $error, ?array $snapshot = null, bool $fromDispatch = false): FiscalDocumentIntent
+    private function markUnknown(FiscalDocumentIntent $intent, string $reason, ?string $error, ?array $snapshot = null, bool $fromDispatch = false, array $details = []): FiscalDocumentIntent
     {
-        return DB::transaction(function () use ($intent, $reason, $error, $snapshot, $fromDispatch) {
+        return DB::transaction(function () use ($intent, $reason, $error, $snapshot, $fromDispatch, $details) {
             $intent = FiscalDocumentIntent::query()->lockForUpdate()->findOrFail($intent->id);
-            if (in_array($intent->status, [FiscalDocumentIntent::CERTIFIED, FiscalDocumentIntent::FINALIZED, FiscalDocumentIntent::REJECTED], true)) {
+            if (! in_array($intent->status, [FiscalDocumentIntent::PENDING, FiscalDocumentIntent::UNKNOWN, FiscalDocumentIntent::RETRYABLE], true)) {
                 return $intent;
+            }
+            $previous = $intent->last_reconciliation_result ?? [];
+            $technical = ! $fromDispatch && in_array($reason, ['unavailable', 'reconciliation_unavailable', 'daily_unavailable', 'ambiguous'], true);
+            $failures = $technical ? min(6, (int) ($previous['consecutive_technical_failures'] ?? 0) + 1) : 0;
+            $next = $this->nextReconciliationAt($intent, $intent->negative_reconciliation_count);
+            if ($technical && $next !== null) {
+                $next = $next->max(now()->addMinutes(min(120, 5 * (2 ** ($failures - 1)))));
             }
             $intent->update([
                 'status' => FiscalDocumentIntent::UNKNOWN,
-                'next_reconciliation_at' => $this->nextReconciliationAt($intent, $intent->negative_reconciliation_count),
+                'next_reconciliation_at' => $next,
                 'last_reconciliation_error' => $error,
-                'last_reconciliation_result' => ['outcome' => $reason, 'at' => now()->toIso8601String()],
+                'last_reconciliation_result' => [
+                    ...$previous,
+                    'outcome' => $reason, 'at' => now()->toIso8601String(),
+                    'consecutive_technical_failures' => $failures,
+                    ...($fromDispatch ? ['initial_dispatch_failure' => [
+                        'reason' => $reason,
+                        'transport' => $error && preg_match('/timed?\s*out|timeout|tiempo de espera/i', $error) ? 'timeout' : 'unconfirmed',
+                        'at' => now()->toIso8601String(),
+                    ]] : $details),
+                ],
+                ...($fromDispatch ? [] : ['last_reconciliation_at' => now()]),
                 'provider_response' => $snapshot ?: $intent->provider_response,
                 ...($fromDispatch && $snapshot && $intent->certification_dispatched_at ? ['certification_dispatch_response' => $snapshot] : []),
             ]);
@@ -1815,14 +2033,24 @@ class FiscalDocumentIntentService
             if (! in_array($intent->status, [FiscalDocumentIntent::UNKNOWN, FiscalDocumentIntent::RETRYABLE], true)) {
                 return $intent;
             }
-            $count = min(3, $intent->negative_reconciliation_count + 1);
+            $previous = $intent->last_reconciliation_result ?? [];
+            $lastNegative = isset($previous['last_valid_negative_at'])
+                ? Carbon::parse($previous['last_valid_negative_at']) : null;
+            $independent = ! $lastNegative || $lastNegative->lte(now()->subMinutes(5));
+            $count = min(3, $intent->negative_reconciliation_count + (int) $independent);
             $next = $this->nextReconciliationAt($intent, $count);
             $intent->update([
                 'status' => FiscalDocumentIntent::UNKNOWN,
                 'negative_reconciliation_count' => $count,
                 'last_reconciliation_at' => now(),
                 'next_reconciliation_at' => $next,
-                'last_reconciliation_result' => ['outcome' => $count >= 3 ? 'manual_review_required' : 'not_found', 'response' => $result],
+                'last_reconciliation_result' => [
+                    ...$previous,
+                    'outcome' => $count >= 3 ? 'manual_review_required' : ($independent ? 'not_found' : 'negative_interval_not_met'),
+                    'response' => $result,
+                    'consecutive_technical_failures' => 0,
+                    'last_valid_negative_at' => $independent ? now()->toIso8601String() : $previous['last_valid_negative_at'],
+                ],
                 'last_reconciliation_error' => $count >= 3 ? 'La ausencia por referencia no autoriza reenviar. Se requiere revisión fiscal.' : null,
             ]);
 
@@ -1846,7 +2074,7 @@ class FiscalDocumentIntentService
             'status' => FiscalDocumentIntent::UNKNOWN,
             'certification_send_ready' => false,
             'next_reconciliation_at' => null,
-            'last_reconciliation_result' => ['outcome' => 'manual_review_required'],
+            'last_reconciliation_result' => [...($intent->last_reconciliation_result ?? []), 'outcome' => 'manual_review_required'],
             'last_reconciliation_error' => $reason,
         ]);
 

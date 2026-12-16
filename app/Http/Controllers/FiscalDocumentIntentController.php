@@ -38,6 +38,7 @@ class FiscalDocumentIntentController extends Controller
         $sale = $intent->finalizedSale()->first();
         abort_unless(
             $intent->provisional_accepted_at
+            && $intent->status !== FiscalDocumentIntent::CANCELLED_NO_DTE
             && $sale
             && $sale->status === 'completed',
             404,

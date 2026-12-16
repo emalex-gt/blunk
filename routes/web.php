@@ -120,6 +120,7 @@ Route::middleware(['auth', 'super.admin'])
         Route::post('/fel-incidents/cancellations/{cancellation}/restore-incident', [SuperAdminFelIncidentController::class, 'restoreCancellationIncident'])->name('fel-incidents.cancellations.restore-incident');
         Route::post('/fel-incidents/cancellations/{cancellation}/finalize', [SuperAdminFelIncidentController::class, 'finalizeCancellation'])->name('fel-incidents.cancellations.finalize');
         Route::post('/fel-incidents/intents/{intent}/reconcile', [SuperAdminFelIncidentController::class, 'reconcileIntent'])->name('fel-incidents.intents.reconcile');
+        Route::post('/fel-incidents/intents/{intent}/cancel-provisional-cash', [SuperAdminFelIncidentController::class, 'cancelProvisionalCashSale'])->name('fel-incidents.intents.cancel-provisional-cash');
         Route::post('/fel-incidents/intents/{intent}/retry', [SuperAdminFelIncidentController::class, 'retryIntent'])->name('fel-incidents.intents.retry');
         Route::post('/fel-incidents/intents/{intent}/finalize', [SuperAdminFelIncidentController::class, 'finalizeIntent'])->name('fel-incidents.intents.finalize');
         Route::post('/fel-incidents/reconciliations/{reconciliation}/check', [SuperAdminFelIncidentController::class, 'reconcileLegacy'])->name('fel-incidents.reconciliations.check');

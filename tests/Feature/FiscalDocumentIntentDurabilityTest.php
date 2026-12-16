@@ -39,6 +39,7 @@ use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
 use Mockery;
+use Tests\Support\DigifactRecoveryEvidence;
 use Tests\TestCase;
 
 class FiscalDocumentIntentDurabilityTest extends TestCase
@@ -295,19 +296,28 @@ class FiscalDocumentIntentDurabilityTest extends TestCase
     {
         [$business, $user, , $branch] = $this->context();
         [$intent, $sale] = $this->convertedRouteCertificationFixture($business, $user, $branch, status: FiscalDocumentIntent::PENDING, sendReady: true);
-        $payload = $intent->fiscal_payload + ['Seller' => ['TaxID' => '5888492', 'Name' => 'Emisor antes del cambio']];
+        $payload = $intent->fiscal_payload;
+        $payload['Seller']['Name'] = 'Emisor antes del cambio';
         $intent->update(['fiscal_payload' => $payload]);
         $uuid = '00000000-0000-4000-8000-000000000042';
         $xml = base64_encode('<GTDocumento><DTE><DatosDTE><DatosEmision><DatosGenerales Tipo="FACT"/>'
             .'<Emisor NITEmisor="1234567"/><Receptor IDReceptor="CF"/><Totales><GranTotal>100.00</GranTotal></Totales>'
             .'</DatosEmision><Certificacion><NumeroAutorizacion>'.$uuid.'</NumeroAutorizacion></Certificacion></DatosDTE></DTE></GTDocumento>');
+        $verifiedXml = base64_encode(str_replace(
+            ['NITEmisor="1234567"', '<DatosGenerales Tipo="FACT"/>'],
+            ['NITEmisor="5888492"', '<DatosGenerales Tipo="FACT" CodigoMoneda="GTQ" FechaHoraEmision="2026-10-30T15:33:25-06:00"/>'],
+            base64_decode($xml),
+        ));
         $invoice = Mockery::mock(DigifactInvoiceService::class)->makePartial();
         $invoice->shouldReceive('certifyIntent')->once()->andReturn(['response_payload' => ['GUID' => $uuid], 'identifiers' => ['uuid' => $uuid, 'xml_base64' => $xml]]);
         $reconciliation = Mockery::mock(DigifactReconciliationService::class);
-        $reconciliation->shouldReceive('findByInternalReference')->once()
+        $reconciliation->shouldReceive('findByInternalReference')->twice()
             ->withArgs(fn (Business $scope, string $reference, string $date) => $scope->is($business)
                 && $reference === $intent->internal_reference && $date === '2026-10-30T15:33:25-06:00')
-            ->andReturn(['found' => true, 'authNumber' => $uuid, 'raw' => ['GUID' => $uuid, 'ResponseData1' => $xml]]);
+            ->andReturn(
+                DigifactRecoveryEvidence::candidate($payload, $intent->internal_reference, ['GUID' => $uuid, 'ResponseData1' => $xml], $xml),
+                DigifactRecoveryEvidence::candidate($payload, $intent->internal_reference, ['GUID' => $uuid, 'ResponseData1' => $verifiedXml], $verifiedXml),
+            );
         $service = new FiscalDocumentIntentService($invoice, $reconciliation);
 
         DB::statement("ALTER TABLE fiscal_document_intents ADD CONSTRAINT test_no_certification_write CHECK (status <> 'certified') NOT VALID");
@@ -327,6 +337,12 @@ class FiscalDocumentIntentDurabilityTest extends TestCase
         $this->app->instance(FiscalDocumentIntentService::class, $service);
         $this->travel(6)->minutes();
         $this->artisan('fel:reconcile-unknown-intents')->assertExitCode(0);
+        $this->assertSame(FiscalDocumentIntent::UNKNOWN, $intent->fresh()->status);
+        $this->assertSame('reconciliation_identity_mismatch', $intent->fresh()->last_reconciliation_result['outcome']);
+        $this->assertSame(0, $intent->fresh()->negative_reconciliation_count);
+        $this->assertDatabaseCount('electronic_documents', 0);
+        $this->travel(6)->minutes();
+        $this->artisan('fel:reconcile-unknown-intents')->assertExitCode(0);
         $this->assertSame(FiscalDocumentIntent::FINALIZED, $intent->fresh()->status);
         $this->assertSame(FiscalDocumentIntent::FINALIZED, $service->reconcile($intent)->status);
         $this->assertSame($original, $intent->fresh()->certification_dispatch);
@@ -341,15 +357,62 @@ class FiscalDocumentIntentDurabilityTest extends TestCase
         $this->assertSame($normalize($payload), $normalize($intent->fresh()->fiscal_payload));
         $this->assertSame('Emisor antes del cambio', $sale->fresh()->electronicDocument->fiscal_identity['issuer_name']);
         $document = $sale->fresh()->electronicDocument;
-        $this->assertSame('conflict', $document->fiscal_identity['xml_status']);
-        $this->assertSame(['nit'], $document->fiscal_identity['conflicts']);
-        $this->assertSame($xml, $document->xml_base64);
+        $this->assertSame([], $document->fiscal_identity['conflicts']);
+        $this->assertSame($verifiedXml, $document->xml_base64);
+        $this->assertSame($xml, $intent->fresh()->last_reconciliation_result['identity_conflict']['xml']);
         $this->assertArrayNotHasKey('xml_base64', $document->toArray());
+        $this->assertArrayNotHasKey('ResponseData1', $document->response_payload);
+        $this->assertArrayNotHasKey('ResponseData1', $sale->fresh()->fel_raw_response);
         $this->assertSame(FiscalDocumentIntent::FINALIZED, $service->certify($intent)->status);
         $this->assertDatabaseCount('electronic_documents', 1);
         $this->assertDatabaseCount('sales', 1);
         $this->assertDatabaseCount('stock_movements', 0);
         $this->assertDatabaseCount('cash_movements', 0);
+    }
+
+    public function test_independent_provider_lock_serializes_reconciliation_retry_and_terminal_intents_stay_closed(): void
+    {
+        [$business, $user, $product, $branch] = $this->context();
+        $session = CashRegisterSession::query()->where('business_id', $business->id)->sole();
+        $intent = $this->unresolvedSaleIntent($business, $branch, $user, $product, $session);
+        $observer = $this->independentObserverConnection();
+        $key = 'fel-certification:'.$intent->id;
+        $observer->select('SELECT pg_advisory_lock(hashtextextended(?, 0))', [$key]);
+        $service = app(FiscalDocumentIntentService::class);
+        Http::fake();
+
+        try {
+            $this->assertNotSame(DB::connection()->getPdo(), $observer->getPdo());
+            $this->assertSame(FiscalDocumentIntent::UNKNOWN, $service->reconcile($intent)->status);
+            $this->assertSame(FiscalDocumentIntent::UNKNOWN, $service->retry($intent)->status);
+            $actor = User::factory()->create(['role' => 'super_admin', 'is_super_admin' => true]);
+            $this->assertSame(FiscalDocumentIntent::UNKNOWN, $service->cancelProvisionalCashSale(
+                $intent, $actor, 'Cierre concurrente de prueba', 'Evidencia sintética del portal', now(),
+                app(\App\Services\Fiscal\ProvisionalCashSaleCancellation::class),
+            )->status);
+            $this->assertSame(0, $intent->fresh()->negative_reconciliation_count);
+            $this->assertNull($intent->fresh()->last_reconciliation_at);
+        } finally {
+            $observer->select('SELECT pg_advisory_unlock(hashtextextended(?, 0))', [$key]);
+        }
+
+        $intent->update([
+            'status' => FiscalDocumentIntent::CANCELLED_NO_DTE,
+            'next_reconciliation_at' => null,
+            'last_reconciliation_result' => ['administrative_resolution' => ['source' => 'historical_fixture']],
+        ]);
+        $this->artisan('fel:reconcile-unknown-intents')->assertExitCode(0);
+        $this->assertSame(FiscalDocumentIntent::CANCELLED_NO_DTE, $service->certify($intent)->status);
+        $this->assertSame(FiscalDocumentIntent::CANCELLED_NO_DTE, $service->retry($intent)->status);
+        $this->assertSame(['source' => 'historical_fixture'], $intent->fresh()->last_reconciliation_result['administrative_resolution']);
+        Http::assertNothingSent();
+
+        try {
+            $observer->table('fiscal_document_intents')->where('id', $intent->id)->update(['status' => FiscalDocumentIntent::UNKNOWN]);
+            $this->fail('A closed fiscal intent must remain closed.');
+        } catch (QueryException $error) {
+            $this->assertSame('23514', $error->errorInfo[0]);
+        }
     }
 
     public function test_repeated_negative_reference_lookups_never_authorize_emission(): void
@@ -359,12 +422,13 @@ class FiscalDocumentIntentDurabilityTest extends TestCase
         $invoice = Mockery::mock(DigifactInvoiceService::class);
         $invoice->shouldNotReceive('certifyIntent');
         $reconciliation = Mockery::mock(DigifactReconciliationService::class);
-        $reconciliation->shouldReceive('findByInternalReference')->times(4)->andReturn(['found' => false, 'raw' => []]);
+        $reconciliation->shouldReceive('findByInternalReference')->times(4)->andReturn(['found' => false, 'outcome' => DigifactReconciliationService::CONFIRMED_ABSENCE, 'raw' => []]);
         $service = new FiscalDocumentIntentService($invoice, $reconciliation);
         foreach (range(1, 4) as $round) {
             $current = $service->retry($intent);
             $this->assertSame(FiscalDocumentIntent::UNKNOWN, $current->status);
             $this->assertSame(min($round, 3), $current->negative_reconciliation_count);
+            $this->travel(5)->minutes();
         }
         $this->assertSame('manual_review_required', $current->last_reconciliation_result['outcome']);
         $this->assertNull($current->next_reconciliation_at);
@@ -489,13 +553,10 @@ class FiscalDocumentIntentDurabilityTest extends TestCase
         $session = CashRegisterSession::query()->where('business_id', $business->id)->sole();
         $intent = $this->unresolvedSaleIntent($business, $branch, $user, $product, $session);
 
-        $raw = ['UUID' => 'LATE-CERTIFIED-'.uniqid()];
+        $raw = ['UUID' => DigifactRecoveryEvidence::UUID];
 
         $reconciliation = Mockery::mock(DigifactReconciliationService::class);
-        $reconciliation->shouldReceive('findByInternalReference')->once()->andReturn([
-            'found' => true,
-            'raw' => $raw,
-        ]);
+        $reconciliation->shouldReceive('findByInternalReference')->once()->andReturn(DigifactRecoveryEvidence::candidate($intent->fiscal_payload, $intent->internal_reference, $raw));
 
         $invoice = Mockery::mock(DigifactInvoiceService::class);
         $invoice->shouldNotReceive('certifyIntent');
@@ -557,13 +618,10 @@ class FiscalDocumentIntentDurabilityTest extends TestCase
         $session = CashRegisterSession::query()->where('business_id', $business->id)->sole();
         $intent = $this->unresolvedSaleIntent($business, $branch, $user, $product, $session, 'route_pre_sale_invoice');
 
-        $raw = ['UUID' => 'ROUTE-LATE-CERTIFIED-'.uniqid()];
+        $raw = ['UUID' => DigifactRecoveryEvidence::UUID];
 
         $reconciliation = Mockery::mock(DigifactReconciliationService::class);
-        $reconciliation->shouldReceive('findByInternalReference')->once()->andReturn([
-            'found' => true,
-            'raw' => $raw,
-        ]);
+        $reconciliation->shouldReceive('findByInternalReference')->once()->andReturn(DigifactRecoveryEvidence::candidate($intent->fiscal_payload, $intent->internal_reference, $raw));
 
         $invoice = Mockery::mock(DigifactInvoiceService::class);
         $invoice->shouldNotReceive('certifyIntent');
@@ -852,7 +910,7 @@ class FiscalDocumentIntentDurabilityTest extends TestCase
             'status' => $status,
             'certification_send_ready' => $sendReady,
             'operation_payload' => ['route_pre_sale' => ['pre_sale_id' => $preSale->id]],
-            'fiscal_payload' => ['Header' => ['DocType' => 'FACT', 'IssuedDateTime' => '2026-10-30T15:33:25-06:00']],
+            'fiscal_payload' => DigifactRecoveryEvidence::payload(),
             'provider_response' => $status === FiscalDocumentIntent::CERTIFIED ? ['UUID' => '00000000-0000-4000-8000-000000000042'] : null,
             'certified_at' => $status === FiscalDocumentIntent::CERTIFIED ? now() : null,
         ]);
@@ -1059,7 +1117,7 @@ class FiscalDocumentIntentDurabilityTest extends TestCase
             'idempotency_key' => 'late-finalization-'.uniqid(),
             'status' => FiscalDocumentIntent::UNKNOWN,
             'operation_payload' => $this->operationPayload($business, $branch, $user, $product, $session),
-            'fiscal_payload' => ['Header' => ['DocType' => 'FACT', 'IssuedDateTime' => '2026-10-30T15:33:25-06:00']],
+            'fiscal_payload' => DigifactRecoveryEvidence::payload(),
         ]);
 
         StockReservation::query()->create([
