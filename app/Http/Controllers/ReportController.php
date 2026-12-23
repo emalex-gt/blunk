@@ -1444,7 +1444,10 @@ class ReportController extends Controller
 
     public function confirmations(Request $request): Response
     {
-        $business = Business::query()->findOrFail(currentBusinessId());
+        $business = Business::query()->with('tenantSetting')->findOrFail(currentBusinessId());
+        abort_unless(app(PaymentConfirmationService::class)->reportAvailable(
+            $request->user(), $business->id, $business->country, $business->tenantSetting, enabled_modules($business->id),
+        ), 403, 'Las confirmaciones administrativas no están habilitadas.');
         $range = ReportDateRange::forReport($request, $business);
         [$records, $filters, $branches, $summary] = app(PaymentConfirmationReport::class)->query($request, $range);
         $zone = tenantTimezone($business);

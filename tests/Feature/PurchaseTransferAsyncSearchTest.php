@@ -66,6 +66,19 @@ class PurchaseTransferAsyncSearchTest extends TestCase
                 ->where('products', []));
     }
 
+    public function test_disabled_branch_operation_rejects_new_transfers_and_keeps_history(): void
+    {
+        [$business, $owner] = $this->tenant('owner', ['branches', 'inventory']);
+        $business->tenantSetting()->firstOrFail()->update(['use_branches' => false]);
+
+        $this->actingAs($owner)->get(route('inventory.transfers.index'))->assertOk()
+            ->assertInertia(fn (Assert $page) => $page->where('can_create', false)->where('branches_enabled', false));
+        $this->get(route('inventory.transfers.create'))->assertForbidden();
+        $this->getJson(route('inventory.transfers.products.search'))->assertForbidden();
+        $this->postJson(route('inventory.transfers.store'))->assertForbidden();
+        $this->postJson(route('operation-drafts.store'), ['type' => 'transfer', 'payload' => ['items' => []]])->assertForbidden();
+    }
+
     public function test_transfer_cancellation_permission_is_backfilled_for_existing_system_roles(): void
     {
         $permission = Permission::query()->where('key', Permissions::INVENTORY_TRANSFERS_CANCEL)->firstOrFail();

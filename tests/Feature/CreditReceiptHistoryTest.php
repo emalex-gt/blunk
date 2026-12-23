@@ -34,6 +34,26 @@ class CreditReceiptHistoryTest extends TestCase
         Permissions::syncDefaults();
     }
 
+    public function test_disabled_reservations_preserve_history_and_reprinting_for_the_owning_tenant(): void
+    {
+        [$business, $user, $branch] = $this->tenant();
+        $customer = $this->customer($business, 'Cliente reserva', '57289085');
+        $receipt = $this->receipt($customer, $branch, 1, 'invoiced');
+        $this->line($receipt, 'invoiced', '0');
+        $business->tenantSetting()->firstOrFail()->update(['enable_credit_reservations' => false]);
+
+        $this->actingAs($user)->get(route('credits.customers.show', ['customer' => $customer, 'status' => 'all']))
+            ->assertOk()->assertInertia(fn (Assert $page) => $page->where('features.enable_credit_reservations', false)
+                ->where('receipts.data.0.id', $receipt->id));
+        $this->get(route('credits.receipts.show', $receipt))->assertOk();
+        $this->get(route('credits.receipts.print', $receipt))->assertOk()->assertSee('Producto crédito');
+        $this->postJson(route('credits.receipts.store'))->assertUnprocessable()->assertJsonValidationErrors('document_type');
+
+        [, $foreignUser] = $this->tenant();
+        $this->actingAs($foreignUser)->get(route('credits.receipts.show', $receipt))->assertForbidden();
+        $this->get(route('credits.receipts.print', $receipt))->assertForbidden();
+    }
+
     public function test_index_finds_historical_only_customers_without_changing_the_default_pending_view(): void
     {
         [$business, $owner, $branch] = $this->tenant();

@@ -15,6 +15,7 @@ use App\Models\User;
 use App\Support\AccountsReceivable;
 use App\Support\BranchInventory;
 use App\Support\CheckoutPaymentMethods;
+use App\Support\Credits;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Support\Collection;
 use Illuminate\Http\Request;
@@ -101,27 +102,45 @@ class PaymentConfirmationService
 
     public function availableForMenu(User $user, int $businessId, string $country, ?TenantSetting $settings, array $modules): bool
     {
+        $branchesEnabled = in_array('branches', $modules, true) && $settings?->use_branches;
+        $branches = $this->branchesFor($user, $businessId, $branchesEnabled);
+        if ($branchesEnabled && $branches->isEmpty()) {
+            return false;
+        }
+
+        return $this->administrativeEnabled($businessId, $country, $settings, $modules)
+            || ($settings?->defer_customer_check_payments && Credits::collectionsAvailable($businessId)
+                && in_array('check', array_column(self::methods($country, 'customer_payment'), 'id'), true))
+            || $this->scopedRecords($businessId, $branches)->exists();
+    }
+
+    public function reportAvailable(User $user, int $businessId, string $country, ?TenantSetting $settings, array $modules): bool
+    {
+        return in_array('reports', $modules, true)
+            && $this->administrativeEnabled($businessId, $country, $settings, $modules)
+            && (! (in_array('branches', $modules, true) && $settings?->use_branches)
+                || $this->branchesFor($user, $businessId, true)->isNotEmpty());
+    }
+
+    private function administrativeEnabled(int $businessId, string $country, ?TenantSetting $settings, array $modules): bool
+    {
+        if (! $settings?->payment_confirmations_enabled) {
+            return false;
+        }
+
         $operations = [
             'sale' => in_array('pos', $modules, true),
             'purchase' => in_array('purchases', $modules, true),
-            'customer_payment' => in_array('credits', $modules, true) && $settings?->enable_credit_sales,
-            'supplier_payment' => (bool) $settings?->supplier_payables_enabled,
+            'customer_payment' => in_array('credits', $modules, true) && Credits::collectionsAvailable($businessId),
+            'supplier_payment' => (bool) $settings->supplier_payables_enabled,
         ];
-        if ($operations['customer_payment'] && $settings?->defer_customer_check_payments
-            && in_array('check', array_column(self::methods($country, 'customer_payment'), 'id'), true)) {
-            return true;
-        }
-        if ($settings?->payment_confirmations_enabled) {
-            foreach (array_keys(array_filter($operations)) as $type) {
-                if (array_intersect($settings->payment_confirmation_methods[$type] ?? [], array_column(self::methods($country, $type), 'id'))) {
-                    return true;
-                }
+        foreach (array_keys(array_filter($operations)) as $type) {
+            if (array_intersect($settings->payment_confirmation_methods[$type] ?? [], array_column(self::methods($country, $type), 'id'))) {
+                return true;
             }
         }
 
-        $branchesEnabled = in_array('branches', $modules, true) && $settings?->use_branches;
-
-        return $this->scopedRecords($businessId, $this->branchesFor($user, $businessId, $branchesEnabled))->exists();
+        return false;
     }
 
     public function documentLinks(string $type, int $business, ?int $branch, array $ids): array

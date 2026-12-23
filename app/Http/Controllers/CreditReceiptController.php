@@ -47,7 +47,7 @@ class CreditReceiptController extends Controller
 
     public function index(Request $request): Response
     {
-        $this->ensureCreditsAvailable($request, Permissions::CREDITS_VIEW);
+        abort_unless(Permissions::userHas($request->user(), Permissions::CREDITS_VIEW), 403);
         $businessId = currentBusinessId();
         $search = trim((string) $request->query('search', ''));
         $status = $this->historyStatus($request);
@@ -84,7 +84,7 @@ class CreditReceiptController extends Controller
 
     public function customer(Request $request, Customer $customer): Response
     {
-        $this->ensureCreditsAvailable($request, Permissions::CREDITS_VIEW);
+        abort_unless(Permissions::userHas($request->user(), Permissions::CREDITS_VIEW), 403);
         abort_unless((int) $customer->business_id === (int) currentBusinessId(), 403);
 
         $businessId = currentBusinessId();
@@ -120,7 +120,7 @@ class CreditReceiptController extends Controller
 
     public function show(Request $request, CreditReceipt $creditReceipt): Response
     {
-        $this->ensureCreditsAvailable($request, Permissions::CREDITS_VIEW);
+        abort_unless(Permissions::userHas($request->user(), Permissions::CREDITS_VIEW), 403);
         $this->authorizeReceipt($creditReceipt);
         $businessId = currentBusinessId();
         $relatedSales = null;
@@ -456,7 +456,6 @@ class CreditReceiptController extends Controller
 
     public function print(CreditReceipt $creditReceipt)
     {
-        abort_unless(Credits::reservationsEnabled(), 403, 'Las reservas de crédito no están habilitadas para este negocio.');
         $this->authorizeReceipt($creditReceipt);
         abort_unless(Permissions::userHas(request()->user(), Permissions::CREDITS_PRINT) || request()->hasValidSignature(), 403);
 
@@ -486,7 +485,7 @@ class CreditReceiptController extends Controller
 
     public function printGeneral(Request $request, Customer $customer, CreditReservationPrintReadService $reader)
     {
-        $this->ensureCreditsAvailable($request, Permissions::CREDITS_PRINT);
+        abort_unless(Permissions::userHas($request->user(), Permissions::CREDITS_PRINT), 403);
         $businessId = currentBusinessId();
         abort_unless((int) $customer->business_id === (int) $businessId, 403);
 
@@ -523,7 +522,7 @@ class CreditReceiptController extends Controller
 
     public function cancelLine(Request $request, CreditReceiptLine $line): RedirectResponse
     {
-        $this->ensureCreditsAvailable($request, Permissions::CREDITS_CANCEL_LINES);
+        abort_unless(Permissions::userHas($request->user(), Permissions::CREDITS_CANCEL_LINES), 403);
         abort_unless((int) $line->business_id === (int) currentBusinessId(), 403);
         $this->authorizeReceipt($line->receipt);
 

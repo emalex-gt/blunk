@@ -37,6 +37,7 @@ class InventoryTransferController extends Controller
         $businessId = currentBusinessId();
         $business = Business::query()->select('id', 'country')->find($businessId);
         $range = ReportDateRange::monthToDate($request, $business);
+        $branches = app(BranchAccessService::class)->authorizedBranches($request->user(), $businessId);
 
         return Inertia::render('Inventory/Transfers/Index', [
             'transfers' => $this->transferListQuery($request, $range)
@@ -47,7 +48,11 @@ class InventoryTransferController extends Controller
                 ->paginate(25)
                 ->withQueryString(),
             'filters' => $this->transferFilters($request, $range),
-            'branches' => app(BranchAccessService::class)->authorizedBranches($request->user(), $businessId),
+            'branches' => $branches,
+            'can_create' => BranchInventory::branchesEnabled($businessId)
+                && $branches->isNotEmpty()
+                && Permissions::userHas($request->user(), Permissions::INVENTORY_TRANSFERS_CREATE),
+            'can_export' => Permissions::userHas($request->user(), Permissions::INVENTORY_TRANSFERS_EXPORT),
             'timezone' => tenantTimezone($business),
         ]);
     }
@@ -104,8 +109,7 @@ class InventoryTransferController extends Controller
 
     public function create(Request $request): Response
     {
-        $this->authorizePermission($request, Permissions::INVENTORY_TRANSFERS_CREATE);
-        $businessId = currentBusinessId();
+        $businessId = $this->authorizeCreation($request);
         $activeBranch = BranchInventory::activeBranch($businessId);
 
         return Inertia::render('Inventory/Transfers/Create', [
@@ -118,9 +122,7 @@ class InventoryTransferController extends Controller
 
     public function productSearch(Request $request): JsonResponse
     {
-        $this->authorizePermission($request, Permissions::INVENTORY_TRANSFERS_CREATE);
-
-        $businessId = currentBusinessId();
+        $businessId = $this->authorizeCreation($request);
         $activeBranch = BranchInventory::activeBranch($businessId);
         $sourceBranchId = $request->integer('source_branch_id') ?: $activeBranch->id;
         $sourceBranch = $this->branchForBusiness($sourceBranchId, $businessId);
@@ -145,7 +147,7 @@ class InventoryTransferController extends Controller
 
     public function store(Request $request): RedirectResponse
     {
-        $this->authorizePermission($request, Permissions::INVENTORY_TRANSFERS_CREATE);
+        $businessId = $this->authorizeCreation($request);
 
         $data = $request->validate([
             'idempotency_key' => ['required', 'string', 'min:8', 'max:120'],
@@ -158,7 +160,6 @@ class InventoryTransferController extends Controller
             'items.*.quantity' => ['required', 'numeric', 'decimal:0,4', 'gt:0'],
         ]);
 
-        $businessId = currentBusinessId();
         $from = $this->branchForBusiness((int) $data['from_branch_id'], $businessId);
         $to = $this->branchForBusiness((int) $data['to_branch_id'], $businessId);
         app(BranchAccessService::class)->assertCanAccessBranch($request->user(), $from, $businessId);
@@ -542,6 +543,15 @@ class InventoryTransferController extends Controller
 
         $access->assertCanAccessBranch($request->user(), (int) $transfer->from_branch_id, $businessId);
         $access->assertCanAccessBranch($request->user(), (int) $transfer->to_branch_id, $businessId);
+    }
+
+    private function authorizeCreation(Request $request): int
+    {
+        $this->authorizePermission($request, Permissions::INVENTORY_TRANSFERS_CREATE);
+        $businessId = currentBusinessId();
+        abort_unless($businessId && BranchInventory::branchesEnabled($businessId), 403);
+
+        return $businessId;
     }
 
     private function authorizePermission(Request $request, string $permission): void

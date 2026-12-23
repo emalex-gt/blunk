@@ -6,9 +6,11 @@ use App\Models\Business;
 use App\Models\ManualBillingAdjustment;
 use App\Models\ManualBillingControl;
 use App\Services\SupplierPayablesService;
+use App\Services\PaymentConfirmationService;
 use App\Models\MaintenanceAnnouncement;
 use App\Services\BranchAccessService;
 use App\Support\BranchInventory;
+use App\Support\Credits;
 use App\Models\TenantFelSetting;
 use App\Models\TenantSetting;
 use Illuminate\Http\Request;
@@ -112,7 +114,7 @@ class HandleInertiaRequests extends Middleware
             },
 
             'available_businesses' => function () use ($user) {
-                if ($user?->id !== 1) {
+                if ($user?->id !== 1 || ! $user->is_super_admin) {
                     return null;
                 }
 
@@ -303,10 +305,12 @@ class HandleInertiaRequests extends Middleware
     {
         return [
             'enable_credit_sales' => false,
+            'credit_collections_available' => false,
             'supplier_payables_enabled' => false,
             'supplier_payables_readable' => false,
             'manual_billing_readable' => false,
             'payment_confirmations_readable' => false,
+            'payment_confirmations_report_enabled' => false,
             'manual_billing_inventory_readable' => false,
             'enable_credit_reservations' => false,
             'reserve_stock_on_credit_reservations' => false,
@@ -339,6 +343,8 @@ class HandleInertiaRequests extends Middleware
             : null;
 
         $creditReservationsEnabled = $hasModule('credits') && (bool) ($settings?->enable_credit_reservations);
+        $confirmations = app(PaymentConfirmationService::class);
+        $country = $business?->country ?? 'GT';
         $manualBillingReadable = $hasModule('pos') && (bool) $settings?->manual_billing_control_enabled;
         $inventoryOpenings = false;
         if (! $manualBillingReadable && $hasModule('pos') && in_array('manual_billing.view', $permissions, true)) {
@@ -358,11 +364,15 @@ class HandleInertiaRequests extends Middleware
 
         return [
             'enable_credit_sales' => $hasModule('credits') && (bool) ($settings?->enable_credit_sales),
+            'credit_collections_available' => in_array('credits.payments.create', $permissions, true)
+                && Credits::collectionsAvailable($businessId),
             'supplier_payables_enabled' => (bool) ($settings?->supplier_payables_enabled),
             'supplier_payables_readable' => $settings?->supplier_payables_enabled || SupplierPayablesService::readable($businessId),
             'manual_billing_readable' => (bool) $manualBillingReadable,
             'payment_confirmations_readable' => in_array('payment_confirmations.view', $permissions, true)
-                && app(\App\Services\PaymentConfirmationService::class)->availableForMenu(auth()->user(), $businessId, $business?->country ?? 'GT', $settings, $modules),
+                && $confirmations->availableForMenu(auth()->user(), $businessId, $country, $settings, $modules),
+            'payment_confirmations_report_enabled' => in_array('reports.confirmations.view', $permissions, true)
+                && $confirmations->reportAvailable(auth()->user(), $businessId, $country, $settings, $modules),
             'manual_billing_inventory_readable' => $manualBillingReadable || $inventoryOpenings,
             'enable_credit_reservations' => $creditReservationsEnabled,
             'reserve_stock_on_credit_reservations' => $creditReservationsEnabled && (bool) ($settings?->reserve_stock_on_credit_reservations ?? true),

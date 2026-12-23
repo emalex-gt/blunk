@@ -22,7 +22,6 @@ export default function Payments({ payments, filters, can_view_payments, payment
     const page = usePage();
     const country = (page.props.business as { country?: string } | null)?.country ?? 'GT';
     const permissions = (page.props.auth as { permissions?: string[] }).permissions ?? [];
-    const creditEnabled = Boolean((page.props.features as { enable_credit_sales?: boolean } | undefined)?.enable_credit_sales);
     const [openPayment, setOpenPayment] = useState(false);
     const [canceling, setCanceling] = useState<Payment | null>(null);
     const cancel = useForm({ idempotency_key: '', reason: '', pending_only: false });
@@ -115,7 +114,7 @@ export default function Payments({ payments, filters, can_view_payments, payment
                                         <td className="px-4 py-3">{paymentConfirmations?.[payment.id]?.length ? <ConfirmationLinks records={paymentConfirmations[payment.id]} returnTo={page.url} /> : <span className="text-slate-500">—</span>}</td>
                                         <td className="px-4 py-3"><div className="flex flex-wrap items-center gap-3">
                                             <a href={route('credits.payments.print', payment.id)} target="_blank" rel="noreferrer" className="font-semibold text-orange-700 hover:underline">Imprimir</a>
-                                            {creditEnabled && ['completed', 'pending_application'].includes(payment.status) && permissions.includes('credits.payments.cancel') && <button type="button" onClick={() => startCancellation(payment)} className="font-semibold text-red-700 hover:underline">Anular</button>}
+                                            {['completed', 'pending_application'].includes(payment.status) && permissions.includes('credits.payments.cancel') && <button type="button" onClick={() => startCancellation(payment)} className="font-semibold text-red-700 hover:underline">Anular</button>}
                                         </div></td>
                                     </tr>)}
                                     {!payments.data.length && <tr><td colSpan={7} className="px-4 py-8 text-center text-slate-500">No hay abonos para estos filtros.</td></tr>}

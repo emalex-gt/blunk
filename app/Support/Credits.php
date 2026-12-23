@@ -8,6 +8,7 @@ use App\Models\CreditReceipt;
 use App\Models\CreditReceiptLine;
 use App\Models\CreditReceiptLineInvoice;
 use App\Models\Customer;
+use App\Models\CustomerCreditAccount;
 use App\Models\FiscalDocumentIntent;
 use App\Models\Product;
 use App\Models\Sale;
@@ -37,6 +38,14 @@ class Credits
         return (bool) TenantSetting::query()
             ->where('business_id', $businessId)
             ->value('enable_credit_sales');
+    }
+
+    public static function collectionsAvailable(int $businessId): bool
+    {
+        return module_enabled('credits', $businessId) && (
+            self::salesEnabled($businessId)
+            || CustomerCreditAccount::query()->where('business_id', $businessId)->where('current_balance', '>', 0)->exists()
+        );
     }
 
     public static function isEligibleRouteSaleCustomer(?Customer $customer): bool

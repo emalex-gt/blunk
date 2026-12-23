@@ -165,7 +165,7 @@ class OperationDraftController extends Controller
             'branch_id' => ['nullable', 'integer'],
         ]);
 
-        $branchId = OperationDrafts::validateBusinessReference($data['branch_id'] ?? null, Branch::class, 'branch_id');
+        $branchId = OperationDrafts::validateBranchReference($request->user(), $data['branch_id'] ?? null, 'branch_id');
 
         $drafts = OperationDrafts::activeQueryFor($request, $data['type'], $branchId)
             ->with(['branch:id,name', 'sourceBranch:id,name', 'destinationBranch:id,name', 'customer:id,name,doc_number', 'supplier:id,name', 'user:id,name'])
@@ -192,17 +192,21 @@ class OperationDraftController extends Controller
         ]);
 
         OperationDrafts::assertTypePermission($request->user(), $data['type']);
+        if ($data['type'] === OperationDraft::TYPE_TRANSFER) {
+            abort_unless(BranchInventory::branchesEnabled(), 403);
+            BranchInventory::activeBranch(currentBusinessId());
+        }
 
         $draft = OperationDraft::query()->create([
             'business_id' => currentBusinessId(),
-            'branch_id' => OperationDrafts::validateBusinessReference($data['branch_id'] ?? null, Branch::class, 'branch_id'),
+            'branch_id' => OperationDrafts::validateBranchReference($request->user(), $data['branch_id'] ?? null, 'branch_id'),
             'user_id' => $request->user()->id,
             'type' => $data['type'],
             'title' => $data['title'] ?? null,
             'customer_id' => OperationDrafts::validateBusinessReference($data['customer_id'] ?? null, Customer::class, 'customer_id'),
             'supplier_id' => OperationDrafts::validateBusinessReference($data['supplier_id'] ?? null, Supplier::class, 'supplier_id'),
-            'source_branch_id' => OperationDrafts::validateBusinessReference($data['source_branch_id'] ?? null, Branch::class, 'source_branch_id'),
-            'destination_branch_id' => OperationDrafts::validateBusinessReference($data['destination_branch_id'] ?? null, Branch::class, 'destination_branch_id'),
+            'source_branch_id' => OperationDrafts::validateBranchReference($request->user(), $data['source_branch_id'] ?? null, 'source_branch_id'),
+            'destination_branch_id' => OperationDrafts::validateBranchReference($request->user(), $data['destination_branch_id'] ?? null, 'destination_branch_id'),
             'payload' => $data['payload'],
             'payload_version' => OperationDrafts::normalizePayloadVersion($data['payload_version'] ?? null),
             'status' => OperationDraft::STATUS_ACTIVE,
@@ -219,6 +223,7 @@ class OperationDraftController extends Controller
         abort_unless((int) $draft->business_id === (int) currentBusinessId(), 403);
         OperationDrafts::assertTypePermission($request->user(), $draft->type);
         abort_unless((int) $draft->user_id === (int) $request->user()->id || OperationDrafts::canManageOthers($request->user()), 403);
+        abort_unless(OperationDrafts::scopeToAuthorizedBranches(OperationDraft::query(), $request->user())->whereKey($draft->id)->exists(), 403);
 
         if ($draft->status === OperationDraft::STATUS_ACTIVE) {
             $draft->update([

@@ -29,7 +29,7 @@ if (! function_exists('currentBusinessId')) {
             return null;
         }
 
-        if ($user->id === 1 && session('active_business_id')) {
+        if ($user->id === 1 && $user->is_super_admin && session('active_business_id')) {
             $businessId = (int) session('active_business_id');
 
             if (Business::query()->whereKey($businessId)->exists()) {
@@ -39,7 +39,7 @@ if (! function_exists('currentBusinessId')) {
             session()->forget(['active_business_id', 'active_branch_id', 'selected_branch_id']);
         }
 
-        if (! $user->is_super_admin && session('active_business_id')) {
+        if (session('active_business_id') && (int) session('active_business_id') !== (int) $user->business_id) {
             session()->forget(['active_business_id', 'active_branch_id', 'selected_branch_id']);
         }
 

@@ -35,10 +35,12 @@ type NavigationBrand = {
 
 type TenantFeatures = {
     enable_credit_sales?: boolean;
+    credit_collections_available?: boolean;
     supplier_payables_enabled?: boolean;
     supplier_payables_readable?: boolean;
     manual_billing_readable?: boolean;
     payment_confirmations_readable?: boolean;
+    payment_confirmations_report_enabled?: boolean;
     manual_billing_inventory_readable?: boolean;
     enable_credit_reservations?: boolean;
     reserve_stock_on_credit_reservations?: boolean;
@@ -81,20 +83,12 @@ export default function Authenticated({
     const sessionExpired = false;
     const sessionExpiredInPos = false;
     const navRef = useRef<HTMLDivElement>(null);
-    const can = (permission: string) => Boolean(user?.is_super_admin) || permissions.includes(permission);
+    const can = (permission: string) => currentBusinessId != null && permissions.includes(permission);
     const canViewCredits = can('credits.view');
     const hasModule = (module: string) => enabledModules.includes(module);
-    const featureEnabled = (feature: keyof TenantFeatures, module?: string) => {
-        const explicit = features[feature];
-
-        if (typeof explicit === 'boolean') {
-            return explicit;
-        }
-
-        return module ? hasModule(module) : false;
-    };
-    const creditSalesEnabled = featureEnabled('enable_credit_sales', 'credits');
-    const creditReservationsEnabled = featureEnabled('enable_credit_reservations', 'credits');
+    const hasBranchContext = !branchesEnabled || activeBranch != null;
+    const creditSalesEnabled = hasBranchContext && hasModule('credits') && features.enable_credit_sales === true;
+    const creditReservationsEnabled = hasBranchContext && hasModule('credits') && features.enable_credit_reservations === true;
     const settingsVisible = false;
     const settingsActive = false;
 
@@ -106,10 +100,10 @@ export default function Authenticated({
         hasModule('inventory') && can('price_lists.view') ? { label: 'Listas de precios', href: route('price-lists.index'), active: route().current('price-lists.*') } : null,
         hasModule('purchases') && can('purchases.view') ? { label: 'Compras', href: route('purchases.index'), active: route().current('purchases.*') } : null,
         hasModule('inventory') && can('inventory.view') ? { label: t('nav.stock'), href: route('stock.index'), active: route().current('stock.*') } : null,
-        hasModule('branches') && can('inventory.transfers.view') ? { label: 'Traslados', href: route('inventory.transfers.index'), active: route().current('inventory.transfers.*') } : null,
+        branchesEnabled && activeBranch && can('inventory.transfers.view') ? { label: 'Traslados', href: route('inventory.transfers.index'), active: route().current('inventory.transfers.*') } : null,
         hasModule('cash_register') && can('cash_register.view') ? { label: 'Caja', href: route('cash-register.index'), active: route().current('cash-register.*') } : null,
-        permissions.includes('fuel.manage_terminals') ? { label: 'Terminales Fuel', href: route('fuel.terminals.index'), active: route().current('fuel.terminals.*') } : null,
-        permissions.includes('fuel.manage_pumps') ? { label: 'Surtidores Fuel', href: route('fuel.pumps.index'), active: route().current('fuel.pumps.*') } : null,
+        can('fuel.manage_terminals') ? { label: 'Terminales Fuel', href: route('fuel.terminals.index'), active: route().current('fuel.terminals.*') } : null,
+        can('fuel.manage_pumps') ? { label: 'Surtidores Fuel', href: route('fuel.pumps.index'), active: route().current('fuel.pumps.*') } : null,
         hasModule('routes') && can('routes.work') ? { label: 'Mis rutas', href: route('routes.mobile.zones'), active: route().current('routes.mobile.*') } : null,
         hasModule('routes') && can('routes.manage') ? { label: 'Rutas', href: route('routes.zones.index'), active: route().current('routes.zones.*') } : null,
         hasModule('routes') && can('routes.pre_sales.admin_view') ? { label: 'Operación de rutas', href: route('routes.global-operations.index'), active: route().current('routes.global-operations.*') } : null,
@@ -118,8 +112,9 @@ export default function Authenticated({
         hasModule('routes') && can('routes.pre_sales.admin_view') ? { label: 'Lotes de ventas de ruta', href: route('routes.delivery-batches.index'), active: route().current('routes.delivery-batches.*') } : null,
         hasModule('routes') && can('routes.pre_sales.admin_view') ? { label: 'Jornadas cerradas', href: route('routes.work-days.closed'), active: route().current('routes.work-days.*') } : null,
         features.payment_confirmations_readable && can('payment_confirmations.view') ? { label: 'Confirmaciones', href: route('payment-confirmations.index'), active: route().current('payment-confirmations.*') } : null,
-        hasModule('credits') && can('credits.accounts.view') ? { group: 'Créditos de Clientes', label: 'Cuentas por cobrar', href: route('credits.accounts.index'), active: route().current('credits.accounts.*') } : null,
-        hasModule('credits') && (can('credits.payments.view') || (creditSalesEnabled && can('credits.payments.create'))) ? { group: 'Créditos de Clientes', label: 'Abonos de clientes', href: route('credits.payments.index'), active: route().current('credits.payments.*') } : null,
+        creditSalesEnabled && can('credits.accounts.view') ? { group: 'Créditos de Clientes', label: 'Cuentas por cobrar', href: route('credits.accounts.index'), active: route().current('credits.accounts.*') } : null,
+        creditSalesEnabled && (can('credits.payments.view') || can('credits.payments.create')) ? { group: 'Créditos de Clientes', label: 'Abonos de clientes', href: route('credits.payments.index'), active: route().current('credits.payments.*') } : null,
+        hasBranchContext && !creditSalesEnabled && features.credit_collections_available && can('credits.payments.create') ? { group: 'Créditos de Clientes', label: 'Cobros pendientes', href: route('credits.payments.index'), active: route().current('credits.payments.*') } : null,
         creditReservationsEnabled && canViewCredits ? { group: 'Créditos de Clientes', label: 'Reservas de crédito', href: route('credits.index'), active: route().current('credits.index') || route().current('credits.customers.*') || route().current('credits.receipts.*') } : null,
         features.supplier_payables_readable && can('supplier_payables.view') ? { group: 'Créditos a Proveedores', label: 'Cuentas por pagar', href: route('supplier-payables.index'), active: route().current('supplier-payables.index') || route().current('supplier-payables.statement') || route().current('supplier-payables.charges.*') } : null,
         features.supplier_payables_readable && can('supplier_payables.view') ? { group: 'Créditos a Proveedores', label: 'Abonos a proveedores', href: route('supplier-payables.payments.index'), active: route().current('supplier-payables.payments.*') } : null,
@@ -133,10 +128,10 @@ export default function Authenticated({
             label: 'Caja y finanzas',
             items: [
                 hasModule('reports') && can('reports.daily.view') ? { label: 'Diario', href: route('reports.daily'), active: route().current('reports.daily') } : null,
-                hasModule('reports') && can('reports.confirmations.view') ? { label: 'Reporte de confirmaciones', href: route('reports.confirmations'), active: route().current('reports.confirmations') } : null,
+                features.payment_confirmations_report_enabled && can('reports.confirmations.view') ? { label: 'Reporte de confirmaciones', href: route('reports.confirmations'), active: route().current('reports.confirmations') } : null,
                 hasModule('reports') && can('reports.expenses.view') ? { label: 'Gastos', href: route('reports.expenses'), active: route().current('reports.expenses') } : null,
                 hasModule('reports') && can('reports.profit.view') ? { label: 'Utilidades', href: route('reports.profit'), active: route().current('reports.profit') } : null,
-                features.supplier_payables_readable && can('supplier_payables.reports') ? { label: 'Antigüedad de cuentas por pagar', href: route('supplier-payables.reports.aging'), active: route().current('supplier-payables.reports.*') } : null,
+                features.supplier_payables_enabled && can('supplier_payables.reports') ? { label: 'Antigüedad de cuentas por pagar', href: route('supplier-payables.reports.aging'), active: route().current('supplier-payables.reports.*') } : null,
             ],
         },
         {

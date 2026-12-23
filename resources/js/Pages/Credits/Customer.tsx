@@ -53,14 +53,15 @@ export default function CustomerCredit({
 }) {
     const page = usePage().props as {
         business?: { country?: string } | null;
-        auth?: { permissions?: string[]; user?: { is_super_admin?: boolean } | null };
+        auth?: { permissions?: string[] };
+        features?: { enable_credit_reservations?: boolean };
     };
     const country = page.business?.country ?? 'GT';
     const permissions = page.auth?.permissions ?? [];
-    const isSuperAdmin = Boolean(page.auth?.user?.is_super_admin);
-    const canInvoice = isSuperAdmin || permissions.includes('credits.invoice');
-    const canCancel = isSuperAdmin || permissions.includes('credits.cancel_lines');
-    const canTransfer = isSuperAdmin || permissions.includes('credits.transfer_customer');
+    const reservationsEnabled = page.features?.enable_credit_reservations === true;
+    const canInvoice = reservationsEnabled && permissions.includes('credits.invoice');
+    const canCancel = permissions.includes('credits.cancel_lines');
+    const canTransfer = reservationsEnabled && permissions.includes('credits.transfer_customer');
     const [selected, setSelected] = useState<number[]>([]);
     const [transferNit, setTransferNit] = useState('');
     const [transferReason, setTransferReason] = useState('');

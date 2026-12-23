@@ -56,6 +56,8 @@ final class DashboardContext
         return match ($feature) {
             'credit_sales' => Credits::salesEnabled((int) $this->business->id),
             'credit_reservations' => Credits::reservationsEnabled((int) $this->business->id),
+            'credit_collections' => Credits::collectionsAvailable((int) $this->business->id),
+            'branches' => $this->branchScoped && $this->branch !== null,
             default => false,
         };
     }

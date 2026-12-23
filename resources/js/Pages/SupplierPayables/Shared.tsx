@@ -42,7 +42,7 @@ export const movementNames: Record<string, string> = {
 
 export function usePayables() {
     const { auth, business, errors, features, flash } = usePage().props as {
-        auth: { permissions?: string[]; user?: { is_super_admin?: boolean } };
+        auth: { permissions?: string[] };
         business?: { country?: string } | null;
         features?: { supplier_payables_enabled?: boolean };
         errors?: Record<string, string>;
@@ -50,7 +50,7 @@ export function usePayables() {
     };
 
     return {
-        can: (permission: string) => Boolean(auth.user?.is_super_admin) || (auth.permissions ?? []).includes(`supplier_payables.${permission}`),
+        can: (permission: string) => (auth.permissions ?? []).includes(`supplier_payables.${permission}`),
         money: (value: Money) => {
             const [, fraction = ''] = String(value ?? '').split('.');
             return formatCurrency(value, business?.country ?? 'GT', Math.max(2, fraction.replace(/0+$/, '').length));
@@ -72,7 +72,7 @@ export function dueDate(value: string | null) {
 }
 
 export function PayablesLayout({ title, actions, children }: { title: string; actions?: ReactNode; children: ReactNode }) {
-    const { can, error, success } = usePayables();
+    const { can, enabled, error, success } = usePayables();
     return (
         <AuthenticatedLayout header={<h2 className="text-xl font-semibold text-slate-900">{title}</h2>}>
             <Head title={title} />
@@ -83,7 +83,7 @@ export function PayablesLayout({ title, actions, children }: { title: string; ac
                             ['view', 'supplier-payables.index', 'Proveedores'],
                             ['view', 'supplier-payables.payments.index', 'Ver abonos'],
                             ['reports', 'supplier-payables.reports.aging', 'Antigüedad de saldos'],
-                        ] as const).filter(([permission]) => can(permission)).map(([, name, label]) => (
+                        ] as const).filter(([permission]) => can(permission) && (permission !== 'reports' || enabled)).map(([, name, label]) => (
                             <Link key={name} className={route().current(name) ? 'rounded-lg bg-orange-50 px-3 py-2 text-sm font-semibold text-orange-900' : actionClass}
                                 aria-current={route().current(name) ? 'page' : undefined} href={route(name)}>{label}</Link>
                         ))}

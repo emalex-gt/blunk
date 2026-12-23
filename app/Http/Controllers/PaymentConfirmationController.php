@@ -111,6 +111,10 @@ class PaymentConfirmationController extends Controller
 
     public function bulk(Request $request, PaymentConfirmationService $service)
     {
+        $business = Business::query()->with('tenantSetting')->findOrFail(currentBusinessId());
+        abort_unless($service->availableForMenu(
+            $request->user(), $business->id, $business->country, $business->tenantSetting, enabled_modules($business->id),
+        ), 403);
         $index = route('payment-confirmations.index', absolute: false);
         $return = ContextReturn::resolve($request, [$index => 'payment_confirmations.view']) ?? $index;
         try {

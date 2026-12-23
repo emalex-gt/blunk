@@ -166,7 +166,7 @@ Route::middleware(['auth', 'super.admin'])
 
 Route::middleware('auth')->group(function () {
     Route::post('/tenant/switch', function (Request $request): RedirectResponse {
-        abort_unless($request->user()?->id === 1, 403);
+        abort_unless($request->user()?->id === 1 && $request->user()->is_super_admin, 403);
 
         $data = $request->validate([
             'business_id' => ['required', 'exists:businesses,id'],

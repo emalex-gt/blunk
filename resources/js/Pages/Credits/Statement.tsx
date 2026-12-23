@@ -88,7 +88,7 @@ export default function Statement({
     const canViewPayments = permissions.includes('credits.payments.view');
     const canPrintPayment = canViewPayments || permissions.includes('credits.print');
     const canAdjust = creditEnabled && permissions.includes('credits.balance.adjust');
-    const canReverse = creditEnabled && permissions.includes('credits.balance.adjust.reverse');
+    const canReverse = permissions.includes('credits.balance.adjust.reverse');
     const [modal, setModal] = useState<'payment' | 'settings' | 'adjustment' | null>(null);
     const [reversal, setReversal] = useState<Adjustment>();
     const balance = Number(account.current_balance);

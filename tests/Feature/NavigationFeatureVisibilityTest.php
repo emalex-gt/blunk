@@ -15,6 +15,12 @@ class NavigationFeatureVisibilityTest extends TestCase
 {
     use RefreshDatabase;
 
+    protected function setUp(): void
+    {
+        parent::setUp();
+        $this->withoutVite();
+    }
+
     public function test_guest_shared_props_include_disabled_feature_flags(): void
     {
         $this->get(route('login'))
@@ -23,6 +29,8 @@ class NavigationFeatureVisibilityTest extends TestCase
                 ->component('Auth/Login')
                 ->where('features.enable_credit_sales', false)
                 ->where('features.enable_credit_reservations', false)
+                ->where('features.credit_collections_available', false)
+                ->where('features.payment_confirmations_report_enabled', false)
                 ->where('features.reserve_stock_on_credit_reservations', false)
                 ->where('features.fel_enabled', false));
     }
@@ -57,22 +65,65 @@ class NavigationFeatureVisibilityTest extends TestCase
             ->assertForbidden();
     }
 
-    public function test_credit_sales_enabled_exposes_ar_feature_flags(): void
+    public function test_credit_sales_and_reservations_are_independent_across_tenants(): void
     {
-        [$user] = $this->tenantUser(['credits'], [
-            'enable_credit_sales' => true,
-            'enable_credit_reservations' => false,
-            'reserve_stock_on_credit_reservations' => true,
-        ]);
+        foreach ([[true, true], [false, true], [true, false], [false, false]] as [$sales, $reservations]) {
+            [$user, $business] = $this->tenantUser(['credits', 'pos'], [
+                'enable_credit_sales' => $sales,
+                'enable_credit_reservations' => $reservations,
+                'reserve_stock_on_credit_reservations' => true,
+            ]);
 
-        $this->actingAs($user)
-            ->get(route('dashboard'))
-            ->assertOk()
-            ->assertInertia(fn (Assert $page) => $page
-                ->component('Dashboard')
-                ->where('features.enable_credit_sales', true)
-                ->where('features.enable_credit_reservations', false)
-                ->where('features.reserve_stock_on_credit_reservations', false));
+            $this->actingAs($user)->get(route('dashboard'))->assertOk()
+                ->assertInertia(fn (Assert $page) => $page->component('Dashboard')
+                    ->where('current_business_id', $business->id)
+                    ->where('features.enable_credit_sales', $sales)
+                    ->where('features.enable_credit_reservations', $reservations)
+                    ->where('features.reserve_stock_on_credit_reservations', $reservations)
+                    ->where('features.credit_collections_available', $sales));
+
+            $this->getJson(route('credits.payments.customers'))->assertStatus($sales ? 200 : 403);
+            $this->postJson(route('credits.receipts.store'))->assertUnprocessable()
+                ->assertJsonValidationErrors($reservations ? 'idempotency_key' : 'document_type')
+                ->assertJsonMissingValidationErrors($reservations ? 'document_type' : 'idempotency_key');
+        }
+    }
+
+    public function test_owner_cannot_switch_tenant_using_the_designated_admin_id(): void
+    {
+        [, $home] = $this->tenantUser(['reports'], []);
+        [, $other] = $this->tenantUser(['credits'], ['enable_credit_sales' => true]);
+        $settings = ['business_id' => $home->id, 'role' => 'owner', 'is_super_admin' => false, 'is_active' => true];
+        $user = User::query()->find(1);
+        if ($user) {
+            $user->forceFill($settings)->save();
+        } else {
+            $user = User::factory()->create(['id' => 1] + $settings);
+        }
+
+        $this->actingAs($user)->post(route('tenant.switch'), ['business_id' => $other->id])->assertForbidden();
+        $this->withSession(['active_business_id' => $other->id])->get(route('dashboard'))->assertOk()
+            ->assertInertia(fn (Assert $page) => $page->where('current_business_id', $home->id)
+                ->where('available_businesses', null)->where('features.enable_credit_sales', false));
+        $this->get(route('super-admin.tenants.index'))->assertForbidden();
+
+        $user->forceFill(['is_super_admin' => true])->save();
+        $this->actingAs($user)->get(route('super-admin.tenants.index'))->assertOk();
+        $this->get(route('reports.confirmations'))->assertForbidden();
+        $this->post(route('tenant.switch'), ['business_id' => $other->id])->assertRedirect()
+            ->assertSessionHas('active_business_id', $other->id);
+    }
+
+    public function test_credit_switches_do_not_enable_a_disabled_module_for_the_owner(): void
+    {
+        [$user] = $this->tenantUser(['pos'], ['enable_credit_sales' => true, 'enable_credit_reservations' => true]);
+
+        $this->actingAs($user)->get(route('dashboard'))->assertOk()
+            ->assertInertia(fn (Assert $page) => $page->where('features.enable_credit_sales', false)
+                ->where('features.enable_credit_reservations', false)->where('features.credit_collections_available', false));
+        $this->get(route('credits.accounts.index'))->assertForbidden();
+        $this->getJson(route('credits.payments.customers'))->assertForbidden();
+        $this->postJson(route('credits.receipts.store'))->assertForbidden();
     }
 
     public function test_reserve_stock_setting_alone_does_not_enable_reservation_feature(): void
@@ -101,9 +152,11 @@ class NavigationFeatureVisibilityTest extends TestCase
     {
         $source = file_get_contents(resource_path('js/Layouts/AuthenticatedLayout.tsx'));
 
-        $this->assertStringContainsString("hasModule('credits') && can('credits.accounts.view')", $source);
-        $this->assertStringContainsString("hasModule('credits') && (can('credits.payments.view') || (creditSalesEnabled && can('credits.payments.create')))", $source);
+        $this->assertStringContainsString("creditSalesEnabled && can('credits.accounts.view')", $source);
+        $this->assertStringContainsString("creditSalesEnabled && (can('credits.payments.view') || can('credits.payments.create'))", $source);
         $this->assertStringContainsString('creditReservationsEnabled && canViewCredits', $source);
+        $this->assertStringContainsString("features.credit_collections_available && can('credits.payments.create')", $source);
+        $this->assertStringContainsString("features.payment_confirmations_report_enabled && can('reports.confirmations.view')", $source);
         $this->assertStringNotContainsString("route('fel.reconciliation.index')", $source);
     }
 
@@ -118,7 +171,7 @@ class NavigationFeatureVisibilityTest extends TestCase
         $this->assertStringContainsString("hasModule('inventory') && can('price_lists.view')", $source);
         $this->assertStringContainsString("hasModule('purchases') && can('purchases.view')", $source);
         $this->assertStringContainsString("hasModule('inventory') && can('inventory.view')", $source);
-        $this->assertStringContainsString("hasModule('branches') && can('inventory.transfers.view')", $source);
+        $this->assertStringContainsString("branchesEnabled && activeBranch && can('inventory.transfers.view')", $source);
         $this->assertStringContainsString("hasModule('cash_register') && can('cash_register.view')", $source);
         $this->assertStringNotContainsString('canManageUsers', $source);
         $this->assertStringContainsString('const managementActive = managementItems.some((item) => item.active);', $source);

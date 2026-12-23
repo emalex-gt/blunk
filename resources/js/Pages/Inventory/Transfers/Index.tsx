@@ -22,7 +22,14 @@ type Paginated<T> = {
 
 type BranchOption = { id: number; name: string };
 
-export default function Index({ transfers, filters = {}, branches = [], timezone }: { transfers: Paginated<Transfer>; filters?: Record<string, string | null>; branches?: BranchOption[]; timezone: string }) {
+export default function Index({ transfers, filters = {}, branches = [], can_create, can_export, timezone }: {
+    transfers: Paginated<Transfer>;
+    filters?: Record<string, string | null>;
+    branches?: BranchOption[];
+    can_create: boolean;
+    can_export: boolean;
+    timezone: string;
+}) {
     const [form, setForm] = useState<Record<string, string>>(() => Object.fromEntries(Object.entries(filters).map(([key, value]) => [key, value ?? ''])));
 
     function setField(key: string, value: string) {
@@ -43,18 +50,18 @@ export default function Index({ transfers, filters = {}, branches = [], timezone
                         <h1 className="text-2xl font-semibold text-slate-950">Traslados</h1>
                         <p className="mt-1 text-sm text-slate-500">Movimientos de inventario entre sucursales.</p>
                     </div>
-                    <Link href={route('inventory.transfers.create')} className="rounded-xl bg-orange-600 px-4 py-2 text-sm font-semibold text-white hover:bg-orange-700">
+                    {can_create && <Link href={route('inventory.transfers.create')} className="rounded-xl bg-orange-600 px-4 py-2 text-sm font-semibold text-white hover:bg-orange-700">
                         Nuevo traslado
-                    </Link>
+                    </Link>}
                 </div>
 
                 <div className="mb-5 rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
                     <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
                         <h2 className="text-sm font-semibold text-slate-900">Filtros</h2>
-                        <div className="flex gap-2">
+                        {can_export && <div className="flex gap-2">
                             <a href={route('inventory.transfers.export', { format: 'excel', ...cleanForm(form) })} className="rounded-lg border border-slate-200 px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50">Exportar Excel</a>
                             <a href={route('inventory.transfers.export', { format: 'pdf', ...cleanForm(form) })} className="rounded-lg border border-slate-200 px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50">Exportar PDF</a>
-                        </div>
+                        </div>}
                     </div>
                     <form onSubmit={submit} className="grid gap-3 md:grid-cols-4">
                         <Field label="Desde" type="date" value={form.date_from ?? ''} onChange={(value) => setField('date_from', value)} />

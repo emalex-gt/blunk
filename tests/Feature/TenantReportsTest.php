@@ -106,6 +106,7 @@ class TenantReportsTest extends TestCase
     public function test_confirmation_report_separates_unique_documents_and_reconfirmation_events(): void
     {
         [$business, $user, $main, $other] = $this->tenant('owner');
+        $this->enableConfirmationReport($business);
         foreach ([[10, 'GTQ', $main], [11, 'GTQ', $main], [12, 'USD', $main], [13, 'GTQ', $other]] as [$component, $currency, $branch]) {
             $confirmation = PaymentConfirmation::create([
                 'business_id' => $business->id, 'branch_id' => $branch->id, 'operation_type' => 'sale',
@@ -138,9 +139,7 @@ class TenantReportsTest extends TestCase
     {
         [$business, $user, $main] = $this->tenant('owner');
         $this->travelTo(now(tenantTimezone($business))->setDate(2026, 6, 15)->setTime(12, 0));
-        TenantSetting::query()->where('business_id', $business->id)->firstOrFail()->update([
-            'payment_confirmations_enabled' => true, 'payment_confirmation_methods' => ['sale' => ['transfer']],
-        ]);
+        $this->enableConfirmationReport($business);
         $customer = $this->customer($business);
         $product = $this->product($business, $main);
         $sale = $this->sale($business, $main, $user, $product, total: 40, method: 'transfer', customer: $customer);
@@ -188,6 +187,7 @@ class TenantReportsTest extends TestCase
     public function test_administrative_reports_require_permissions_and_limit_branches_and_tenants(): void
     {
         [$business, $owner, $main, $other] = $this->tenant('owner');
+        $this->enableConfirmationReport($business);
         [$foreignBusiness, , $foreignBranch] = $this->tenant('owner');
         $user = User::factory()->create(['business_id' => $business->id, 'current_branch_id' => $main->id, 'role' => 'cashier']);
         app(BranchAccessService::class)->replaceAccess($user, false, [$main->id], $main->id);
@@ -213,6 +213,37 @@ class TenantReportsTest extends TestCase
             $this->get(route('reports.'.$report, ['branch_id' => $foreignBranch->id]))->assertForbidden();
             $this->get(route('reports.export', ['report' => $report, 'format' => 'csv']))->assertForbidden();
         }
+    }
+
+    public function test_confirmation_report_requires_switch_module_and_permissions_for_page_and_export(): void
+    {
+        [$enabled, $enabledOwner] = $this->tenant('owner');
+        [$disabled, $disabledOwner] = $this->tenant('owner');
+        $this->enableConfirmationReport($enabled);
+        $this->enableConfirmationReport($disabled);
+        TenantSetting::query()->where('business_id', $disabled->id)->update(['payment_confirmations_enabled' => false]);
+
+        $report = route('reports.confirmations');
+        $csv = route('reports.export', ['report' => 'confirmations', 'format' => 'csv']);
+        foreach ([[$disabled, $disabledOwner, false], [$enabled, $enabledOwner, true]] as [$business, $owner, $active]) {
+            $user = User::factory()->create(['business_id' => $business->id, 'role' => 'cashier', 'is_active' => true]);
+            $this->actingAs($user)->get($report)->assertForbidden();
+            $this->get($csv)->assertForbidden();
+            Permissions::assignDirectPermissions($user, [Permissions::REPORTS_CONFIRMATIONS_VIEW, Permissions::REPORTS_EXPORT]);
+            $this->actingAs($user->fresh())->get($report)->assertStatus($active ? 200 : 403);
+            $this->get($csv)->assertStatus($active ? 200 : 403);
+            $this->actingAs($owner)->get(route('dashboard'))->assertOk()
+                ->assertInertia(fn (Assert $page) => $page->where('features.payment_confirmations_report_enabled', $active));
+            $this->get($report)->assertStatus($active ? 200 : 403);
+        }
+
+        TenantModule::query()->where('business_id', $enabled->id)->where('module', 'pos')->update(['is_enabled' => false]);
+        $this->get($report)->assertForbidden();
+        $this->get($csv)->assertForbidden();
+        TenantModule::query()->where('business_id', $enabled->id)->where('module', 'pos')->update(['is_enabled' => true]);
+        TenantModule::query()->where('business_id', $enabled->id)->where('module', 'reports')->update(['is_enabled' => false]);
+        $this->get($report)->assertForbidden();
+        $this->get($csv)->assertForbidden();
     }
 
     public function test_report_date_range_over_three_months_is_rejected(): void
@@ -1886,6 +1917,15 @@ class TenantReportsTest extends TestCase
         $this->actingAs($user)
             ->get(route('reports.purchase-cost-history'))
             ->assertForbidden();
+    }
+
+    private function enableConfirmationReport(Business $business): void
+    {
+        TenantModule::query()->create(['business_id' => $business->id, 'module' => 'pos', 'is_enabled' => true]);
+        TenantSetting::query()->where('business_id', $business->id)->firstOrFail()->update([
+            'payment_confirmations_enabled' => true,
+            'payment_confirmation_methods' => ['sale' => ['check', 'transfer']],
+        ]);
     }
 
     private function tenant(string $role = 'reports'): array

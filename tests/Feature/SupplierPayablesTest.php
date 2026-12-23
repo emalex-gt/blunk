@@ -293,6 +293,8 @@ class SupplierPayablesTest extends SupplierPayablesTestCase
             ->assertInertia(fn (Assert $page) => $page->where('returnUrl', null));
 
         $this->enablePayables(false);
+        $this->get(route('supplier-payables.reports.aging'))->assertForbidden();
+        $this->get(route('supplier-payables.reports.aging.csv'))->assertForbidden();
         $this->get(route('supplier-payables.statement', ['supplier' => $supplier, 'tab' => 'payments']))->assertOk()
             ->assertInertia(fn (Assert $page) => $page->where('tab', 'payments')->has('payments.data', 1));
         $this->post(route('supplier-payables.payments.store', $supplier), [

@@ -251,7 +251,7 @@ class SupplierPayablesController extends Controller
 
     public function aging(Request $request): Response
     {
-        $business = $this->business(readOnly: true);
+        $business = $this->business();
         $access = $this->visibleBranches($request, $business);
         $scope = $this->historicalScope($request, $business, $access);
         $filters = $this->agingFilters($request);
@@ -348,7 +348,7 @@ class SupplierPayablesController extends Controller
 
     public function agingCsv(Request $request): StreamedResponse
     {
-        $business = $this->business(readOnly: true);
+        $business = $this->business();
         $filters = $this->agingFilters($request);
         $branches = $this->filterBranches($this->historicalScope($request, $business, $this->visibleBranches($request, $business)), $filters);
 

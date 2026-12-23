@@ -7,6 +7,7 @@ use App\Models\Customer;
 use App\Models\OperationDraft;
 use App\Models\Supplier;
 use App\Models\User;
+use App\Services\BranchAccessService;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
@@ -60,7 +61,29 @@ class OperationDrafts
             $query->where('user_id', $user->id);
         }
 
+        return self::scopeToAuthorizedBranches($query, $user);
+    }
+
+    public static function scopeToAuthorizedBranches(Builder $query, User $user): Builder
+    {
+        if (BranchInventory::branchesEnabled()) {
+            $branchIds = app(BranchAccessService::class)->authorizedBranches($user, currentBusinessId())->pluck('id');
+            foreach (['branch_id', 'source_branch_id', 'destination_branch_id'] as $column) {
+                $query->where(fn (Builder $drafts) => $drafts->whereNull($column)->orWhereIn($column, $branchIds));
+            }
+        }
+
         return $query;
+    }
+
+    public static function validateBranchReference(User $user, ?int $id, string $field): ?int
+    {
+        $id = self::validateBusinessReference($id, Branch::class, $field);
+        if ($id && BranchInventory::branchesEnabled()) {
+            app(BranchAccessService::class)->assertCanAccessBranch($user, $id, currentBusinessId());
+        }
+
+        return $id;
     }
 
     public static function normalizePayloadVersion(mixed $version): int
@@ -99,7 +122,7 @@ class OperationDrafts
         }
 
         DB::transaction(function () use ($draftId, $type, $convertedType, $convertedId, $request) {
-            $draft = OperationDraft::query()
+            $draft = self::scopeToAuthorizedBranches(OperationDraft::query(), $request->user())
                 ->where('business_id', currentBusinessId())
                 ->where('type', $type)
                 ->where('status', OperationDraft::STATUS_ACTIVE)

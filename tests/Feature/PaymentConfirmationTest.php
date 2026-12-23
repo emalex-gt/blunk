@@ -276,6 +276,7 @@ class PaymentConfirmationTest extends PaymentConfirmationTestCase
         $assertAvailability = fn (bool $visible) => $this->get(route('payment-confirmations.index'))->assertOk()
             ->assertInertia(fn (Assert $page) => $page->where('features.payment_confirmations_readable', $visible));
         $assertAvailability(false);
+        $this->postJson(route('payment-confirmations.bulk'), ['records' => [['id' => 1, 'version' => 0]]])->assertForbidden();
         $this->configure(['customer_payment' => ['mercadopago']]);
         $assertAvailability(false);
         $settings->refresh()->update(['payment_confirmations_enabled' => false, 'defer_customer_check_payments' => true]);
@@ -290,6 +291,7 @@ class PaymentConfirmationTest extends PaymentConfirmationTestCase
         $record = PaymentConfirmation::query()->sole();
         $settings->refresh()->update(['payment_confirmations_enabled' => false]);
         $assertAvailability(true);
+        $this->get(route('payment-confirmations.show', $record))->assertOk();
         $this->patch(route('payment-confirmations.update', $record), ['action' => 'confirm', 'version' => 0])->assertSessionHasNoErrors();
         $this->assertSame('confirmed', $record->fresh()->status);
         $assertAvailability(true);
@@ -305,6 +307,34 @@ class PaymentConfirmationTest extends PaymentConfirmationTestCase
         Permissions::assignRole($cashier, 'cashier');
         app(BranchAccessService::class)->replaceAccess($cashier, false, [$branch->id], $branch->id);
         $this->actingAs($cashier->fresh())->get(route('payment-confirmations.index'))->assertForbidden();
+    }
+
+    public function test_existing_receivable_can_be_collected_and_reversed_with_credit_sales_disabled(): void
+    {
+        [$business, $branch, $owner, $product] = $this->tenant();
+        $customer = $this->customer($business);
+        $sale = $this->creditSale($business, $branch, $owner, $customer, $product);
+        $business->tenantSetting()->firstOrFail()->update(['enable_credit_sales' => false]);
+
+        $this->get(route('credits.payments.index'))->assertOk()
+            ->assertInertia(fn (Assert $page) => $page->where('features.enable_credit_sales', false)
+                ->where('features.credit_collections_available', true)->has('payment_form'));
+        $this->getJson(route('credits.payments.customers'))->assertOk()->assertJsonCount(1, 'customers')
+            ->assertJsonPath('customers.0.id', $customer->id);
+        $this->postJson(route('sales.store'), [
+            'idempotency_key' => 'sale-after-credit-disable', 'document_type' => 'receipt', 'payment_condition' => 'credit',
+            'customer' => ['id' => $customer->id, 'name' => $customer->name, 'doc_type' => $customer->doc_type, 'doc_number' => $customer->doc_number],
+            'items' => [['product_id' => $product->id, 'quantity' => 1]],
+        ])->assertUnprocessable()->assertJsonValidationErrors('payment_condition');
+        $this->assertDatabaseCount('sales', 1);
+        $this->postJson(route('credits.accounts.adjustments.store', $customer))->assertForbidden();
+        $this->pay($customer, 'collection-after-credit-disable');
+        $this->assertSame('75.00', $sale->refresh()->credit_balance);
+        $payment = CustomerCreditPayment::query()->sole();
+        $this->get(route('credits.payments.print', $payment))->assertOk();
+        $this->post(route('credits.payments.cancel', $payment), ['idempotency_key' => 'reverse-after-credit-disable'])
+            ->assertSessionHasNoErrors();
+        $this->assertSame('100.00', $sale->refresh()->credit_balance);
     }
 
     public function test_confirmations_appear_before_the_management_group_headings_in_both_navigation_renderers(): void

@@ -9,6 +9,7 @@ use App\Models\Sale;
 use App\Models\TenantModule;
 use App\Models\TenantSetting;
 use App\Models\User;
+use App\Services\BranchAccessService;
 use App\Support\BranchInventory;
 use App\Support\OperationDrafts;
 use App\Support\Permissions;
@@ -258,6 +259,26 @@ class OperationDraftTest extends TestCase
             ->assertJsonPath('drafts.0.source_branch.id', $branchA->id);
     }
 
+    public function test_draft_reads_writes_and_discard_respect_branch_grants(): void
+    {
+        [$business, $user, $branch] = $this->tenant('owner');
+        $other = $this->branch($business, 'Sucursal restringida');
+        app(BranchAccessService::class)->replaceAccess($user, false, [$branch->id], $branch->id);
+        $allowed = $this->activeDraft($business, $user, $branch, 'transfer');
+        $restricted = $this->activeDraft($business, $user, $branch, 'transfer', ['destination_branch_id' => $other->id]);
+
+        $this->actingAs($user->fresh())->getJson(route('operation-drafts.index', ['type' => 'transfer']))
+            ->assertOk()->assertJsonCount(1, 'drafts')->assertJsonPath('drafts.0.id', $allowed->id);
+        $this->getJson(route('operation-drafts.index', ['type' => 'transfer', 'branch_id' => $other->id]))->assertForbidden();
+        $this->postJson(route('operation-drafts.store'), [
+            'type' => 'transfer', 'source_branch_id' => $branch->id, 'destination_branch_id' => $other->id,
+            'payload' => ['items' => []],
+        ])->assertForbidden();
+        $this->postJson(route('operation-drafts.discard', $restricted))->assertForbidden();
+        $this->postJson(route('operation-drafts.discard', $allowed))->assertOk();
+        $this->assertSame(OperationDraft::STATUS_ACTIVE, $restricted->refresh()->status);
+    }
+
     public function test_branch_filter_rejects_a_branch_from_another_business(): void
     {
         [$businessA, $userA] = $this->tenant('admin', 'Tenant A');
@@ -348,6 +369,7 @@ class OperationDraftTest extends TestCase
             'role' => $role,
             'is_active' => true,
             'current_branch_id' => $branch->id,
+            'all_branches_access' => true,
         ]);
         Permissions::assignRole($user, $role);
 

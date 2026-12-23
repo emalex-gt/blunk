@@ -98,7 +98,7 @@ class AccountReceivableController extends Controller
         abort_unless(module_enabled('credits', currentBusinessId()), 403, 'El módulo de créditos no está habilitado.');
         abort_unless(
             Permissions::userHas($request->user(), Permissions::CREDITS_PAYMENTS_VIEW)
-            || (Credits::enabled(currentBusinessId()) && Permissions::userHas($request->user(), Permissions::CREDITS_PAYMENTS_CREATE)),
+            || (Permissions::userHas($request->user(), Permissions::CREDITS_PAYMENTS_CREATE) && Credits::collectionsAvailable(currentBusinessId())),
             403,
         );
         $businessId = currentBusinessId();
@@ -167,8 +167,9 @@ class AccountReceivableController extends Controller
 
     public function paymentCustomers(Request $request): JsonResponse
     {
-        $this->ensureAvailable($request, Permissions::CREDITS_PAYMENTS_CREATE);
+        $this->ensureReadAvailable($request, Permissions::CREDITS_PAYMENTS_CREATE);
         $businessId = currentBusinessId();
+        abort_unless(Credits::collectionsAvailable($businessId), 403);
         BranchInventory::activeBranch($businessId);
         $data = $request->validate(['search' => ['nullable', 'string', 'max:120']]);
         $search = trim($data['search'] ?? '');
@@ -296,7 +297,7 @@ class AccountReceivableController extends Controller
 
     private function paymentForm(Request $request, int $businessId, ?\App\Models\Branch $branch = null): ?array
     {
-        if (! Credits::enabled($businessId) || ! Permissions::userHas($request->user(), Permissions::CREDITS_PAYMENTS_CREATE)) {
+        if (! Permissions::userHas($request->user(), Permissions::CREDITS_PAYMENTS_CREATE) || ! Credits::collectionsAvailable($businessId)) {
             return null;
         }
         $branch ??= BranchInventory::activeBranch($businessId);
@@ -502,7 +503,8 @@ class AccountReceivableController extends Controller
 
     public function storePayment(Request $request): RedirectResponse
     {
-        $this->ensureAvailable($request, Permissions::CREDITS_PAYMENTS_CREATE);
+        // The receivables service checks the amount against the locked balance.
+        $this->ensureReadAvailable($request, Permissions::CREDITS_PAYMENTS_CREATE);
         $businessId = currentBusinessId();
         $branch = BranchInventory::activeBranch($businessId);
         $country = (string) Business::query()->whereKey($businessId)->value('country');
@@ -638,7 +640,7 @@ class AccountReceivableController extends Controller
 
     public function reverseBalanceAdjustment(Request $request, CustomerCreditBalanceAdjustment $adjustment): RedirectResponse
     {
-        $this->ensureAvailable($request, Permissions::CREDITS_BALANCE_ADJUST_REVERSE);
+        $this->ensureReadAvailable($request, Permissions::CREDITS_BALANCE_ADJUST_REVERSE);
         $businessId = currentBusinessId();
         abort_unless((int) $adjustment->business_id === (int) $businessId, 403);
         $branchId = BranchInventory::activeBranch($businessId)->id;
@@ -726,7 +728,7 @@ class AccountReceivableController extends Controller
 
     public function cancelPayment(Request $request, CustomerCreditPayment $payment): RedirectResponse
     {
-        $this->ensureAvailable($request, Permissions::CREDITS_PAYMENTS_CANCEL);
+        $this->ensureReadAvailable($request, Permissions::CREDITS_PAYMENTS_CANCEL);
         abort_unless((int) $payment->business_id === (int) currentBusinessId(), 403);
         abort_unless((int) $payment->branch_id === (int) BranchInventory::activeBranch(currentBusinessId())->id, 403);
         $data = $request->validate([
