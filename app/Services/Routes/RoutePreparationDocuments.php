@@ -4,6 +4,8 @@ namespace App\Services\Routes;
 
 use App\Models\RoutePreparationBatch;
 use App\Support\Inventory\ProductQuantityPolicy;
+use Barryvdh\DomPDF\Facade\Pdf as PdfFacade;
+use Barryvdh\DomPDF\PDF;
 use Carbon\CarbonImmutable;
 
 class RoutePreparationDocuments
@@ -15,6 +17,12 @@ class RoutePreparationDocuments
     public function document(RoutePreparationBatch $batch): array
     {
         return $this->assemble($this->source($batch), tenantTimezone((int) $batch->business_id));
+    }
+
+    public static function pdf(string $type, array $document): PDF
+    {
+        return PdfFacade::loadView('pdf.route-preparation-batches.'.$type, compact('document'))
+            ->setPaper($type === 'receipts' ? [0, 0, 396, 612] : 'letter');
     }
 
     public function source(RoutePreparationBatch $batch): array

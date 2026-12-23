@@ -19,11 +19,14 @@ use App\Models\TenantModule;
 use App\Models\User;
 use App\Services\Routes\RouteGlobalOperationsService;
 use App\Services\Routes\RouteGlobalPreparationDocuments;
+use App\Services\Routes\RoutePreparationDocuments;
 use App\Services\Routes\RouteBranchCollectionSettingsService;
 use App\Support\BranchInventory;
 use App\Support\Permissions;
 use App\Models\StockReservation;
 use Barryvdh\DomPDF\Facade\Pdf;
+use Dompdf\Canvas;
+use Dompdf\Frame;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Validation\ValidationException;
 use Inertia\Testing\AssertableInertia as Assert;
@@ -614,9 +617,13 @@ class RouteGlobalOperationsTest extends TestCase
             ->assertSessionHas('global_preparation_result.processed.0.batch_id');
         $batchId = RoutePreparationBatch::query()->where('business_id', $business->id)->value('id');
 
-        $this->actingAs($actor)->get(route('routes.global-operations.documents.receipts', ['batch_ids' => [$batchId]]))
-            ->assertOk()
-            ->assertHeader('content-type', 'application/pdf');
+        foreach (['consolidated' => 'consolidado', 'products' => 'productos', 'receipts' => 'recibos'] as $type => $suffix) {
+            $response = $this->get(route("routes.global-operations.documents.{$type}", ['batch_ids' => [$batchId]]))
+                ->assertOk()
+                ->assertHeader('content-type', 'application/pdf')
+                ->assertDownload("preparacion-global-{$suffix}.pdf");
+            $this->assertStringStartsWith('%PDF-', $response->getContent());
+        }
         $this->actingAs($actor)->get(route('routes.global-operations.documents.receipts', ['batch_ids' => [$batchId, 999999]]))
             ->assertSessionHasErrors('batch_ids');
     }
@@ -635,6 +642,78 @@ class RouteGlobalOperationsTest extends TestCase
         $this->assertSame(1, preg_match('/\\/MediaBox\\s*\\[\\s*0(?:\\.0+)?\\s+0(?:\\.0+)?\\s+([0-9.]+)\\s+([0-9.]+)\\s*\\]/', $pdf, $matches));
         $this->assertEqualsWithDelta(396.0, (float) $matches[1], 0.1);
         $this->assertEqualsWithDelta(612.0, (float) $matches[2], 0.1);
+    }
+
+    public function test_preparation_pdfs_use_differentiated_widths_and_repeat_column_headers_on_continuation_pages(): void
+    {
+        $name = 'Producto de nombre extenso con presentación especial para impresión';
+        $code = '000123456789012345678901234567890123456789';
+        $address = 'Dirección extensa con instrucciones para localizar el acceso desde la carretera principal';
+        $product = ['name' => $name, 'code' => $code, 'brand' => 'Marca de prueba'];
+        $seller = ['name' => 'Vendedor de prueba'];
+        $order = [
+            'pre_sale_id' => 1,
+            'seller' => $seller,
+            'customer' => ['name' => 'Cliente de prueba', 'address' => $address, 'address_reference' => 'Referencia opcional'],
+            'notes' => 'Nota opcional',
+            'total_amount' => '1234567.89',
+            'lines' => array_fill(0, 65, [
+                'product' => $product,
+                'prepared_quantity' => '0.0325',
+                'unit_price' => '1234567.89',
+                'line_total' => '1234567.89',
+            ]),
+        ];
+        $document = [
+            'legacy' => false,
+            'country' => 'GT',
+            'orders' => [$order],
+            'groups' => [[
+                'seller' => $seller,
+                'order_dates' => [],
+                'locations' => [],
+                'client_count' => 1,
+                'unknown_clients' => 0,
+                'orders' => array_fill(0, 65, $order),
+                'products' => array_fill(0, 65, ['product' => $product, 'quantity' => '0.0325']),
+                'total' => '1234567.89',
+            ]],
+        ];
+
+        foreach ([
+            'consolidated' => [['No.', 'Cliente', 'Teléfono', 'Dirección', 'Observación', 'Total'], 'Dirección', 'No.'],
+            'products' => [['Nombre', 'Código', 'Cantidad', 'Revisado', 'Producto pendiente'], 'Nombre', 'Cantidad'],
+            'receipts' => [['Cantidad', 'Nombre', 'Código', 'Marca', 'Precio', 'Subtotal'], 'Nombre', 'Cantidad'],
+        ] as $type => [$columns, $wide, $narrow]) {
+            $headersByPage = [];
+            $pdf = RoutePreparationDocuments::pdf($type, $document);
+            $pdf->getDomPDF()->setCallbacks([[
+                'event' => 'end_frame',
+                'f' => static function (Frame $frame, Canvas $canvas) use (&$headersByPage): void {
+                    $node = $frame->get_node();
+                    if ($node instanceof \DOMElement && $node->tagName === 'th' && $node->getAttribute('scope') === 'col') {
+                        $headersByPage[$canvas->get_page_number()][trim($node->textContent)] = $frame->get_border_box()['w'];
+                    }
+                },
+            ]]);
+            $output = $pdf->output();
+            $this->assertStringStartsWith('%PDF-', $output);
+            $this->assertGreaterThan(1, count($headersByPage), $type);
+            $this->assertCount(preg_match_all('/\/Type\s*\/Page(?!s)\b/', $output), $headersByPage, $type);
+            foreach ($headersByPage as $headers) {
+                $this->assertSame($columns, array_keys($headers), $type);
+                $this->assertGreaterThan(2 * $headers[$narrow], $headers[$wide], $type);
+            }
+
+            $html = view("pdf.route-preparation-batches.{$type}", compact('document'))->render();
+            foreach (match ($type) {
+                'consolidated' => [$address, 'Referencia opcional', 'Nota opcional', 'Q 1,234,567.89'],
+                'products' => [$name, $code, '0.0325'],
+                'receipts' => [$name, $code, $address, 'Referencia opcional', 'Nota opcional', '0.0325', 'Q 1,234,567.89'],
+            } as $value) {
+                $this->assertStringContainsString($value, $html);
+            }
+        }
     }
 
     public function test_global_receipts_start_each_short_order_on_a_separate_page(): void

@@ -21,14 +21,19 @@
         <p>Sacó ruta <span class="write-in">&nbsp;</span> &nbsp; Revisó <span class="write-in">&nbsp;</span></p>
         @if ($document['legacy'])<p class="warning">Lote anterior al histórico documental. Este documento se reconstruye con datos actuales y puede diferir del original.</p>@endif
         <table>
-            <colgroup><col style="width: 46%"><col style="width: 14%"><col style="width: 10%"><col style="width: 12%"><col style="width: 18%"></colgroup>
             <thead>
+                <tr>
+                    <th scope="col" style="width: 47%">Nombre</th>
+                    <th scope="col" style="width: 16%">Código</th>
+                    <th scope="col" class="center" style="width: 11%">Cantidad</th>
+                    <th scope="col" class="center" style="width: 9%">Revisado</th>
+                    <th scope="col" class="center" style="width: 17%">Producto pendiente</th>
+                </tr>
                 <tr><th colspan="5">{{ $group['seller']['name'] ?? 'Vendedor no disponible' }}</th></tr>
-                <tr><th>Nombre</th><th>Código</th><th class="right">Cantidad</th><th>Revisado</th><th>Producto pendiente</th></tr>
             </thead>
             <tbody>
                 @forelse ($group['products'] as $row)
-                    <tr><td>{{ $row['product']['name'] ?? '—' }}</td><td>{{ $row['product']['code'] ?? '—' }}</td><td class="right">{{ \App\Services\Routes\RoutePreparationDocuments::quantity($row['quantity']) }}</td><td></td><td></td></tr>
+                    <tr><td>{{ $row['product']['name'] ?? '—' }}</td><td>{{ $row['product']['code'] ?? '—' }}</td><td class="center">{{ \App\Services\Routes\RoutePreparationDocuments::quantity($row['quantity']) }}</td><td class="center"></td><td class="center"></td></tr>
                 @empty
                     <tr><td colspan="5">No hay líneas de productos preparadas registradas.</td></tr>
                 @endforelse

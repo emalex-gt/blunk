@@ -7,9 +7,9 @@ use App\Models\RouteDeliveryBatch;
 use App\Services\Routes\RouteCommercialCorrectionService;
 use App\Services\Routes\RouteGlobalOperationsService;
 use App\Services\Routes\RouteGlobalPreparationDocuments;
+use App\Services\Routes\RoutePreparationDocuments;
 use App\Support\BranchInventory;
 use App\Support\Permissions;
-use Barryvdh\DomPDF\Facade\Pdf;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
 use Inertia\Inertia;
@@ -59,8 +59,7 @@ class RouteGlobalOperationsController extends Controller
         [$businessId, $branchId] = $this->scope($request);
         $document = $documents->forBatches($businessId, $branchId, $this->batchIds($request));
 
-        return Pdf::loadView('pdf.route-global-preparation.consolidated', compact('document'))
-            ->setPaper('letter')
+        return RoutePreparationDocuments::pdf('consolidated', $document)
             ->download('preparacion-global-consolidado.pdf');
     }
 
@@ -69,8 +68,7 @@ class RouteGlobalOperationsController extends Controller
         [$businessId, $branchId] = $this->scope($request);
         $document = $documents->forBatches($businessId, $branchId, $this->batchIds($request));
 
-        return Pdf::loadView('pdf.route-global-preparation.products', compact('document'))
-            ->setPaper('letter')
+        return RoutePreparationDocuments::pdf('products', $document)
             ->download('preparacion-global-productos.pdf');
     }
 
@@ -79,8 +77,7 @@ class RouteGlobalOperationsController extends Controller
         [$businessId, $branchId] = $this->scope($request);
         $document = $documents->forBatches($businessId, $branchId, $this->batchIds($request));
 
-        return Pdf::loadView('pdf.route-global-preparation.receipts', compact('document'))
-            ->setPaper([0, 0, 396, 612])
+        return RoutePreparationDocuments::pdf('receipts', $document)
             ->download('preparacion-global-recibos.pdf');
     }
 

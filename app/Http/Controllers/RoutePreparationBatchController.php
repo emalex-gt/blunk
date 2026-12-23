@@ -9,7 +9,6 @@ use App\Services\Routes\RoutePreparationBatchService;
 use App\Services\Routes\RoutePreparationDocuments;
 use App\Support\BranchInventory;
 use App\Support\Permissions;
-use Barryvdh\DomPDF\Facade\Pdf;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
 use Inertia\Inertia;
@@ -81,29 +80,27 @@ class RoutePreparationBatchController extends Controller
 
     public function consolidated(Request $request, RoutePreparationBatch $batch, RoutePreparationDocuments $documents)
     {
-        return $this->downloadDocument($request, $batch, $documents, 'consolidated', 'consolidado', 'letter');
+        return $this->downloadDocument($request, $batch, $documents, 'consolidated', 'consolidado');
     }
 
     public function receipts(Request $request, RoutePreparationBatch $batch, RoutePreparationDocuments $documents)
     {
-        return $this->downloadDocument($request, $batch, $documents, 'receipts', 'recibos', [0, 0, 396, 612]);
+        return $this->downloadDocument($request, $batch, $documents, 'receipts', 'recibos');
     }
 
     public function products(Request $request, RoutePreparationBatch $batch, RoutePreparationDocuments $documents)
     {
-        return $this->downloadDocument($request, $batch, $documents, 'products', 'productos', 'letter');
+        return $this->downloadDocument($request, $batch, $documents, 'products', 'productos');
     }
 
     private function downloadDocument(
         Request $request, RoutePreparationBatch $batch, RoutePreparationDocuments $documents,
-        string $view, string $suffix, string|array $paper,
+        string $view, string $suffix,
     ): \Illuminate\Http\Response {
         $this->authorizeBatch($request, $batch);
 
-        $response = Pdf::loadView('pdf.route-preparation-batches.'.$view, [
-            'batch' => $batch,
-            'document' => $documents->document($batch),
-        ])->setPaper($paper)->download("preparacion-lote-{$batch->id}-{$suffix}.pdf");
+        $response = RoutePreparationDocuments::pdf($view, $documents->document($batch))
+            ->download("preparacion-lote-{$batch->id}-{$suffix}.pdf");
         $batch->update(['documents_generated_at' => now()]);
 
         return $response;

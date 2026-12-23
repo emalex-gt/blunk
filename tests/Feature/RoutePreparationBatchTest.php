@@ -252,7 +252,7 @@ class RoutePreparationBatchTest extends TestCase
             preg_match_all('/data-order="(\d+)"/', $html, $matches);
             $this->assertSame(['1', '2', '3'], $matches[1]);
             if ($name === 'receipts') {
-                $this->assertStringContainsString('<td class="right">2.5</td>', $html);
+                $this->assertStringContainsString('<td class="center">2.5</td>', $html);
             }
         }
         $products = view('pdf.route-preparation-batches.products', compact('batch', 'document'))->render();
@@ -581,7 +581,7 @@ class RoutePreparationBatchTest extends TestCase
         }
         preg_match_all('/<th scope="col"[^>]*>([^<]+)<\/th>/', $html, $columns);
         $this->assertSame(['Cantidad', 'Nombre', 'Código', 'Marca', 'Precio', 'Subtotal'], $columns[1]);
-        $this->assertStringContainsString('<td class="right">3</td>', $html);
+        $this->assertStringContainsString('<td class="center">3</td>', $html);
         $this->assertStringContainsString('<td class="right">Q 20.00</td>', $html);
         $this->assertStringContainsString('<td class="right">Q 60.00</td>', $html);
         $this->assertStringContainsString('<td class="right"><strong>Q 60.00</strong></td>', $html);
@@ -626,10 +626,15 @@ class RoutePreparationBatchTest extends TestCase
         $outside = RoutePreparationBatch::query()->findOrFail($result->resultId)->replicate();
         $outside->fill(['branch_id' => $other->id])->save();
 
-        foreach (['consolidated', 'receipts', 'products'] as $document) {
-            $this->get(route("routes.preparation-batches.documents.{$document}", $result->resultId))
+        $this->get(route('routes.preparation-batches.index'))->assertOk();
+        $this->get(route('routes.preparation-batches.show', $result->resultId))->assertOk();
+
+        foreach (['consolidated' => 'consolidado', 'receipts' => 'recibos', 'products' => 'productos'] as $document => $suffix) {
+            $response = $this->get(route("routes.preparation-batches.documents.{$document}", $result->resultId))
                 ->assertOk()
-                ->assertHeader('content-type', 'application/pdf');
+                ->assertHeader('content-type', 'application/pdf')
+                ->assertDownload("preparacion-lote-{$result->resultId}-{$suffix}.pdf");
+            $this->assertStringStartsWith('%PDF-', $response->getContent());
             $this->get(route("routes.preparation-batches.documents.{$document}", $outside))->assertForbidden();
         }
     }

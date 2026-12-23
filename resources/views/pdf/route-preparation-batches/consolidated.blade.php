@@ -13,15 +13,21 @@
         <p>Entregó <span class="write-in">&nbsp;</span></p>
         @if ($document['legacy'])<p class="warning">Lote anterior al histórico documental. Este documento se reconstruye con datos actuales y puede diferir del original.</p>@endif
         <table>
-            <colgroup><col style="width: 6%"><col style="width: 20%"><col style="width: 13%"><col style="width: 29%"><col style="width: 18%"><col style="width: 14%"></colgroup>
             <thead>
+                <tr>
+                    <th scope="col" class="center" style="width: 6%">No.</th>
+                    <th scope="col" style="width: 22%">Cliente</th>
+                    <th scope="col" style="width: 13%">Teléfono</th>
+                    <th scope="col" style="width: 29%">Dirección</th>
+                    <th scope="col" style="width: 15%">Observación</th>
+                    <th scope="col" class="right" style="width: 15%">Total</th>
+                </tr>
                 <tr><th colspan="6">{{ $group['seller']['name'] ?? 'Vendedor no disponible' }}</th></tr>
-                <tr><th>No.</th><th>Cliente</th><th>Teléfono</th><th>Dirección</th><th>Observación</th><th class="right">Total</th></tr>
             </thead>
             <tbody>
                 @foreach ($group['orders'] as $order)
                     <tr data-order="{{ $order['pre_sale_id'] ?? '' }}">
-                        <td>{{ $loop->iteration }}</td>
+                        <td class="center">{{ $loop->iteration }}</td>
                         <td>{{ data_get($order, 'customer.commercial_name') ?: (data_get($order, 'customer.name') ?? '—') }}</td>
                         <td>{{ data_get($order, 'customer.phone') ?? '—' }}</td>
                         <td>{{ data_get($order, 'customer.address') ?? '—' }}@if (data_get($order, 'customer.address_reference'))<br>{{ data_get($order, 'customer.address_reference') }}@endif</td>
