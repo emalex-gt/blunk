@@ -63,6 +63,13 @@ class SaleTicketProductPresentationTest extends TestCase
             $document = new \DOMDocument();
             $document->loadHTML(view($view, $data)->render(), LIBXML_NONET | LIBXML_NOERROR | LIBXML_NOWARNING);
             $xpath = new \DOMXPath($document);
+            $table = $xpath->query('//table[@data-sale-ticket-detail]')->item(0);
+            $this->assertNotNull($table, $view);
+            $this->assertCount(2, $xpath->query('.//*[@class="sale-ticket-quantity"]', $table), $view);
+            $quantity = $xpath->query('./tbody/tr/td[@class="sale-ticket-quantity"]/span[@class="ticket-quantity"]', $table);
+            $this->assertCount(1, $quantity, $view);
+            $this->assertSame('1', trim($quantity->item(0)->textContent), $view);
+            $this->assertCount(2, $xpath->query('./tbody/tr/td[normalize-space(.)="8.50" and not(@class="sale-ticket-quantity")]', $table), $view);
             $description = $xpath->query('//table[@data-sale-ticket-detail]/tbody/tr/td[@class="sale-ticket-product"]');
             $this->assertCount(1, $description, $view);
             $labels = $xpath->query('./div[contains(@class, "item-identifiers")]/div | ./div[@class="item-name"]', $description->item(0));

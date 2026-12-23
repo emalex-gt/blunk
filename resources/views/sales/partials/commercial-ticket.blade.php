@@ -15,7 +15,7 @@
 <table class="sale-ticket-detail" data-sale-ticket-detail>
     <thead>
         <tr>
-            <th scope="col">Cant.</th>
+            <th scope="col" class="sale-ticket-quantity">Cant.</th>
             @unless ($hasFractionalQuantities)
                 <th scope="col" class="sale-ticket-name">Nombre</th>
             @endunless

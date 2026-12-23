@@ -125,6 +125,8 @@
         vertical-align: top;
         overflow-wrap: anywhere;
     }
+    .sale-ticket-detail th.sale-ticket-quantity,
+    .sale-ticket-detail td.sale-ticket-quantity { text-align: center; }
     .sale-ticket-detail th,
     .sale-ticket-detail tbody + tbody > tr:first-child > td { border-top: 1px dashed #000; }
     .sale-ticket-detail th { border-bottom: 1px dashed #000; }

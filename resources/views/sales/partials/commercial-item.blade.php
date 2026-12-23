@@ -19,7 +19,7 @@
     <tbody>
         <tr>
             @unless ($hasFractionalQuantities)
-                <td><span class="ticket-quantity">{{ $quantity }}</span></td>
+                <td class="sale-ticket-quantity"><span class="ticket-quantity">{{ $quantity }}</span></td>
             @endunless
             <td @if ($hasFractionalQuantities) colspan="{{ $columnCount }}" @endif class="sale-ticket-product">
                 @include('print.partials.product-identifiers', ['presentation' => 'ticket'])
@@ -28,7 +28,7 @@
             @if ($hasFractionalQuantities)
                 </tr>
                 <tr>
-                    <td><span class="ticket-quantity">{{ $quantity }}</span></td>
+                    <td class="sale-ticket-quantity"><span class="ticket-quantity">{{ $quantity }}</span></td>
             @endif
             <td>{{ $formatAmount($item->unit_price) }}</td>
             @if ($showGross)
