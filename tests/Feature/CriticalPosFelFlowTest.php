@@ -1168,7 +1168,7 @@ class CriticalPosFelFlowTest extends TestCase
         $this->actingAs($user)
             ->get(route('sales.receipt', $line->sale))
             ->assertOk()
-            ->assertSee('Descuento:')
+            ->assertSee('Desc.')
             ->assertSee('0.05')
             ->assertSee('295.00')
             ->assertDontSee('294.95');
@@ -1274,7 +1274,7 @@ class CriticalPosFelFlowTest extends TestCase
             ->get(route('sales.receipt', $lines->first()->sale))
             ->assertOk()
             ->assertViewIs('sales.receipt-ticket')
-            ->assertSee('Descuento:')
+            ->assertSee('Desc.')
             ->assertSee('14.74')
             ->assertSee('5.26')
             ->assertSee('180.00')
@@ -1291,6 +1291,141 @@ class CriticalPosFelFlowTest extends TestCase
             ->assertSee('5.26')
             ->assertSee('180.00')
             ->assertDontSee('170.00');
+    }
+
+    public function test_sale_print_prices_use_the_stored_line_amounts_and_preserve_fractional_quantities(): void
+    {
+        $render = static function (array $amounts, string $presentation): string {
+            $item = new SaleItem($amounts + ['product_name' => 'Producto de prueba']);
+            $item->setRelation('product', null);
+
+            if ($presentation === 'ticket') {
+                return view('sales.partials.commercial-ticket', [
+                    'items' => [$item], 'settings' => null, 'country' => 'GT',
+                ])->render();
+            }
+
+            return view('sales.partials.commercial-item', [
+                'item' => $item, 'settings' => null, 'country' => 'GT', 'presentation' => $presentation,
+            ])->render();
+        };
+
+        $discounted = [
+            'quantity' => '0.032000', 'unit_price' => '10.00', 'total_before_discount' => '0.32',
+            'line_discount_amount' => '0.06', 'general_discount_amount' => '0.04', 'discount_amount' => '0.10',
+            'total_after_discount' => '0.22', 'total' => '0.22',
+        ];
+        $ticket = $render($discounted, 'ticket');
+        $this->assertSame([['Producto de prueba', ['0.032', '10.00', '0.32', '0.10', '0.22']]], $this->saleTicketRows($ticket));
+        $document = $render($discounted, 'document');
+        foreach (['0.032', 'Q 10.00', 'Q 0.32', '-Q 0.10', 'Q 0.22'] as $value) {
+            $this->assertStringContainsString($value, $document);
+        }
+
+        foreach ([
+            ['10.0000', '99999999.99', '999999999.90', '99,999,999.99', '999,999,999.90'],
+            ['0.0001', '12345.00', '1.23', '12,345.00', '1.23'],
+        ] as [$quantity, $unitPrice, $gross, $formattedUnitPrice, $formattedGross]) {
+            $ticket = $render([
+                'quantity' => $quantity, 'unit_price' => $unitPrice, 'total_before_discount' => $gross,
+                'discount_amount' => '0.00', 'total_after_discount' => $gross, 'total' => $gross,
+            ], 'ticket');
+            $fractional = $quantity === '0.0001';
+            $this->assertSame(
+                [['Producto de prueba', [$fractional ? $quantity : '10', $formattedUnitPrice, $formattedGross]]],
+                $this->saleTicketRows($ticket, showDiscount: false, hasFractionalQuantities: $fractional),
+            );
+        }
+
+        $historical = $render([
+            'quantity' => '100.0000', 'unit_price' => '3.00', 'discount_amount' => '5.00', 'total' => '295.00',
+        ], 'ticket');
+        $this->assertSame(
+            [['Producto de prueba', ['100', '3.00', '5.00', '295.00']]],
+            $this->saleTicketRows($historical, hasFractionalQuantities: false),
+        );
+        $historicalFractional = $render([
+            'quantity' => '100.0001', 'unit_price' => '3.00', 'discount_amount' => '5.00', 'total' => '295.00',
+        ], 'ticket');
+        $this->assertSame([['Producto de prueba', ['100.0001', '3.00', '—', '5.00', '295.00']]], $this->saleTicketRows($historicalFractional));
+
+        $withoutDiscount = new SaleItem([
+            'product_name' => 'Cemento', 'quantity' => '3', 'unit_price' => '85.00',
+            'total_before_discount' => '255.00', 'discount_amount' => '0.00', 'total' => '255.00',
+        ]);
+        $withDistributedDiscount = new SaleItem(array_replace($discounted, [
+            'product_name' => 'Harina', 'line_discount_amount' => '0.00', 'general_discount_amount' => '0.10',
+        ]));
+        $withoutDiscount->setRelation('product', null);
+        $withDistributedDiscount->setRelation('product', null);
+        $mixed = view('sales.partials.commercial-ticket', [
+            'items' => [$withoutDiscount, $withDistributedDiscount], 'settings' => null, 'country' => 'GT',
+        ])->render();
+        $this->assertSame([
+            ['Cemento', ['3', '85.00', '255.00', '0.00', '255.00']],
+            ['Harina', ['0.032', '10.00', '0.32', '0.10', '0.22']],
+        ], $this->saleTicketRows($mixed));
+    }
+
+    public function test_sale_print_integer_tickets_keep_code_barcode_and_name_in_order(): void
+    {
+        $settings = (new TenantSetting)->forceFill(['show_product_code_on_receipts' => true, 'show_product_barcode_on_receipts' => true]);
+        $items = [];
+        foreach ([
+            ['Martillo', 'COD-001', '7501234567890'],
+            ['Destornillador', null, '7501234567891'],
+            ['Clavos', null, null],
+        ] as [$name, $code, $barcode]) {
+            $item = new SaleItem([
+                'product_name' => $name, 'quantity' => '2.0000', 'unit_price' => '25.50',
+                'total_before_discount' => '51.00', 'total' => '51.00', 'discount_amount' => '0.00',
+            ]);
+            $item->setRelation('product', (new Product)->forceFill(['code' => $code, 'barcode' => $barcode]));
+            $items[] = $item;
+        }
+
+        $ticket = view('sales.partials.commercial-ticket', compact('items', 'settings') + ['country' => 'GT'])->render();
+        $this->assertSame([
+            ['COD-001 7501234567890 Martillo', ['2', '25.50', '51.00']],
+            ['7501234567891 Destornillador', ['2', '25.50', '51.00']],
+            ['Clavos', ['2', '25.50', '51.00']],
+        ], $this->saleTicketRows($ticket, showDiscount: false, hasFractionalQuantities: false));
+    }
+
+    private function saleTicketRows(string $html, bool $showDiscount = true, bool $hasFractionalQuantities = true): array
+    {
+        $document = new \DOMDocument();
+        $document->loadHTML(
+            str_contains($html, '<!doctype html>') ? $html : '<!doctype html><meta charset="utf-8">'.$html,
+            LIBXML_NONET | LIBXML_NOERROR | LIBXML_NOWARNING,
+        );
+        $xpath = new \DOMXPath($document);
+        $tables = $xpath->query('//table[@data-sale-ticket-detail]');
+        $this->assertCount(1, $tables);
+        $table = $tables->item(0);
+        $text = static fn (\DOMNode $element): string => $xpath->evaluate('normalize-space(.)', $element);
+        $headers = $xpath->query('./thead/tr/th[@scope="col"]', $table);
+        $this->assertCount(1, $xpath->query('./thead/tr', $table));
+        $expectedHeaders = [
+            'Cant.', ...($hasFractionalQuantities ? [] : ['Nombre']), 'P.Unit.',
+            ...($showDiscount ? ($hasFractionalQuantities ? ['Bruto', 'Desc.'] : ['Desc.']) : []),
+            'Total',
+        ];
+        $this->assertSame($expectedHeaders, array_map($text, iterator_to_array($headers)));
+        $columnCount = count($expectedHeaders);
+
+        $rows = [];
+        foreach ($xpath->query('./tbody', $table) as $group) {
+            $this->assertCount($hasFractionalQuantities ? 2 : 1, $xpath->query('./tr', $group));
+            $description = $xpath->query($hasFractionalQuantities ? './tr[1]/td[@colspan="'.$columnCount.'"]' : './tr[1]/td[2]', $group);
+            $this->assertCount(1, $description);
+            $labels = $xpath->query('./div[contains(@class, "item-identifiers")]/div | ./div[@class="item-name"]', $description->item(0));
+            $amounts = $xpath->query($hasFractionalQuantities ? './tr[2]/td' : './tr[1]/td[position() != 2]', $group);
+            $this->assertCount($columnCount - (int) !$hasFractionalQuantities, $amounts);
+            $rows[] = [implode(' ', array_map($text, iterator_to_array($labels))), array_map($text, iterator_to_array($amounts))];
+        }
+
+        return $rows;
     }
 
     public function test_historical_general_discount_uses_the_sale_header_when_line_breakdown_is_zero(): void
@@ -1315,7 +1450,7 @@ class CriticalPosFelFlowTest extends TestCase
         $this->actingAs($user)
             ->get(route('sales.receipt', $sale))
             ->assertOk()
-            ->assertSee('Descuento')
+            ->assertSee('Desc.')
             ->assertSee('10.00')
             ->assertSee('90.00');
     }
@@ -5191,6 +5326,110 @@ class CriticalPosFelFlowTest extends TestCase
         $this->assertSame('certified', $document->fresh()->status);
     }
 
+    public function test_fel_print_reads_certified_dte_siblings_and_recovers_the_local_certification_date(): void
+    {
+        $this->withoutVite();
+        [$business, $user] = $this->tenant(country: 'GT', modules: ['pos', 'fel_gt'], role: 'owner');
+        $this->felSettings($business);
+        $product = $this->product($business, name: 'Producto FEL de prueba', stock: 20, salePrice: 10);
+        Http::fake();
+
+        foreach ([
+            ['851D92FD-166F-4CFE-925C-ADC0ABB4260D', '0.032000', '0.32', '0.10', '0.22', false],
+            ['951D92FD-166F-4CFE-925C-ADC0ABB4260D', '10', '100.00', '0.00', '100.00', true],
+        ] as [$uuid, $quantity, $gross, $discount, $total, $supplementOnly]) {
+            $xml = <<<XML
+                <dte:GTDocumento xmlns:dte="http://www.sat.gob.gt/dte/fel/0.2.0" Version="0.1">
+                <dte:SAT><dte:DTE ID="DatosCertificados"><dte:DatosEmision>
+                <dte:DatosGenerales Tipo="FACT" CodigoMoneda="GTQ" FechaHoraEmision="2026-12-18T16:22:27"/>
+                <dte:Emisor NITEmisor="5888492" NombreEmisor="Emisor histórico" NombreComercial="Comercio histórico" CodigoEstablecimiento="2"/>
+                <dte:Receptor IDReceptor="CF" NombreReceptor="Consumidor Final"/>
+                <dte:Items><dte:Item NumeroLinea="1"><dte:Cantidad>$quantity</dte:Cantidad><dte:PrecioUnitario>10.000000</dte:PrecioUnitario>
+                <dte:Precio>$gross</dte:Precio><dte:Descuento>$discount</dte:Descuento><dte:Total>$total</dte:Total></dte:Item></dte:Items>
+                <dte:Totales><dte:GranTotal>$total</dte:GranTotal></dte:Totales></dte:DatosEmision>
+                <dte:Certificacion><dte:NumeroAutorizacion Serie="A" Numero="42">$uuid</dte:NumeroAutorizacion>
+                <dte:FechaHoraCertificacion>2026-12-18T16:22:29</dte:FechaHoraCertificacion></dte:Certificacion>
+                </dte:DTE></dte:SAT></dte:GTDocumento>
+                XML;
+            $encoded = base64_encode($xml);
+            $payload = DigifactRecoveryEvidence::payload($total, '2026-12-18T16:22:27-06:00');
+            $identifiers = app(DigifactInvoiceService::class)->extractCertificationIdentifiers(['GUID' => $uuid, 'ResponseDATA1' => $encoded]);
+            $this->assertSame('2026-12-18T22:22:29+00:00', $identifiers['certification_date']?->toIso8601String());
+            $identity = FelPrintIdentity::capture($payload, [], $uuid, $encoded);
+            $this->assertSame('matched', $identity['xml_status']);
+            $this->assertSame('CF', $identity['receiver']);
+            $previous = array_replace(FelPrintIdentity::capture($payload, [], $uuid), [
+                'xml_status' => 'invalid', 'xml_sha256' => hash('sha256', $xml),
+            ]);
+            $sale = Sale::create([
+                'business_id' => $business->id, 'customer_name' => 'Consumidor Final', 'customer_doc_number' => 'CF',
+                'subtotal_before_discount' => $gross, 'discount_amount' => $discount, 'total' => $total,
+                'payment_method' => 'cash', 'document_type' => 'invoice', 'status' => 'completed',
+                'certification_status' => 'certified', 'fel_uuid' => $uuid, 'created_by' => $user->id,
+            ]);
+            $document = ElectronicDocument::create([
+                'business_id' => $business->id, 'sale_id' => $sale->id, 'provider' => 'digifact',
+                'environment' => 'test', 'document_type' => 'invoice', 'status' => 'certified',
+                'uuid' => $uuid, 'series' => 'A', 'number' => '42', 'request_payload' => $payload,
+                'fiscal_identity' => $previous, 'xml_base64' => $supplementOnly ? null : $encoded,
+            ]);
+            if ($supplementOnly) {
+                $document->fiscalIdentityEvidence()->create([
+                    'source' => 'digifact_get_document', 'recorded_by' => $user->id,
+                    'xml_sha256' => hash('sha256', $xml), 'xml_base64' => $encoded,
+                    'identity' => $identity, 'recorded_at' => now(),
+                ]);
+            }
+            $sale->update(['electronic_document_id' => $document->id]);
+            SaleItem::create([
+                'business_id' => $business->id, 'sale_id' => $sale->id, 'product_id' => $product->id,
+                'product_name' => $product->name, 'quantity' => $quantity, 'unit_price' => 10, 'unit_cost' => 5,
+                'total_before_discount' => $gross, 'line_discount_amount' => $discount, 'discount_amount' => $discount,
+                'total_after_discount' => $total, 'total' => $total,
+            ]);
+
+            TenantSetting::query()->where('business_id', $business->id)->update(['receipt_format' => 'ticket']);
+            $signed = URL::temporarySignedRoute('sales.fel-document', now()->addMinutes(10), ['sale' => $sale->id]);
+            $expectedTime = '2026-12-18 16:22:29';
+            $displayQuantity = $supplementOnly ? '10' : '0.032';
+            $felTicket = $this->actingAs($user)->get($signed)->assertOk()->assertViewIs('sales.fel-ticket')
+                ->assertViewHas('fel', fn ($fel) => $fel['certified_at'] === $expectedTime
+                    && $fel['certifier_tax_id'] === 'No disponible'
+                    && $fel['certifier_name'] === 'No disponible')
+                ->assertSee('Identidad fiscal histórica incompleta')
+                ->assertSee('Certificador NIT No disponible')
+                ->assertSee('Fecha Hora Certificación: '.$expectedTime)
+                ->assertSee('Q '.$total);
+            $receiptTicket = $this->get(route('sales.receipt', $sale))->assertOk()->assertViewIs('sales.receipt-ticket')
+                ->assertSee('Q '.$total);
+            $showDiscount = ! $supplementOnly;
+            $expectedRow = [$displayQuantity, '10.00', ...($showDiscount ? [$gross, $discount] : []), $total];
+            $rows = $this->saleTicketRows($felTicket->getContent(), $showDiscount, hasFractionalQuantities: $showDiscount);
+            $this->assertSame([['Producto FEL de prueba', $expectedRow]], $rows);
+            $this->assertSame($rows, $this->saleTicketRows($receiptTicket->getContent(), $showDiscount, hasFractionalQuantities: $showDiscount));
+            if (! $supplementOnly) {
+                $this->get(route('sales.fel-document', $sale))->assertSee('0.10');
+            }
+            TenantSetting::query()->where('business_id', $business->id)->update(['receipt_format' => 'document']);
+            $this->get(route('sales.fel-document', $sale))->assertOk()->assertViewIs('sales.fel-document')
+                ->assertViewHas('paperSize', 'Letter')
+                ->assertSeeInOrder([
+                    'Importe bruto', $displayQuantity, 'Producto FEL de prueba', 'Q 10.00', 'Q '.$gross,
+                    ($showDiscount ? '-' : '').'Q '.$discount, 'Q '.$total, 'Fecha de certificación: '.$expectedTime,
+                ]);
+            $this->get(route('sales.show', $sale))->assertInertia(fn (Assert $page) => $page
+                ->where('sale.electronic_document.certification_date', '2026-12-18 16:22'));
+            $this->assertEquals($previous, $document->fresh()->fiscal_identity);
+            $this->assertNull($document->fresh()->certification_date);
+            if (! $supplementOnly) {
+                $document->update(['xml_base64' => base64_encode(str_replace('Comercio histórico', 'Otro comercio', $xml))]);
+                $this->get(route('sales.fel-document', $sale))->assertStatus(409)->assertSee('datos fiscales contradictorios');
+            }
+        }
+
+        Http::assertNothingSent();
+    }
+
     public function test_fel_print_identity_rejects_xml_with_mismatched_authorization_or_issuer(): void
     {
         $payload = ['Header' => ['DocType' => 'FACT'], 'Seller' => ['TaxID' => '116806982', 'Name' => 'Nombre conservado'],
@@ -5204,10 +5443,10 @@ class CriticalPosFelFlowTest extends TestCase
             ['document_type', 'expected-authorization', '116806982', 'CF', 'FCAM', '80.00'],
             ['total', 'expected-authorization', '116806982', 'CF', 'FACT', '90.00'],
         ] as [$field, $uuid, $nit, $buyer, $type, $total]) {
-            $xml = '<GTDocumento><DTE><DatosDTE><DatosEmision><DatosGenerales Tipo="'.$type.'"/>'
+            $xml = '<GTDocumento><DTE><DatosEmision><DatosGenerales Tipo="'.$type.'"/>'
                 .'<Emisor NITEmisor="'.$nit.'" NombreEmisor="Nombre de otro documento"/><Receptor IDReceptor="'.$buyer.'"/>'
                 .'<Totales><GranTotal>'.$total.'</GranTotal></Totales></DatosEmision>'
-                .'<Certificacion><NumeroAutorizacion>'.$uuid.'</NumeroAutorizacion></Certificacion></DatosDTE></DTE></GTDocumento>';
+                .'<Certificacion><NumeroAutorizacion>'.$uuid.'</NumeroAutorizacion></Certificacion></DTE></GTDocumento>';
             $snapshot = FelPrintIdentity::capture($payload, [], 'expected-authorization', base64_encode($xml));
             $this->assertSame('Nombre conservado', $snapshot['issuer_name']);
             $this->assertSame('request_payload', $snapshot['sources']['issuer_name']);

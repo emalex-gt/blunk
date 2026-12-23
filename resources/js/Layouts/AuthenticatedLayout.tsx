@@ -12,6 +12,12 @@ type NavItem = {
     group?: string;
 };
 
+type ReportGroup = {
+    id: string;
+    label: string;
+    items: NavItem[];
+};
+
 type DropdownKey = 'management' | 'reports' | 'settings';
 
 type BranchOption = {
@@ -121,34 +127,72 @@ export default function Authenticated({
         features.manual_billing_inventory_readable && can('manual_billing.view') ? { group: 'Control de facturación', label: 'Inventario de control', href: route('manual-billing.inventory'), active: route().current('manual-billing.inventory') } : null,
     ].filter(Boolean) as NavItem[];
 
-    const reportItems: NavItem[] = [
-        features.supplier_payables_readable && can('supplier_payables.reports') ? { label: 'Antigüedad de cuentas por pagar', href: route('supplier-payables.reports.aging'), active: route().current('supplier-payables.reports.*') } : null,
-        hasModule('reports') && can('reports.sales.view') ? { label: 'Ventas', href: route('reports.sales'), active: route().current('reports.sales') } : null,
-        hasModule('reports') && can('reports.inventory.view') ? { label: 'Inventario', href: route('reports.inventory'), active: route().current('reports.inventory') } : null,
-        hasModule('reports') && can('reports.inventory_adjustments.view') ? { label: 'Ajustes de inventario', href: route('reports.inventory-adjustments'), active: route().current('reports.inventory-adjustments*') } : null,
-        hasModule('reports') && can('reports.products_without_sales.view') ? { label: 'Productos sin ventas', href: route('reports.products-without-sales'), active: route().current('reports.products-without-sales') } : null,
-        hasModule('reports') && can('reports.products_without_cost.view') ? { label: 'Productos sin costo', href: route('reports.products-without-cost'), active: route().current('reports.products-without-cost') } : null,
-        hasModule('reports') && can('reports.anomalous_prices.view') ? { label: 'Precios anómalos', href: route('reports.anomalous-prices'), active: route().current('reports.anomalous-prices') } : null,
-        hasModule('reports') && can('reports.low_stock.view') ? { label: 'Stock bajo', href: route('reports.low-stock'), active: route().current('reports.low-stock') } : null,
-        hasModule('reports') && can('reports.daily.view') ? { label: 'Diario', href: route('reports.daily'), active: route().current('reports.daily') } : null,
-        hasModule('reports') && can('reports.expenses.view') ? { label: 'Gastos', href: route('reports.expenses'), active: route().current('reports.expenses') } : null,
-        hasModule('reports') && can('reports.confirmations.view') ? { label: 'Reporte de confirmaciones', href: route('reports.confirmations'), active: route().current('reports.confirmations') } : null,
-        hasModule('reports') && can('reports.profit.view') ? { label: 'Utilidades', href: route('reports.profit'), active: route().current('reports.profit') } : null,
-        hasModule('reports') && can('reports.warehouse_money.view') ? { label: 'Dinero en bodega', href: route('reports.warehouse-money'), active: route().current('reports.warehouse-money') } : null,
-        hasModule('reports') && can('reports.top_products.view') ? { label: 'Productos más vendidos', href: route('reports.top-products'), active: route().current('reports.top-products') } : null,
-        hasModule('reports') && can('reports.sales_by_seller.view') ? { label: 'Ventas por vendedor', href: route('reports.sales-by-seller'), active: route().current('reports.sales-by-seller') } : null,
-        hasModule('reports') && can('reports.sales_by_date.view') ? { label: 'Ventas por fecha', href: route('reports.sales-by-date'), active: route().current('reports.sales-by-date') } : null,
-        hasModule('reports') && can('reports.sales.view') && can('reports.sales.summary.view') ? { label: 'Análisis de ventas global', href: route('reports.sales-global'), active: route().current('reports.sales-global') } : null,
-        hasModule('reports') && can('reports.sales_by_customer.view') ? { label: 'Ventas por cliente', href: route('reports.sales-by-customer'), active: route().current('reports.sales-by-customer') } : null,
-        hasModule('reports') && can('reports.sales_by_customer.view') ? { label: 'Pareto (80-20)', href: route('reports.pareto'), active: route().current('reports.pareto') } : null,
-        hasModule('reports') && can('reports.sales_by_customer.view') ? { label: 'Clientes nuevos', href: route('reports.customers-new'), active: route().current('reports.customers-new') } : null,
-        hasModule('reports') && can('reports.sales_by_customer.view') ? { label: 'Clientes salidas', href: route('reports.customers-departures'), active: route().current('reports.customers-departures') } : null,
-        hasModule('reports') && can('reports.sales_by_customer.view') ? { label: 'Constancia', href: route('reports.customer-consistency'), active: route().current('reports.customer-consistency') } : null,
-        hasModule('reports') && can('reports.sales_detailed.view') ? { label: 'Ventas detalladas', href: route('reports.sales-detailed'), active: route().current('reports.sales-detailed') } : null,
-        hasModule('reports') && can('reports.products_sold_detailed.view') ? { label: 'Productos vendidos detallado', href: route('reports.products-sold-detailed'), active: route().current('reports.products-sold-detailed') } : null,
-        hasModule('reports') && can('reports.products_sold_summary.view') ? { label: 'Análisis de ventas por producto', href: route('reports.products-sold-summary'), active: route().current('reports.products-sold-summary') } : null,
-        hasModule('routes') && can('routes.reports.sap.view') ? { label: 'Reporte SAP de rutas', href: route('routes.reports.sap'), active: route().current('routes.reports.sap*') } : null,
-    ].filter(Boolean) as NavItem[];
+    const reportGroups: ReportGroup[] = [
+        {
+            id: 'finance',
+            label: 'Caja y finanzas',
+            items: [
+                hasModule('reports') && can('reports.daily.view') ? { label: 'Diario', href: route('reports.daily'), active: route().current('reports.daily') } : null,
+                hasModule('reports') && can('reports.confirmations.view') ? { label: 'Reporte de confirmaciones', href: route('reports.confirmations'), active: route().current('reports.confirmations') } : null,
+                hasModule('reports') && can('reports.expenses.view') ? { label: 'Gastos', href: route('reports.expenses'), active: route().current('reports.expenses') } : null,
+                hasModule('reports') && can('reports.profit.view') ? { label: 'Utilidades', href: route('reports.profit'), active: route().current('reports.profit') } : null,
+                features.supplier_payables_readable && can('supplier_payables.reports') ? { label: 'Antigüedad de cuentas por pagar', href: route('supplier-payables.reports.aging'), active: route().current('supplier-payables.reports.*') } : null,
+            ],
+        },
+        {
+            id: 'sales',
+            label: 'Ventas',
+            items: [
+                hasModule('reports') && can('reports.sales.view') ? { label: 'Ventas', href: route('reports.sales'), active: route().current('reports.sales') } : null,
+                hasModule('reports') && can('reports.sales_detailed.view') ? { label: 'Ventas detalladas', href: route('reports.sales-detailed'), active: route().current('reports.sales-detailed') } : null,
+                hasModule('reports') && can('reports.sales_by_date.view') ? { label: 'Ventas por fecha', href: route('reports.sales-by-date'), active: route().current('reports.sales-by-date') } : null,
+                hasModule('reports') && can('reports.sales_by_seller.view') ? { label: 'Ventas por vendedor', href: route('reports.sales-by-seller'), active: route().current('reports.sales-by-seller') } : null,
+                hasModule('reports') && can('reports.sales.view') && can('reports.sales.summary.view') ? { label: 'Análisis de ventas global', href: route('reports.sales-global'), active: route().current('reports.sales-global') } : null,
+            ],
+        },
+        {
+            id: 'customers',
+            label: 'Clientes',
+            items: [
+                hasModule('reports') && can('reports.sales_by_customer.view') ? { label: 'Ventas por cliente', href: route('reports.sales-by-customer'), active: route().current('reports.sales-by-customer') } : null,
+                hasModule('reports') && can('reports.sales_by_customer.view') ? { label: 'Clientes nuevos', href: route('reports.customers-new'), active: route().current('reports.customers-new') } : null,
+                hasModule('reports') && can('reports.sales_by_customer.view') ? { label: 'Clientes salidas', href: route('reports.customers-departures'), active: route().current('reports.customers-departures') } : null,
+                hasModule('reports') && can('reports.sales_by_customer.view') ? { label: 'Constancia', href: route('reports.customer-consistency'), active: route().current('reports.customer-consistency') } : null,
+                hasModule('reports') && can('reports.sales_by_customer.view') ? { label: 'Pareto (80-20)', href: route('reports.pareto'), active: route().current('reports.pareto') } : null,
+            ],
+        },
+        {
+            id: 'products',
+            label: 'Productos',
+            items: [
+                hasModule('reports') && can('reports.top_products.view') ? { label: 'Productos más vendidos', href: route('reports.top-products'), active: route().current('reports.top-products') } : null,
+                hasModule('reports') && can('reports.products_sold_summary.view') ? { label: 'Análisis de ventas por producto', href: route('reports.products-sold-summary'), active: route().current('reports.products-sold-summary') } : null,
+                hasModule('reports') && can('reports.products_sold_detailed.view') ? { label: 'Productos vendidos detallado', href: route('reports.products-sold-detailed'), active: route().current('reports.products-sold-detailed') } : null,
+                hasModule('reports') && can('reports.products_without_sales.view') ? { label: 'Productos sin ventas', href: route('reports.products-without-sales'), active: route().current('reports.products-without-sales') } : null,
+                hasModule('reports') && can('reports.products_without_cost.view') ? { label: 'Productos sin costo', href: route('reports.products-without-cost'), active: route().current('reports.products-without-cost') } : null,
+                hasModule('reports') && can('reports.anomalous_prices.view') ? { label: 'Precios anómalos', href: route('reports.anomalous-prices'), active: route().current('reports.anomalous-prices') } : null,
+            ],
+        },
+        {
+            id: 'inventory',
+            label: 'Inventario',
+            items: [
+                hasModule('reports') && can('reports.inventory.view') ? { label: 'Inventario', href: route('reports.inventory'), active: route().current('reports.inventory') } : null,
+                hasModule('reports') && can('reports.low_stock.view') ? { label: 'Stock bajo', href: route('reports.low-stock'), active: route().current('reports.low-stock') } : null,
+                hasModule('reports') && can('reports.inventory_adjustments.view') ? { label: 'Ajustes de inventario', href: route('reports.inventory-adjustments'), active: route().current('reports.inventory-adjustments*') } : null,
+                hasModule('reports') && can('reports.warehouse_money.view') ? { label: 'Dinero en bodega', href: route('reports.warehouse-money'), active: route().current('reports.warehouse-money') } : null,
+            ],
+        },
+        {
+            id: 'routes',
+            label: 'Rutas',
+            items: [
+                hasModule('routes') && can('routes.reports.sap.view') ? { label: 'Reporte SAP de rutas', href: route('routes.reports.sap'), active: route().current('routes.reports.sap*') } : null,
+            ],
+        },
+    ].map(({ id, label, items }) => ({ id, label, items: items.filter((item): item is NavItem => item !== null) }))
+        .filter((group) => group.items.length > 0);
+    const reportItems = reportGroups.flatMap((group) => group.items);
 
     const managementActive = managementItems.some((item) => item.active);
     const reportsActive = reportItems.some((item) => item.active);
@@ -255,6 +299,7 @@ export default function Authenticated({
                                         label="Reportes"
                                         active={Boolean(reportsActive)}
                                         items={reportItems}
+                                        reportGroups={reportGroups}
                                         openDropdown={openDropdown}
                                         setOpenDropdown={setOpenDropdown}
                                     />
@@ -387,7 +432,7 @@ export default function Authenticated({
                         <MobileMenuLink item={{ label: 'Inicio', href: route('dashboard'), active: route().current('dashboard') }} close={() => setShowingNavigationDropdown(false)} />
                         {hasModule('pos') && can('pos.view') && <MobileMenuLink item={{ label: 'POS', href: route('sales.create'), active: route().current('sales.create') }} close={() => setShowingNavigationDropdown(false)} />}
                         <MobileMenuGroup label="Gestión" items={managementItems} open={mobileGroups.management} setOpen={() => setMobileGroups((groups) => ({ ...groups, management: !groups.management }))} close={() => setShowingNavigationDropdown(false)} />
-                        <MobileMenuGroup label="Reportes" items={reportItems} open={mobileGroups.reports} setOpen={() => setMobileGroups((groups) => ({ ...groups, reports: !groups.reports }))} close={() => setShowingNavigationDropdown(false)} />
+                        <MobileMenuGroup label="Reportes" items={reportItems} reportGroups={reportGroups} open={mobileGroups.reports} setOpen={() => setMobileGroups((groups) => ({ ...groups, reports: !groups.reports }))} close={() => setShowingNavigationDropdown(false)} />
                         {settingsVisible && <MobileMenuGroup label="Configuración" items={settingsItems} open={mobileGroups.settings} setOpen={() => setMobileGroups((groups) => ({ ...groups, settings: !groups.settings }))} close={() => setShowingNavigationDropdown(false)} />}
                     </div>
                     <div className="border-t border-slate-800 pb-1 pt-4">
@@ -558,12 +603,94 @@ function MobileMenuLink({ item, close }: { item: NavItem; close: () => void }) {
     return <Link href={item.href} onClick={close} aria-current={item.active ? 'page' : undefined} className={`mx-3 flex min-h-11 items-center rounded-lg px-3 text-sm ${item.active ? 'bg-orange-500/15 font-semibold text-orange-300' : 'text-slate-200 hover:bg-slate-800'}`}>{item.label}</Link>;
 }
 
-function MobileMenuGroup({ label, items, open, setOpen, close }: { label: string; items: NavItem[]; open: boolean; setOpen: () => void; close: () => void }) {
+function MobileMenuGroup({ label, items, open, setOpen, close, reportGroups }: { label: string; items: NavItem[]; open: boolean; setOpen: () => void; close: () => void; reportGroups?: ReportGroup[] }) {
     if (items.length === 0) return null;
+    if (reportGroups) {
+        const panelId = 'mobile-reports';
+
+        return (
+            <section className="border-t border-slate-800 py-1">
+                <button
+                    type="button"
+                    aria-expanded={open}
+                    aria-controls={panelId}
+                    onClick={setOpen}
+                    className={`flex min-h-11 w-full items-center justify-between px-6 text-left text-xs font-semibold uppercase tracking-wide focus-visible:outline focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-orange-400 ${items.some((item) => item.active) ? 'text-orange-300' : 'text-slate-400'}`}
+                >
+                    {label}<span aria-hidden="true">{open ? '−' : '+'}</span>
+                </button>
+                <div id={panelId} hidden={!open} className="pb-1 pl-4 pr-3">
+                    {open && <ReportAccordion groups={reportGroups} panelId={panelId} mobile close={close} />}
+                </div>
+            </section>
+        );
+    }
+
     return <section className="border-t border-slate-800 py-1"><button type="button" aria-expanded={open} onClick={setOpen} className="flex min-h-11 w-full items-center justify-between px-6 text-left text-xs font-semibold uppercase tracking-wide text-slate-400">{label}<span>{open ? '−' : '+'}</span></button>{open && items.map((item, index) => <div key={item.href}>
         {item.group && item.group !== items[index - 1]?.group && <p className="mx-6 mt-2 text-xs font-semibold text-slate-400">{item.group}</p>}
         <MobileMenuLink item={item} close={close} />
     </div>)}</section>;
+}
+
+function ReportAccordion({ groups, panelId, close, mobile = false }: { groups: ReportGroup[]; panelId: string; close: () => void; mobile?: boolean }) {
+    const [expanded, setExpanded] = useState<string | null>(() =>
+        groups.find((group) => group.items.some((item) => item.active))?.id
+        ?? (groups.length === 1 ? groups[0].id : null),
+    );
+    const focusStyle = 'focus-visible:outline focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-orange-500';
+
+    return (
+        <div className={mobile ? 'divide-y divide-slate-800' : 'divide-y divide-slate-100'}>
+            {groups.map(({ id, label, items }) => {
+                const isOpen = expanded === id;
+                const isActive = items.some((item) => item.active);
+                const groupId = `${panelId}-${id}`;
+                const headingColor = mobile
+                    ? (isActive ? 'bg-orange-500/10 text-orange-300' : 'text-slate-200 hover:bg-slate-800')
+                    : (isActive ? 'bg-orange-50 text-orange-700' : 'text-slate-800 hover:bg-slate-50');
+
+                return (
+                    <div key={id}>
+                        <button
+                            type="button"
+                            aria-expanded={isOpen}
+                            aria-controls={groupId}
+                            onClick={() => setExpanded((current) => current === id ? null : id)}
+                            className={`flex w-full items-center gap-2 rounded-lg px-3 text-left text-sm font-semibold transition-colors duration-150 ${mobile ? 'min-h-11' : 'min-h-9'} ${headingColor} ${focusStyle}`}
+                        >
+                            <span className="min-w-0 flex-1 break-words">{label}</span>
+                            <span className={`shrink-0 rounded-full px-1.5 text-xs font-medium tabular-nums ${mobile ? 'bg-slate-800 text-slate-300' : 'bg-slate-100 text-slate-600'}`}>
+                                {items.length}
+                            </span>
+                            <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.5" aria-hidden="true" className={`h-4 w-4 shrink-0 transition-transform duration-150 ${isOpen ? 'rotate-180' : ''}`}>
+                                <path d="m5 7.5 5 5 5-5" strokeLinecap="round" strokeLinejoin="round" />
+                            </svg>
+                        </button>
+                        <ul id={groupId} hidden={!isOpen} className="pb-1 pl-4">
+                            {isOpen && items.map((item) => {
+                                const linkColor = mobile
+                                    ? (item.active ? 'bg-orange-500/15 font-semibold text-orange-300' : 'text-slate-200 hover:bg-slate-800')
+                                    : (item.active ? 'bg-orange-50 font-semibold text-orange-700' : 'text-slate-700 hover:bg-orange-50 hover:text-orange-700');
+
+                                return (
+                                    <li key={item.href}>
+                                        <Link
+                                            href={item.href}
+                                            aria-current={item.active ? 'page' : undefined}
+                                            onClick={close}
+                                            className={`flex items-center rounded-lg px-3 py-1.5 text-sm transition-colors duration-150 ${mobile ? 'min-h-11' : 'min-h-8'} ${linkColor} ${focusStyle}`}
+                                        >
+                                            <span className="min-w-0 break-words">{item.label}</span>
+                                        </Link>
+                                    </li>
+                                );
+                            })}
+                        </ul>
+                    </div>
+                );
+            })}
+        </div>
+    );
 }
 
 function TopNavDropdown({
@@ -571,6 +698,7 @@ function TopNavDropdown({
     label,
     active,
     items,
+    reportGroups,
     openDropdown,
     setOpenDropdown,
 }: {
@@ -578,23 +706,54 @@ function TopNavDropdown({
     label: string;
     active: boolean;
     items: NavItem[];
+    reportGroups?: ReportGroup[];
     openDropdown: DropdownKey | null;
     setOpenDropdown: (value: DropdownKey | null) => void;
 }) {
     const isOpen = openDropdown === id;
+    const isReports = reportGroups !== undefined;
+    const panelId = isReports ? 'desktop-reports' : undefined;
+    const dropdownRef = useRef<HTMLDivElement>(null);
+    const triggerRef = useRef<HTMLButtonElement>(null);
+
+    useEffect(() => {
+        if (!isReports || !isOpen) return;
+
+        const closeOnOutsideClick = (event: PointerEvent) => {
+            if (event.target instanceof Node && !dropdownRef.current?.contains(event.target)) {
+                setOpenDropdown(null);
+            }
+        };
+        const closeOnEscape = (event: KeyboardEvent) => {
+            if (event.key === 'Escape') {
+                setOpenDropdown(null);
+                triggerRef.current?.focus();
+            }
+        };
+
+        document.addEventListener('pointerdown', closeOnOutsideClick);
+        document.addEventListener('keydown', closeOnEscape);
+        return () => {
+            document.removeEventListener('pointerdown', closeOnOutsideClick);
+            document.removeEventListener('keydown', closeOnEscape);
+        };
+    }, [isReports, isOpen, setOpenDropdown]);
 
     return (
-        <div className="relative shrink-0">
+        <div ref={dropdownRef} className="relative shrink-0">
             <button
+                ref={triggerRef}
                 type="button"
                 onClick={() => setOpenDropdown(isOpen ? null : id)}
                 className={[
                     'inline-flex items-center gap-1.5 rounded-xl px-4 py-2 text-sm leading-5 transition-all duration-200 focus:outline-none',
+                    isReports ? 'focus-visible:ring-2 focus-visible:ring-orange-400' : '',
                     active || isOpen
                         ? 'bg-orange-500/15 font-semibold text-orange-300 shadow-sm ring-1 ring-orange-500/20'
                         : 'font-medium text-slate-300 hover:bg-slate-800 hover:text-white',
                 ].join(' ')}
                 aria-expanded={isOpen}
+                aria-controls={panelId}
             >
                 {label}
                 <svg
@@ -615,7 +774,11 @@ function TopNavDropdown({
                 </svg>
             </button>
 
-            {isOpen && (
+            {reportGroups && panelId ? (
+                <div id={panelId} hidden={!isOpen} className="absolute left-0 z-50 mt-2 max-h-[min(72vh,calc(100dvh_-_6rem))] w-80 max-w-[calc(100vw_-_2rem)] overflow-y-auto overscroll-contain rounded-xl border border-slate-200 bg-white p-2 shadow-lg">
+                    {isOpen && <ReportAccordion groups={reportGroups} panelId={panelId} close={() => setOpenDropdown(null)} />}
+                </div>
+            ) : isOpen && (
                 <div className="absolute left-0 z-50 mt-2 max-h-[72vh] min-w-56 overflow-y-auto rounded-xl border border-slate-200 bg-white py-2 shadow-lg">
                     {items.map((item, index) => (
                         <div key={item.href}>

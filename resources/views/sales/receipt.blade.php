@@ -13,11 +13,6 @@
 </head>
 <body>
 @php
-    $formatQuantity = static function ($quantity): string {
-        $value = rtrim(rtrim((string) ($quantity ?? '0'), '0'), '.');
-
-        return $value === '' || $value === '-0' ? '0' : $value;
-    };
     $paymentLabels = [
         'cash' => 'Efectivo',
         'card' => 'Tarjeta',
@@ -120,22 +115,17 @@
             <th class="right">Cantidad</th>
             <th>Descripción</th>
             <th class="right">Precio unitario</th>
+            <th class="right">Importe bruto</th>
             <th class="right">Descuento</th>
             <th class="right">Total</th>
         </tr>
         </thead>
         <tbody>
         @forelse ($items as $item)
-            <tr>
-                <td class="right">{{ $formatQuantity($item->quantity) }}</td>
-                <td>{{ $item->product_name }}@include('print.partials.product-identifiers', ['item' => $item, 'settings' => $settings])</td>
-                <td class="right">{{ formatMoney($item->unit_price, $country) }}</td>
-                <td class="right">{{ formatMoney($item->discount_amount ?? 0, $country) }}</td>
-                <td class="right"><strong>{{ formatMoney($item->total, $country) }}</strong></td>
-            </tr>
+            @include('sales.partials.commercial-item', ['presentation' => 'document'])
         @empty
             <tr>
-                <td colspan="5">Sin artículos</td>
+                <td colspan="6">Sin artículos</td>
             </tr>
         @endforelse
         </tbody>

@@ -11,12 +11,17 @@ class FelCertifiedXmlParser
             return [];
         }
 
-        $dte = $document->xpath('//*[local-name()="DTE"]/*[local-name()="DatosDTE"]') ?: [];
+        $dte = $document->xpath('//*[local-name()="DTE"]') ?: [];
         if (count($dte) !== 1) {
             return [];
         }
-        $certification = $dte[0]->xpath('./*[local-name()="Certificacion"]') ?: [];
-        $issuance = $dte[0]->xpath('./*[local-name()="DatosEmision"]') ?: [];
+        $legacy = $dte[0]->xpath('./*[local-name()="DatosDTE"]') ?: [];
+        if (count($legacy) > 1 || ($legacy && $dte[0]->xpath('./*[local-name()="Certificacion" or local-name()="DatosEmision"]'))) {
+            return [];
+        }
+        $container = $legacy[0] ?? $dte[0];
+        $certification = $container->xpath('./*[local-name()="Certificacion"]') ?: [];
+        $issuance = $container->xpath('./*[local-name()="DatosEmision"]') ?: [];
         if (count($certification) !== 1 || count($issuance) !== 1) {
             return [];
         }

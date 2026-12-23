@@ -103,7 +103,7 @@ class DigifactInvoiceService
                 $normalized['number'] = $xmlData['number'] ?? $normalized['number'];
 
                 if (! filled($normalized['certification_date']) && filled($xmlData['certification_date'] ?? null)) {
-                    $normalized['certification_date'] = $this->parseProviderTimestamp($xmlData['certification_date']);
+                    $normalized['certification_date'] = DigifactReconciliationService::fiscalTimestamp($xmlData['certification_date']);
                 }
             }
 
@@ -680,7 +680,7 @@ class DigifactInvoiceService
             $normalized['number'] = $xmlData['number'] ?? $normalized['number'];
 
             if (! filled($normalized['certification_date']) && filled($xmlData['certification_date'] ?? null)) {
-                $normalized['certification_date'] = $this->parseProviderTimestamp($xmlData['certification_date']);
+                $normalized['certification_date'] = DigifactReconciliationService::fiscalTimestamp($xmlData['certification_date']);
             }
         }
 

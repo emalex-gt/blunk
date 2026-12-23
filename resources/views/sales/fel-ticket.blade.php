@@ -23,7 +23,6 @@
             justify-content: space-between;
             gap: 6px;
         }
-        .money { white-space: nowrap; }
         .qr { display: block; height: 34mm; margin: 6px auto; width: 34mm; image-rendering: pixelated; }
         @if (blank($fel['qr_url']))
         @media print { body { display: none; } }
@@ -32,11 +31,6 @@
 </head>
 <body>
 @php
-    $formatQuantity = static function ($quantity): string {
-        $value = rtrim(rtrim((string) ($quantity ?? '0'), '0'), '.');
-
-        return $value === '' || $value === '-0' ? '0' : $value;
-    };
     $paymentLabels = [
         'cash' => 'Efectivo',
         'card' => 'Tarjeta',
@@ -117,31 +111,7 @@
     @if (collect([$delivery['address_reference'] ?? null, $delivery['phone'] ?? null])->contains(fn ($value) => filled(trim((string) $value))))
         <div class="separator delivery-details" data-delivery-details></div>
     @endif
-    <table>
-        <thead>
-            <tr>
-                <th class="ticket-quantity">Cant</th>
-                <th>Descripción</th>
-                <th class="money">Precio</th>
-                <th class="money">Desc.</th>
-                <th class="money">Total</th>
-            </tr>
-        </thead>
-        <tbody>
-        @foreach ($items as $item)
-            <tr>
-                <td class="ticket-quantity">{{ $formatQuantity($item->quantity) }}</td>
-                <td class="break">
-                    @include('print.partials.product-identifiers', ['item' => $item, 'settings' => $settings, 'presentation' => 'ticket'])
-                    <div class="item-name">{{ $item->product_name }}</div>
-                </td>
-                <td class="money">{{ number_format((float) $item->unit_price, 2) }}</td>
-                <td class="money">{{ number_format((float) ($item->discount_amount ?? 0), 2) }}</td>
-                <td class="money">{{ number_format((float) $item->total, 2) }}</td>
-            </tr>
-        @endforeach
-        </tbody>
-    </table>
+    @include('sales.partials.commercial-ticket', ['country' => 'GT'])
 
     <div class="separator"></div>
     <div class="row"><span>IVA</span><strong>{{ formatMoney($iva, 'GT') }}</strong></div>

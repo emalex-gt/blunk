@@ -117,6 +117,21 @@
     .item-name { font-weight: 700; }
     .item-identifiers { font-size: .82em; margin-bottom: 2px; }
     .item-identifiers > div { overflow-wrap: normal; white-space: nowrap; word-break: normal; }
+    .sale-ticket-detail { font-variant-numeric: tabular-nums; }
+    .sale-ticket-detail th,
+    .sale-ticket-detail td {
+        padding: 2px 1px;
+        text-align: right;
+        vertical-align: top;
+        overflow-wrap: anywhere;
+    }
+    .sale-ticket-detail th,
+    .sale-ticket-detail tbody + tbody > tr:first-child > td { border-top: 1px dashed #000; }
+    .sale-ticket-detail th { border-bottom: 1px dashed #000; }
+    .sale-ticket-detail tbody { break-inside: avoid; page-break-inside: avoid; }
+    .sale-ticket-detail .sale-ticket-name { width: 45%; text-align: left; }
+    .sale-ticket-detail .sale-ticket-product { padding-top: 3px; text-align: left; }
+    .sale-ticket-detail .item-identifiers > div { overflow-wrap: anywhere; white-space: normal; }
 
     .logo {
         display: block;

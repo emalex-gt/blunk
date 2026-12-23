@@ -1837,6 +1837,13 @@ class SaleController extends Controller
         $felResponseMetadata = is_array($sale->fel_raw_response)
             ? $sale->fel_raw_response
             : ($sale->electronicDocument?->response_payload ?? []);
+        $certificationDate = $sale->electronicDocument?->certification_date;
+        if ($certificationDate === null && $this->hasCertifiedFelDocument($sale)) {
+            $identity = FelPrintIdentity::forDocument($sale->electronicDocument, (string) ($sale->fel_uuid ?: $sale->electronicDocument?->uuid));
+            if (($identity['xml_status'] ?? null) === 'matched') {
+                $certificationDate = FelPrintIdentity::parseIssueDate($identity['certification_date'] ?? null);
+            }
+        }
 
         return Inertia::render('Sales/Show', [
             'return_to' => ContextReturn::confirmation($request, $businessId, [$sale->branch_id], 'sale', ['operation_id' => $sale->id])
@@ -1928,7 +1935,7 @@ class SaleController extends Controller
                     'number' => $sale->electronicDocument->number,
                     'internal_reference' => $isSuperAdmin ? $sale->electronicDocument->internal_reference : null,
                     'issued_at' => $isSuperAdmin ? $sale->electronicDocument->issued_at?->copy()->timezone($timezone)->format('Y-m-d H:i') : null,
-                    'certification_date' => $sale->electronicDocument->certification_date?->copy()->timezone($timezone)->format('Y-m-d H:i'),
+                    'certification_date' => $certificationDate?->copy()->timezone($timezone)->format('Y-m-d H:i'),
                     'error_message' => $sale->electronicDocument->error_message,
                     'cancelled_at' => $sale->electronicDocument->cancelled_at?->copy()->timezone($timezone)->format('Y-m-d H:i'),
                     'has_printable_document' => filled($sale->fel_uuid)
@@ -2459,7 +2466,8 @@ class SaleController extends Controller
                 'uuid' => $uuid,
                 'series' => $sale->fel_series ?: $sale->electronicDocument?->series,
                 'number' => $sale->fel_number ?: $sale->electronicDocument?->number,
-                'certified_at' => ($sale->fel_certified_at ?: $sale->electronicDocument?->certification_date)
+                'certified_at' => ($sale->fel_certified_at ?: $sale->electronicDocument?->certification_date
+                    ?: (($identity['xml_status'] ?? null) === 'matched' ? FelPrintIdentity::parseIssueDate($identity['certification_date'] ?? null) : null))
                     ?->copy()->timezone($timezone)->format('Y-m-d H:i:s'),
                 'status' => $sale->electronicDocument?->status,
                 'cancellation_label' => $sale->electronicDocument?->cancellationRequest?->commercialStatusLabel(),

@@ -14,6 +14,7 @@ import { discardOperationDraft, formatOperationDraftUpdatedAt, listOperationDraf
 import { formatCurrency } from '@/utils/currency';
 import { limitDecimalPlaces } from '@/utils/decimalInput';
 import { addQuantity, canonicalQuantity, compareQuantity, formatQuantity, subtractQuantity } from '@/utils/quantity';
+import { confirmPosDecimalQuantity, decimalQuantityMessage, integerQuantityMessage, normalizeQuantity, quantityError } from '@/utils/posQuantity';
 import { multiplyMoney, percentageMoney } from '@/utils/money';
 import type { Errors } from '@inertiajs/core';
 import { Head, Link, router, useForm, usePage } from '@inertiajs/react';
@@ -737,13 +738,6 @@ function isMeaningfulCustomer(customer: CustomerForm) {
     );
 }
 
-const integerQuantityMessage = 'La cantidad debe ser un número entero.';
-const decimalQuantityMessage = 'La cantidad debe ser mayor que cero y tener como máximo cuatro decimales.';
-
-function normalizeQuantity(value: number | string | null | undefined) {
-    return String(value ?? '').trim().replace(',', '.');
-}
-
 function normalizedQuantityForSubmission(value: number | string | null | undefined) {
     const normalized = normalizeQuantity(value);
 
@@ -758,18 +752,6 @@ function sanitizeQuantityInput(value: number | string | null | undefined, allowD
     }
 
     return /^\d*$/.test(raw) ? raw : null;
-}
-
-function quantityError(value: number | string | null | undefined, allowDecimal = false) {
-    const normalized = normalizeQuantity(value);
-
-    if (allowDecimal) {
-        return /^(?:(?:0|[1-9]\d*)(?:\.\d{1,4})?|\.\d{1,4})$/.test(normalized) && compareQuantity(normalized, '0') === 1
-            ? null
-            : decimalQuantityMessage;
-    }
-
-    return /^[1-9]\d*$/.test(normalized) ? null : integerQuantityMessage;
 }
 
 function quantityForMoney(value: number | string | null | undefined, allowDecimal = false) {
@@ -1201,6 +1183,7 @@ export default function POS({
     const [search, setSearch] = useState('');
     const [selectedCategoryId, setSelectedCategoryId] = useState<number | null>(null);
     const [cart, setCart] = useState<CartItem[]>([]);
+    const [quantityEdits, setQuantityEdits] = useState<Record<string, { text: string; error: string | null }>>({});
     const [message, setMessage] = useState('');
     const [errorMessage, setErrorMessage] = useState('');
     const [provisionalIntent, setProvisionalIntent] = useState<{ id: number; receiptUrl?: string | null } | null>(null);
@@ -1329,6 +1312,11 @@ export default function POS({
     const toast = useToast();
     const searchInputRef = useRef<HTMLInputElement>(null);
     const cartRef = useRef<CartItem[]>([]);
+    const quantityEditsRef = useRef(quantityEdits);
+    const pendingQuantityAction = useRef<{
+        cart: CartItem[];
+        action: 'checkout' | 'openQuotation' | 'saveQuotation' | 'submitSale' | 'holdSale';
+    } | null>(null);
     const messageTimerRef = useRef<number | null>(null);
     const tokenPrewarmStartedRef = useRef(false);
     const saleSubmitLockedRef = useRef(false);
@@ -2498,7 +2486,17 @@ export default function POS({
         [cart],
     );
 
-    function validateCartQuantities() {
+    function validateCartQuantities(action: NonNullable<typeof pendingQuantityAction.current>['action']) {
+        for (const item of cartRef.current) {
+            const lineId = cartLineId(item);
+            if (!confirmQuantityEdit(lineId, true)) return false;
+        }
+
+        if (cart !== cartRef.current) {
+            pendingQuantityAction.current = { cart: cartRef.current, action };
+            return false;
+        }
+
         if (!hasInvalidCartQuantities) {
             return true;
         }
@@ -2830,7 +2828,14 @@ export default function POS({
             && String(branchId ?? '') === String((felSubmissionBranchId ?? activeBranchId) ?? '');
     }
 
+    function resetQuantityEdits() {
+        pendingQuantityAction.current = null;
+        quantityEditsRef.current = {};
+        setQuantityEdits({});
+    }
+
     function clearSaleState() {
+        resetQuantityEdits();
         clearFiscalRecoveryState();
         pendingV2SubmissionKeyRef.current = null;
         pendingJsonCheckoutRef.current = false;
@@ -3749,16 +3754,17 @@ export default function POS({
 
     function removeProduct(lineId: string) {
         if (reservationFiscalLocked) return;
+        if (quantityEditsRef.current[lineId]) setQuantityEdit(lineId, null);
         renewOperationKeyAfterFailedMutation();
         setCart((items) => items.filter((item) => cartLineId(item) !== lineId));
         focusSearch();
     }
 
     function updateQuantity(lineId: string, quantity: number | string) {
-        if (reservationFiscalLocked) return;
+        if (reservationFiscalLocked) return false;
         const items = cartRef.current;
         const target = items.find((item) => cartLineId(item) === lineId);
-        if (!target) return;
+        if (!target) return false;
 
         const allowDecimal = Boolean(target.product.allow_decimal_quantity);
         const sanitizedQuantity = sanitizeQuantityInput(quantity, allowDecimal);
@@ -3766,7 +3772,7 @@ export default function POS({
             const message = allowDecimal ? decimalQuantityMessage : integerQuantityMessage;
             showError(message);
             toast.error(message);
-            return;
+            return false;
         }
 
         const nextItems = items.map((item) => cartLineId(item) === lineId
@@ -3777,7 +3783,7 @@ export default function POS({
         if (!isTransient) {
             if (quantityError(sanitizedQuantity, allowDecimal)) {
                 showError(allowDecimal ? decimalQuantityMessage : integerQuantityMessage);
-                return;
+                return false;
             }
 
             const currentContract = target.credit_line_id && creditInvoiceContractsVerified
@@ -3785,13 +3791,13 @@ export default function POS({
             const reservationMaximum = validPhysicalQuantity(currentContract?.quantity.pending ?? target.max_quantity);
             if (target.credit_line_id && compareQuantity(reservationMaximum, '0') === 1 && compareQuantity(sanitizedQuantity, reservationMaximum) === 1) {
                 showError(`Esta línea tiene un máximo de ${formatQuantity(reservationMaximum)} unidades pendientes en la reserva. Para vender unidades adicionales, busca y agrega el producto desde el POS.`);
-                return;
+                return false;
             }
 
             const availableStock = validPhysicalQuantity(target.product.available_stock ?? target.product.stock);
             if (!allow_negative_stock && compareQuantity(unreservedQuantityForProduct(nextItems, target.product.id), availableStock) === 1) {
                 showError(`${target.product.name}: ${t('pos.stock_insufficient')} ${formatQuantity(availableStock)}.`);
-                return;
+                return false;
             }
 
             if ((!useReservationV2 || !lastSubmittedReservationFingerprint.current)
@@ -3803,26 +3809,38 @@ export default function POS({
         }
 
         setErrorMessage('');
-        cartRef.current = nextItems;
-        setCart(nextItems);
+        if (target.quantity !== sanitizedQuantity) {
+            cartRef.current = nextItems;
+            setCart(nextItems);
+        }
+        return true;
     }
 
-    function normalizeQuantityOnBlur(lineId: string) {
-        setCart((items) => items.map((item) => {
-            if (cartLineId(item) !== lineId || !item.product.allow_decimal_quantity) {
-                return item;
-            }
+    function setQuantityEdit(lineId: string, edit: (typeof quantityEdits)[string] | null) {
+        const next = { ...quantityEditsRef.current };
+        if (edit) {
+            next[lineId] = edit;
+        } else {
+            delete next[lineId];
+        }
+        quantityEditsRef.current = next;
+        setQuantityEdits(next);
+    }
 
-            if (quantityError(item.quantity, true)) {
-                return item;
-            }
+    function confirmQuantityEdit(lineId: string, reportError = false) {
+        const edit = quantityEditsRef.current[lineId];
+        if (!edit) return true;
 
-            const canonical = canonicalQuantity(item.quantity);
+        const quantity = confirmPosDecimalQuantity(edit.text);
+        if (quantity === null) {
+            setQuantityEdit(lineId, { ...edit, error: decimalQuantityMessage });
+            if (reportError) showError(decimalQuantityMessage);
+            return false;
+        }
+        if (!updateQuantity(lineId, quantity)) return false;
 
-            return canonical === null || canonical === item.quantity
-                ? item
-                : { ...item, quantity: canonical };
-        }));
+        setQuantityEdit(lineId, null);
+        return true;
     }
 
     function changeLinePriceType(lineId: string, priceTypeId: number) {
@@ -3979,7 +3997,8 @@ export default function POS({
     }
 
     function changeQuantity(lineId: string, difference: number) {
-        const item = cart.find((cartItem) => cartLineId(cartItem) === lineId);
+        if (!confirmQuantityEdit(lineId)) return;
+        const item = cartRef.current.find((cartItem) => cartLineId(cartItem) === lineId);
 
         if (!item) {
             return;
@@ -4163,7 +4182,7 @@ export default function POS({
 
     async function holdSale() {
         if (reservationFiscalLocked) return;
-        if (!validateCartQuantities()) {
+        if (!validateCartQuantities('holdSale')) {
             return;
         }
 
@@ -4453,7 +4472,7 @@ export default function POS({
             return;
         }
 
-        if (!validateCartQuantities()) {
+        if (!validateCartQuantities('checkout')) {
             return;
         }
 
@@ -4490,8 +4509,12 @@ export default function POS({
         setShowCheckoutModal(true);
     }
 
+    function openQuotation() {
+        if (validateCartQuantities('openQuotation')) setShowQuotationModal(true);
+    }
+
     function saveQuotation() {
-        if (cart.length === 0 || !quotationValidUntil || quotationSaving || !validateCartQuantities() || !validateCartPrices() || !validateLineDiscounts() || !validateDiscount()) return;
+        if (cart.length === 0 || !quotationValidUntil || quotationSaving || !validateCartQuantities('saveQuotation') || !validateCartPrices() || !validateLineDiscounts() || !validateDiscount()) return;
         setQuotationError('');
         setQuotationSaving(true);
         const payload = {
@@ -4570,7 +4593,7 @@ export default function POS({
             return;
         }
 
-        if (!validateCartQuantities()) {
+        if (!validateCartQuantities('submitSale')) {
             return;
         }
 
@@ -4667,6 +4690,7 @@ export default function POS({
                     } | undefined;
                     const successMessage = 'Crédito registrado correctamente.';
 
+                    resetQuantityEdits();
                     setCart([]);
                     setSearch('');
                     setErrorMessage('');
@@ -4880,6 +4904,7 @@ export default function POS({
             pendingJsonCheckoutRef.current = false;
             setRestoredInvoiceContext(null);
 
+            resetQuantityEdits();
             setCart([]);
             setRestoredReservationV2(false);
             setClassicReservationCheckout(false);
@@ -5466,6 +5491,20 @@ export default function POS({
 
     useEffect(() => {
         cartRef.current = cart;
+
+        const queued = pendingQuantityAction.current;
+        if (!queued) return;
+        pendingQuantityAction.current = null;
+        if (queued.cart !== cart) return;
+
+        // Continue with the render that owns the committed quantities and totals.
+        switch (queued.action) {
+            case 'checkout': openCheckout(); break;
+            case 'openQuotation': openQuotation(); break;
+            case 'saveQuotation': saveQuotation(); break;
+            case 'submitSale': submitSale(); break;
+            case 'holdSale': void holdSale(); break;
+        }
     }, [cart]);
 
     useEffect(() => {
@@ -6709,6 +6748,12 @@ export default function POS({
                                             ? 'Desc. general aplicado'
                                             : discount && !definitive ? 'Desc. general por confirmar' : null,
                                     ].filter(Boolean).join(' · ');
+                                    const lineId = cartLineId(item);
+                                    const quantityEdit = quantityEdits[lineId];
+                                    const quantityMessage = quantityEdit
+                                        ? quantityEdit.error
+                                        : quantityError(item.quantity, Boolean(item.product.allow_decimal_quantity));
+                                    const quantityMessageId = `pos-quantity-error-${encodeURIComponent(lineId)}`;
                                     return <div
                                         key={cartLineId(item)}
                                         className="space-y-2 border-b border-slate-100 py-2 last:border-b-0"
@@ -6756,18 +6801,30 @@ export default function POS({
                                                         step={item.product.allow_decimal_quantity ? '0.0001' : '1'}
                                                         inputMode={item.product.allow_decimal_quantity ? 'decimal' : 'numeric'}
                                                         pattern={item.product.allow_decimal_quantity ? '[0-9]*[.,]?[0-9]*' : '[0-9]*'}
-                                                        value={item.quantity}
-                                                        onChange={(event) =>
-                                                            updateQuantity(
-                                                                cartLineId(item),
-                                                                event.target.value,
-                                                            )
-                                                        }
-                                                        onBlur={() => normalizeQuantityOnBlur(cartLineId(item))}
+                                                        value={quantityEdit?.text ?? item.quantity}
+                                                        onChange={(event) => {
+                                                            if (reservationFiscalLocked) return;
+                                                            const text = event.currentTarget.value;
+                                                            if (item.product.allow_decimal_quantity) {
+                                                                pendingQuantityAction.current = null;
+                                                                setQuantityEdit(lineId, { text, error: null });
+                                                            } else {
+                                                                updateQuantity(lineId, text);
+                                                            }
+                                                        }}
+                                                        onBlur={() => { confirmQuantityEdit(lineId); }}
+                                                        onKeyDown={(event) => {
+                                                            if (event.key === 'Enter' && item.product.allow_decimal_quantity) {
+                                                                event.preventDefault();
+                                                                confirmQuantityEdit(lineId);
+                                                            }
+                                                        }}
                                                         onWheel={(event) => event.currentTarget.blur()}
                                                         aria-label={compactReservation ? `Cantidad de ${item.product.name}` : undefined}
+                                                        aria-invalid={Boolean(quantityMessage)}
+                                                        aria-describedby={quantityMessage ? quantityMessageId : undefined}
                                                         className={`h-9 ${compactReservation ? 'w-12 sm:w-20' : 'w-20'} border-y bg-white text-center text-sm font-semibold text-slate-900 outline-none focus:ring-2 focus:ring-orange-500 ${
-                                                            quantityError(item.quantity, Boolean(item.product.allow_decimal_quantity)) ? 'border-red-300 text-red-700' : 'border-slate-300'
+                                                            quantityMessage ? 'border-red-300 text-red-700' : 'border-slate-300'
                                                         }`}
                                                     />
                                                     <button
@@ -6779,11 +6836,6 @@ export default function POS({
                                                         +
                                                     </button>
                                                 </div>
-                                                {quantityError(item.quantity, Boolean(item.product.allow_decimal_quantity)) && (
-                                                    <p className="mt-1 text-xs font-semibold text-red-600">
-                                                        {quantityError(item.quantity, Boolean(item.product.allow_decimal_quantity))}
-                                                    </p>
-                                                )}
                                             </div>
 
                                             {compactReservation ? (
@@ -6998,6 +7050,11 @@ export default function POS({
                                                 </div>
                                             </>
                                         )}
+                                        {quantityMessage && (
+                                            <p id={quantityMessageId} className="w-full break-words text-left text-xs font-semibold text-red-600">
+                                                {quantityMessage}
+                                            </p>
+                                        )}
                                     </div>;
                                 })}
                             </div>
@@ -7073,7 +7130,7 @@ export default function POS({
                             >
                                 {isFelProcessing ? 'Certificando FEL...' : (processing ? t('pos.finalizing') : t('pos.finalize_sale'))}
                             </button>}
-                            {pageProps.enabled_modules?.includes('pos') && (pageProps.auth?.user?.is_super_admin || pageProps.auth?.permissions?.includes('quotations.create')) && <button type="button" onClick={() => setShowQuotationModal(true)} disabled={cart.length === 0 || processing || hasInvalidCartQuantities} className="mt-2 h-11 w-full rounded-xl border border-orange-300 bg-white text-sm font-semibold text-orange-700 disabled:opacity-50">{isQuotationEditMode ? 'Guardar cambios' : 'Guardar cotización'}</button>}
+                            {pageProps.enabled_modules?.includes('pos') && (pageProps.auth?.user?.is_super_admin || pageProps.auth?.permissions?.includes('quotations.create')) && <button type="button" onClick={openQuotation} disabled={cart.length === 0 || processing || hasInvalidCartQuantities} className="mt-2 h-11 w-full rounded-xl border border-orange-300 bg-white text-sm font-semibold text-orange-700 disabled:opacity-50">{isQuotationEditMode ? 'Guardar cambios' : 'Guardar cotización'}</button>}
                         </footer>
                     </form>
                 </div>

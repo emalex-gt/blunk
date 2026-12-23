@@ -48,6 +48,14 @@ final class FelPrintIdentity
                 ? $snapshot + ['xml_status' => 'unclassified']
                 : ['xml_status' => 'conflict', 'conflicts' => ['authorization']];
             self::classifyHistoricalIssueDate($identity, $document->request_payload ?? []);
+            $needsRetainedXml = in_array($identity['xml_status'], ['invalid', 'unclassified', 'unavailable'], true)
+                || ($identity['xml_status'] === 'matched' && blank($identity['certification_date'] ?? null) && isset($identity['xml_sha256']));
+            if ($needsRetainedXml && filled($document->xml_base64)) {
+                $identity = self::reassessRetainedXml($document, $authorization, $identity);
+                if ($identity['xml_status'] === 'conflict') {
+                    return $identity;
+                }
+            }
         } else {
             $identity = self::capture($document?->request_payload ?? [], $document?->metadata ?? [], $authorization, $document?->xml_base64);
         }
@@ -70,6 +78,35 @@ final class FelPrintIdentity
         }
 
         return $identity;
+    }
+
+    private static function reassessRetainedXml(ElectronicDocument $document, string $authorization, array $identity): array
+    {
+        $payload = $document->request_payload ?? [];
+        foreach (['Seller.TaxID', 'Buyer.TaxID', 'Header.DocType', 'Totals.GrandTotal.InvoiceTotal'] as $field) {
+            if (blank(data_get($payload, $field))) {
+                return $identity;
+            }
+        }
+
+        $retained = self::capture($payload, $document->metadata ?? [], $authorization, $document->xml_base64);
+        $conflicts = $retained['conflicts'];
+        if (isset($identity['xml_sha256']) && ! hash_equals($identity['xml_sha256'], $retained['xml_sha256'])) {
+            $conflicts[] = 'xml_sha256';
+        }
+        foreach (['series', 'number'] as $field) {
+            if (! self::matches($document->{$field}, $retained[$field] ?? null, self::fiscalText(...))) {
+                $conflicts[] = $field;
+            }
+        }
+        $conflicts = array_unique([...$conflicts, ...self::verifiedConflicts($identity, $retained)]);
+        if ($conflicts) {
+            return array_replace($identity, ['xml_status' => 'conflict', 'conflicts' => array_values($conflicts)]);
+        }
+
+        return $retained['xml_status'] === 'matched' && self::usable($retained)
+            ? self::completeFromSupplement($identity, $retained)
+            : $identity;
     }
 
     public static function capture(array $payload, array $metadata, string $authorization, ?string $encodedXml = null): array
@@ -107,6 +144,7 @@ final class FelPrintIdentity
             'municipality' => data_get($payload, 'Seller.BranchInfo.AddressInfo.District'), 'department' => data_get($payload, 'Seller.BranchInfo.AddressInfo.State'),
             'country' => data_get($payload, 'Seller.BranchInfo.AddressInfo.Country'), 'receiver' => data_get($payload, 'Buyer.TaxID'),
             'total' => data_get($payload, 'Totals.GrandTotal.InvoiceTotal'), 'document_type' => data_get($payload, 'Header.DocType'),
+            'currency' => data_get($payload, 'Header.Currency'),
             'phrases' => is_array($phrases = data_get($payload, 'Seller.AdditionlInfo')) ? self::payloadPhrases($phrases) : null,
         ], 'request_payload');
         foreach (['nit', 'receiver', 'issuer_name', 'trade_name', 'code', 'address', 'postal_code',
@@ -132,6 +170,7 @@ final class FelPrintIdentity
             'nit' => self::matches($identity['nit'] ?? null, $data['nit'], self::nit(...)),
             'receiver' => self::matches($identity['receiver'] ?? null, $data['receiver'], self::nit(...)),
             'document_type' => self::matches($identity['document_type'] ?? null, $data['document_type'], strtoupper(...)),
+            'currency' => self::matches($identity['currency'] ?? null, $data['currency'], strtoupper(...)),
             'total' => ! isset($identity['total']) || ! filled($data['total']) || self::sameTotal($identity['total'], $data['total']),
             'issued_at' => $dateEvidence['issue_date_status'] !== 'conflict',
         ];
@@ -150,6 +189,9 @@ final class FelPrintIdentity
                 $identity['sources']['issued_at'] = $dateEvidence['sources']['issued_at'];
             }
             unset($data['xml_authorization'], $data['issued_at']);
+            if (! self::parseIssueDate($data['certification_date'])) {
+                unset($data['certification_date']);
+            }
             if ($data['phrases'] !== null) {
                 $data['phrases'] = self::renderPhrases($data['phrases']);
             }
@@ -226,7 +268,7 @@ final class FelPrintIdentity
             $same = match ($field) {
                 'nit', 'receiver', 'certifier_nit' => self::nit($original) === self::nit($new),
                 'total' => is_scalar($new) && self::sameTotal($original, (string) $new),
-                'issued_at' => ($date = self::parseIssueDate($original)) && ($other = self::parseIssueDate($new)) && $date->equalTo($other),
+                'issued_at', 'certification_date' => ($date = self::parseIssueDate($original)) && ($other = self::parseIssueDate($new)) && $date->equalTo($other),
                 'phrases' => self::phraseSet($original) === self::phraseSet($new),
                 default => self::fiscalText($original) === self::fiscalText($new),
             };

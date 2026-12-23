@@ -8,11 +8,6 @@
 </head>
 <body>
 @php
-    $formatQuantity = static function ($quantity): string {
-        $value = rtrim(rtrim((string) ($quantity ?? '0'), '0'), '.');
-
-        return $value === '' || $value === '-0' ? '0' : $value;
-    };
     $paymentLabels = [
         'cash' => 'Efectivo',
         'card' => 'Tarjeta',
@@ -119,24 +114,7 @@
         <div class="line delivery-details" data-delivery-details></div>
     @endif
 
-    <section>
-        @forelse ($items as $item)
-            <div class="item">
-                @include('print.partials.product-identifiers', ['item' => $item, 'settings' => $settings, 'presentation' => 'ticket'])
-                <div class="item-name">{{ $item->product_name }}</div>
-                <div class="row">
-                    <span>Cant: <span class="ticket-quantity">{{ $formatQuantity($item->quantity) }}</span></span>
-                    <span>Precio: {{ formatMoney($item->unit_price, $country) }}</span>
-                </div>
-                <div class="row muted">
-                    <span>Descuento: {{ formatMoney($item->discount_amount ?? 0, $country) }}</span>
-                    <strong>Total: {{ formatMoney($item->total, $country) }}</strong>
-                </div>
-            </div>
-        @empty
-            <p>Sin artículos</p>
-        @endforelse
-    </section>
+    @include('sales.partials.commercial-ticket')
 
     <div class="line"></div>
 

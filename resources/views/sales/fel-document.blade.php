@@ -19,6 +19,7 @@
         .buyer > div + div { border-left: 1px solid #0d62ab; }
         .lines th {
             padding: 8px 7px;
+            white-space: normal;
         }
         .lines td {
             border-left: 1px solid #0d62ab;
@@ -47,11 +48,6 @@
 </head>
 <body>
 @php
-    $formatQuantity = static function ($quantity): string {
-        $value = rtrim(rtrim((string) ($quantity ?? '0'), '0'), '.');
-
-        return $value === '' || $value === '-0' ? '0' : $value;
-    };
     $paymentLabels = [
         'cash' => 'Efectivo',
         'card' => 'Tarjeta',
@@ -142,22 +138,17 @@
     <table class="lines">
         <thead>
             <tr>
-                <th style="width:10%">Cantidad</th>
+                <th class="right" style="width:10%">Cantidad</th>
                 <th>Descripción</th>
-                <th class="right" style="width:16%">P. unitario</th>
+                <th class="right" style="width:16%">Precio unitario</th>
+                <th class="right" style="width:16%">Importe bruto</th>
                 <th class="right" style="width:16%">Descuento</th>
                 <th class="right" style="width:16%">Total</th>
             </tr>
         </thead>
         <tbody>
         @foreach ($items as $item)
-            <tr>
-                <td class="center">{{ $formatQuantity($item->quantity) }}</td>
-                <td>{{ $item->product_name }}@include('print.partials.product-identifiers', ['item' => $item, 'settings' => $settings])</td>
-                <td class="right">{{ formatMoney($item->unit_price, 'GT') }}</td>
-                <td class="right">{{ formatMoney($item->discount_amount ?? 0, 'GT') }}</td>
-                <td class="right">{{ formatMoney($item->total, 'GT') }}</td>
-            </tr>
+            @include('sales.partials.commercial-item', ['country' => 'GT', 'presentation' => 'document'])
         @endforeach
         </tbody>
     </table>
