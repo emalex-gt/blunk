@@ -769,7 +769,7 @@ Route::middleware('auth')->group(function () {
             Route::post('/users', [TenantUserController::class, 'store'])->middleware('permission:users.create,users.assign_roles')->name('users.store');
             Route::put('/users/{user}', [TenantUserController::class, 'update'])->middleware('permission:users.update,users.assign_roles')->name('users.update');
             Route::patch('/users/{user}/toggle-active', [TenantUserController::class, 'toggleActive'])->middleware('permission:any:users.update|users.delete')->name('users.toggle-active');
-            Route::put('/users/{user}/password', [TenantUserController::class, 'resetPassword'])->middleware('permission:users.update')->name('users.password');
+            Route::put('/users/{user}/password', [TenantUserController::class, 'resetPassword'])->middleware('permission:users.reset_password')->name('users.password');
         });
     });
 

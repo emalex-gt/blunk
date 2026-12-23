@@ -1,8 +1,10 @@
 import InputError from '@/Components/InputError';
+import Modal from '@/Components/Modal';
 import TextInput from '@/Components/TextInput';
 import AuthenticatedLayout from '@/Layouts/AuthenticatedLayout';
+import { DialogTitle } from '@headlessui/react';
 import { Head, router, useForm } from '@inertiajs/react';
-import { FormEvent, ReactNode, useState } from 'react';
+import { FormEvent, ReactNode, useRef, useState } from 'react';
 
 type User = {
     id: number;
@@ -33,6 +35,7 @@ const roleLabels: Record<string, string> = {
     cashier: 'Cajero',
     stock_manager: 'Inventario',
 };
+const emptyPassword = { password: '', password_confirmation: '' };
 
 export default function Index({
     users,
@@ -41,6 +44,8 @@ export default function Index({
     role_options = [],
     branches_enabled = false,
     branches = [],
+    password_reset_user_ids = [],
+    password_max_bytes = null,
 }: {
     users: User[];
     limits: Limits;
@@ -48,9 +53,14 @@ export default function Index({
     role_options?: { key: string; name: string }[];
     branches_enabled?: boolean;
     branches?: Branch[];
+    password_reset_user_ids?: number[];
+    password_max_bytes?: number | null;
 }) {
     const [editing, setEditing] = useState<User | null>(null);
     const [resetTarget, setResetTarget] = useState<User | null>(null);
+    const [passwordVisible, setPasswordVisible] = useState(false);
+    const [passwordNotice, setPasswordNotice] = useState('');
+    const passwordSubmission = useRef(false);
     const reachedLimit = limits.active_users >= limits.max_users;
     const nearLimit = !reachedLimit && limits.max_users > 1 && limits.active_users >= limits.max_users - 1;
     const hasSingleBranch = branches.length === 1;
@@ -73,10 +83,7 @@ export default function Index({
             .filter((branch): branch is Branch => Boolean(branch))
         : branches;
 
-    const passwordForm = useForm({
-        password: '',
-        password_confirmation: '',
-    });
+    const passwordForm = useForm(emptyPassword);
 
     function startCreate() {
         setEditing(null);
@@ -156,17 +163,37 @@ export default function Index({
         }
     }
 
+    function clearPasswordForm() {
+        passwordForm.setDefaults(emptyPassword);
+        passwordForm.setData(emptyPassword);
+        passwordForm.clearErrors();
+        setPasswordVisible(false);
+    }
+
+    function openPassword(user: User) {
+        clearPasswordForm();
+        setPasswordNotice('');
+        setResetTarget(user);
+    }
+
+    function closePassword() {
+        clearPasswordForm();
+        setResetTarget(null);
+    }
+
     function submitPassword(event: FormEvent) {
         event.preventDefault();
 
-        if (!resetTarget) return;
+        if (!resetTarget || passwordSubmission.current) return;
 
+        passwordSubmission.current = true;
         passwordForm.put(route('users.password', resetTarget.id), {
             preserveScroll: true,
             onSuccess: () => {
-                setResetTarget(null);
-                passwordForm.reset();
+                setPasswordNotice(`Contraseña actualizada para ${resetTarget.name}.`);
+                closePassword();
             },
+            onFinish: () => { passwordSubmission.current = false; },
         });
     }
 
@@ -184,6 +211,11 @@ export default function Index({
             <Head title="Usuarios" />
 
             <div className="mx-auto max-w-[1800px] space-y-6 px-5 py-5 sm:px-6">
+                {passwordNotice && (
+                    <p role="status" className="rounded-xl border border-emerald-200 bg-emerald-50 p-3 text-sm text-emerald-800">
+                        {passwordNotice}
+                    </p>
+                )}
                 <section className="grid gap-4 md:grid-cols-[280px_1fr]">
                     <div className="rounded-2xl border border-slate-200 bg-white/95 p-5 shadow-[0_8px_30px_rgba(15,23,42,0.06)]">
                         <p className="text-sm font-medium text-slate-500">Usuarios activos</p>
@@ -447,9 +479,11 @@ export default function Index({
                                         <td className="px-5 py-3 text-right">
                                             <div className="flex flex-wrap justify-end gap-2">
                                                 <ActionButton onClick={() => startEdit(user)}>Editar</ActionButton>
-                                                <ActionButton onClick={() => setResetTarget(user)}>
-                                                    Resetear contraseña
-                                                </ActionButton>
+                                                {password_reset_user_ids.includes(user.id) && (
+                                                    <ActionButton onClick={() => openPassword(user)}>
+                                                        Restablecer contraseña
+                                                    </ActionButton>
+                                                )}
                                                 <ActionButton onClick={() => toggleActive(user)}>
                                                     {user.is_active ? 'Desactivar' : 'Activar'}
                                                 </ActionButton>
@@ -462,34 +496,59 @@ export default function Index({
                     </div>
                 </section>
 
-                {resetTarget && (
-                    <form onSubmit={submitPassword} className="rounded-2xl border border-slate-200 bg-white/95 p-5 shadow-[0_8px_30px_rgba(15,23,42,0.06)]">
+                <Modal
+                    show={resetTarget !== null}
+                    maxWidth="md"
+                    closeable={!passwordForm.processing}
+                    onClose={() => {
+                        if (!passwordSubmission.current) closePassword();
+                    }}
+                >
+                    {resetTarget && <form onSubmit={submitPassword} className="p-5 sm:p-6">
                         <div className="mb-4">
-                            <h3 className="text-lg font-semibold text-slate-950">
-                                Resetear contraseña
-                            </h3>
-                            <p className="mt-1 text-sm text-slate-500">
-                                Usuario: {resetTarget.name}
+                            <DialogTitle className="text-lg font-semibold text-slate-950">
+                                Restablecer contraseña
+                            </DialogTitle>
+                            <p className="mt-1 break-words text-sm text-slate-700">
+                                <strong>{resetTarget.name}</strong> · {resetTarget.email}
+                            </p>
+                            <p id="reset-password-requirements" className="mt-2 text-sm text-slate-500">
+                                No se enviará un correo. Usa al menos 8 caracteres
+                                {password_max_bytes !== null ? ` y como máximo ${password_max_bytes} bytes` : ''}.
                             </p>
                         </div>
 
-                        <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
-                            <Field label="Nueva contraseña" error={passwordForm.errors.password}>
-                                <TextInput
-                                    className={inputClass}
-                                    type="password"
-                                    value={passwordForm.data.password}
-                                    onChange={(e) => passwordForm.setData('password', e.target.value)}
-                                />
-                            </Field>
-                            <Field label="Confirmar contraseña" error={passwordForm.errors.password_confirmation}>
-                                <TextInput
-                                    className={inputClass}
-                                    type="password"
-                                    value={passwordForm.data.password_confirmation}
-                                    onChange={(e) => passwordForm.setData('password_confirmation', e.target.value)}
-                                />
-                            </Field>
+                        <div className="space-y-4">
+                            {([
+                                ['password', 'Nueva contraseña'],
+                                ['password_confirmation', 'Confirmar contraseña'],
+                            ] as const).map(([field, label]) => (
+                                <div key={field}>
+                                    <label htmlFor={`reset-${field}`} className="mb-1 block text-sm font-medium text-slate-700">
+                                        {label}
+                                    </label>
+                                    <TextInput
+                                        id={`reset-${field}`}
+                                        className={inputClass}
+                                        type={passwordVisible ? 'text' : 'password'}
+                                        autoComplete="new-password"
+                                        aria-describedby="reset-password-requirements"
+                                        aria-invalid={Boolean(passwordForm.errors[field])}
+                                        required
+                                        disabled={passwordForm.processing}
+                                        value={passwordForm.data[field]}
+                                        onChange={(e) => passwordForm.setData(field, e.target.value)}
+                                    />
+                                    <InputError message={passwordForm.errors[field]} className="mt-1" />
+                                </div>
+                            ))}
+                            <button
+                                type="button"
+                                onClick={() => setPasswordVisible(!passwordVisible)}
+                                className="text-sm font-semibold text-orange-700 hover:text-orange-800"
+                            >
+                                {passwordVisible ? 'Ocultar contraseñas' : 'Mostrar contraseñas'}
+                            </button>
                         </div>
 
                         <div className="mt-5 flex gap-3">
@@ -502,17 +561,15 @@ export default function Index({
                             </button>
                             <button
                                 type="button"
-                                onClick={() => {
-                                    setResetTarget(null);
-                                    passwordForm.reset();
-                                }}
-                                className="rounded-xl border border-slate-300 bg-white px-4 py-2 text-sm font-semibold text-slate-700 transition hover:bg-slate-50"
+                                disabled={passwordForm.processing}
+                                onClick={closePassword}
+                                className="rounded-xl border border-slate-300 bg-white px-4 py-2 text-sm font-semibold text-slate-700 transition hover:bg-slate-50 disabled:opacity-50"
                             >
                                 Cancelar
                             </button>
                         </div>
-                    </form>
-                )}
+                    </form>}
+                </Modal>
             </div>
         </AuthenticatedLayout>
     );

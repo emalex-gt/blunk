@@ -175,6 +175,7 @@ class Permissions
     public const USERS_VIEW = 'users.view';
     public const USERS_CREATE = 'users.create';
     public const USERS_UPDATE = 'users.update';
+    public const USERS_RESET_PASSWORD = 'users.reset_password';
     public const USERS_ASSIGN_ROLES = 'users.assign_roles';
     public const USERS_DELETE = 'users.delete';
 
@@ -359,6 +360,7 @@ class Permissions
             self::USERS_VIEW => ['name' => 'Ver usuarios', 'group' => 'Usuarios'],
             self::USERS_CREATE => ['name' => 'Crear usuarios', 'group' => 'Usuarios'],
             self::USERS_UPDATE => ['name' => 'Editar usuarios', 'group' => 'Usuarios'],
+            self::USERS_RESET_PASSWORD => ['name' => 'Restablecer contraseñas de usuarios', 'group' => 'Usuarios'],
             self::USERS_ASSIGN_ROLES => ['name' => 'Asignar roles', 'group' => 'Usuarios'],
             self::USERS_DELETE => ['name' => 'Eliminar usuarios', 'group' => 'Usuarios'],
             self::BRANCHES_VIEW => ['name' => 'Ver sucursales', 'group' => 'Sucursales'],
@@ -402,9 +404,10 @@ class Permissions
         ));
 
         return [
-            'super_admin' => array_values(array_diff($defaultPermissions, array_keys(self::SUPPLIER_PAYABLES))),
+            'super_admin' => array_values(array_diff($defaultPermissions, array_keys(self::SUPPLIER_PAYABLES), [self::USERS_RESET_PASSWORD])),
             'owner' => $ownerPermissions,
             'admin' => array_values(array_diff($tenantPermissions, [
+                self::USERS_RESET_PASSWORD,
                 self::MANUAL_BILLING_OPEN,
                 self::TENANT_SETTINGS_MANAGE,
                 self::BRANCHES_MANAGE,
@@ -687,7 +690,7 @@ class Permissions
 
         // Exceptional permissions require an explicit assignment, including for platform admins.
         $implicitPermissions = $user->is_super_admin
-            ? array_values(array_diff(array_keys(self::catalog()), self::EXPLICIT_ASSIGNMENT_PERMISSIONS))
+            ? array_values(array_diff(array_keys(self::catalog()), self::EXPLICIT_ASSIGNMENT_PERMISSIONS, [self::USERS_RESET_PASSWORD]))
             : [];
 
         if (! Schema::hasTable('permissions') || ! Schema::hasTable('roles')) {
@@ -704,7 +707,8 @@ class Permissions
             ->pluck('key');
 
         $permissions = $rolePermissions->merge($directPermissions);
-        if ($roles->contains(fn (Role $role) => $role->is_system && $role->business_id === null && $role->key === 'owner')) {
+        $isSystemOwner = $roles->contains(fn (Role $role) => $role->is_system && $role->business_id === null && $role->key === 'owner');
+        if ($isSystemOwner) {
             $catalog = self::catalog();
             $permissions = $permissions->merge(array_diff(array_keys($catalog), self::EXPLICIT_ASSIGNMENT_PERMISSIONS))
                 ->filter(fn (string $permission) => self::isTenantOperational($permission, $catalog));
@@ -714,7 +718,9 @@ class Permissions
             return [...$implicitPermissions, ...$permissions->intersect(self::EXPLICIT_ASSIGNMENT_PERMISSIONS)->unique()->values()->all()];
         }
 
-        return $permissions->unique()->values()->all();
+        return $permissions
+            ->reject(fn (string $key) => $key === self::USERS_RESET_PASSWORD && ! $isSystemOwner)
+            ->unique()->values()->all();
     }
 
     // Reserve new global-only permissions with scope: super_admin, regardless of their key prefix.
