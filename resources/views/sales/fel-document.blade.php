@@ -98,7 +98,7 @@
         <div class="document-company center">
             <h1>{{ $company['name'] }}</h1>
             @if (! empty($company['establishment_name']))
-                <p>{{ html_entity_decode($company['establishment_name'], ENT_QUOTES | ENT_HTML5, 'UTF-8') }}</p>
+                <p>{{ $company['establishment_name'] }}</p>
             @endif
             <p>{{ $company['address'] ?: 'Dirección fiscal no disponible' }}</p>
             <p>{{ $company['municipality'] }} {{ $company['department'] }} {{ $company['postal_code'] ?? '' }} {{ $company['country'] ?? '' }}</p>

@@ -2437,8 +2437,8 @@ class SaleController extends Controller
             'paperSize' => 'Letter',
             'company' => [
                 ...BusinessLogo::printSources(BusinessLogo::forPrint($business, $sale->branch), $receiptFormat),
-                'name' => $primaryName,
-                'establishment_name' => $secondaryName,
+                'name' => $this->felPrintHeading($primaryName),
+                'establishment_name' => $this->felPrintHeading($secondaryName),
                 'tax_id' => $issuerNit ?: 'No disponible',
                 'establishment_code' => $identity['code'] ?? null,
                 'address' => $identity['address'] ?? null,
@@ -2490,6 +2490,18 @@ class SaleController extends Controller
                 ->contains(fn ($key) => blank($identity[$key] ?? null)),
             'createdAtLocal' => $sale->created_at?->copy()->timezone($timezone)->format('Y-m-d H:i:s'),
         ]);
+    }
+
+    private function felPrintHeading(?string $heading): ?string
+    {
+        if ($heading === null) {
+            return null;
+        }
+
+        // Accept one extra encoding layer for ampersands without recursively decoding other entities.
+        $heading = preg_replace('/&(?:(?:amp|#0*38|#x0*26);)?(?:amp|#0*38|#x0*26);/i', '&amp;', $heading) ?? $heading;
+
+        return html_entity_decode($heading, ENT_QUOTES | ENT_HTML5, 'UTF-8');
     }
 
     public function felDownload(Request $request, Sale $sale, string $format)

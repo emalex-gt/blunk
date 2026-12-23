@@ -5280,13 +5280,89 @@ class CriticalPosFelFlowTest extends TestCase
             ->andReturnUsing(fn (QrCodeInterface $qr) => (new PngWriter)->write($qr));
         $this->app->instance(FelVerificationQr::class, new FelVerificationQr($writer));
         $this->actingAs($user)->get(route('sales.fel-document', $records[0]))->assertOk()
-            ->assertViewHas('company', fn ($company) => $company['name'] === 'FERRYMAS' && $company['establishment_name'] === 'Ferrymas Histórico &amp; Centro')
+            ->assertViewHas('company', fn ($company) => $company['name'] === 'FERRYMAS' && $company['establishment_name'] === 'Ferrymas Histórico & Centro')
             ->assertSee('Ferrymas Histórico & Centro')
             ->assertSee('Dirección histórica')->assertDontSee('Dirección nueva');
         TenantSetting::query()->where('business_id', $business->id)->update(['receipt_format' => 'document']);
         $this->get(route('sales.fel-document', $records[1]))->assertOk()
             ->assertViewHas('company', fn ($company) => $company['name'] === 'FERRYMAS C&R' && $company['establishment_name'] === 'CORPORACIÓN FERRYMAS, SOCIEDAD ANÓNIMA')
             ->assertSee('Dirección nueva')->assertDontSee('Dirección histórica');
+        Http::assertNothingSent();
+    }
+
+    public function test_fel_print_normalizes_heading_entities_without_changing_fiscal_evidence(): void
+    {
+        $this->withoutVite();
+        [$business, $user] = $this->tenant(country: 'GT', modules: ['pos', 'fel_gt'], role: 'owner');
+        $this->felSettings($business);
+        $this->actingAs($user);
+        Http::fake();
+
+        foreach ([
+            ['FERRYMAS C&amp;R', 'FERRYMAS C&R', false],
+            ['FERRYMAS C&AMP;R', 'FERRYMAS C&R', true],
+            ['FERRYMAS C&R', 'FERRYMAS C&R', false],
+            ['FERRYMAS C&#38;R', 'FERRYMAS C&R', true],
+            ['FERRYMAS C&#x26;R', 'FERRYMAS C&R', false],
+            ['FERRYMAS C&amp;amp;R', 'FERRYMAS C&R', true],
+            ['Comercio &Aacute;gil &lt;script&gt;felPrintProbe&lt;/script&gt;', 'Comercio Ágil <script>felPrintProbe</script>', false],
+            ['Comercio &amp;lt;script&amp;gt;felPrintProbe&amp;lt;/script&amp;gt;', 'Comercio &lt;script&gt;felPrintProbe&lt;/script&gt;', true],
+        ] as [$storedName, $printedName, $supplementOnly]) {
+            $uuid = (string) Str::uuid();
+            $issuerName = $supplementOnly ? 'Ferrymas' : 'Raz&oacute;n social de prueba';
+            $payload = DigifactRecoveryEvidence::payload();
+            $payload['Seller'] = ['TaxID' => '116806982', 'Name' => $issuerName, 'BranchInfo' => ['Name' => $storedName]];
+            $xmlIssuer = htmlspecialchars($issuerName, ENT_QUOTES | ENT_XML1, 'UTF-8');
+            $xmlTrade = htmlspecialchars($storedName, ENT_QUOTES | ENT_XML1, 'UTF-8');
+            $xml = <<<XML
+                <GTDocumento><SAT><DTE><DatosEmision>
+                <DatosGenerales Tipo="FACT" CodigoMoneda="GTQ" FechaHoraEmision="2026-10-30T15:33:25-06:00"/>
+                <Emisor NITEmisor="116806982" NombreEmisor="$xmlIssuer" NombreComercial="$xmlTrade"/>
+                <Receptor IDReceptor="CF"/><Totales><GranTotal>100.00</GranTotal></Totales>
+                </DatosEmision><Certificacion><NumeroAutorizacion Serie="A" Numero="42">$uuid</NumeroAutorizacion></Certificacion>
+                </DTE></SAT></GTDocumento>
+                XML;
+            $encoded = base64_encode($xml);
+            $identity = FelPrintIdentity::capture($payload, [], $uuid, $encoded);
+            $this->assertSame('matched', $identity['xml_status']);
+            $this->assertSame($storedName, $identity['trade_name']);
+            $this->assertSame(hash('sha256', $xml), $identity['xml_sha256']);
+
+            $sale = Sale::create([
+                'business_id' => $business->id, 'total' => '100.00', 'payment_method' => 'cash', 'document_type' => 'invoice',
+                'status' => 'completed', 'certification_status' => 'certified', 'fel_uuid' => $uuid, 'created_by' => $user->id,
+            ]);
+            $document = ElectronicDocument::create([
+                'business_id' => $business->id, 'sale_id' => $sale->id, 'provider' => 'digifact',
+                'environment' => 'test', 'document_type' => 'invoice', 'status' => 'certified',
+                'uuid' => $uuid, 'series' => 'A', 'number' => '42', 'request_payload' => $payload,
+                'fiscal_identity' => $supplementOnly ? FelPrintIdentity::capture($payload, [], $uuid) : $identity,
+                'xml_base64' => $supplementOnly ? null : $encoded,
+            ]);
+            if ($supplementOnly) {
+                $document->fiscalIdentityEvidence()->create([
+                    'source' => 'digifact_get_document', 'recorded_by' => $user->id, 'recorded_at' => now(),
+                    'xml_sha256' => $identity['xml_sha256'], 'xml_base64' => $encoded, 'identity' => $identity,
+                ]);
+            }
+            $sale->update(['electronic_document_id' => $document->id]);
+            $documentBefore = $document->fresh()->getAttributes();
+            $evidenceBefore = $document->fiscalIdentityEvidence()->orderBy('id')->get()->map->getAttributes()->all();
+
+            foreach (['document' => '.document-page', 'ticket' => '.ticket'] as $format => $pdfTarget) {
+                TenantSetting::query()->where('business_id', $business->id)->update(['receipt_format' => $format]);
+                $this->get(route('sales.fel-document', $sale))->assertOk()->assertViewIs("sales.fel-{$format}")
+                    ->assertViewHas('company', fn (array $company) => $company['name'] === ($supplementOnly ? 'FERRYMAS' : $printedName)
+                        && $company['establishment_name'] === ($supplementOnly ? $printedName : 'Razón social de prueba'))
+                    ->assertSee($printedName)
+                    ->assertDontSee('<script>felPrintProbe</script>', false)
+                    ->assertSee('data-pdf-target="'.$pdfTarget.'"', false);
+            }
+
+            $this->assertSame($documentBefore, $document->fresh()->getAttributes());
+            $this->assertSame($evidenceBefore, $document->fiscalIdentityEvidence()->orderBy('id')->get()->map->getAttributes()->all());
+        }
+
         Http::assertNothingSent();
     }
 
