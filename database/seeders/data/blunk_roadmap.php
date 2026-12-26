@@ -78,4 +78,13 @@ return [
     ['future-country-fiscal', 'Separación del Core fiscal por país.', 'Core y arquitectura', 'task_type' => 'improvement'],
     ['future-infrastructure', 'Modernización de infraestructura y despliegues.', 'Infraestructura', 'task_type' => 'infrastructure'],
     ['future-html2pdf', 'Optimización adicional de html2pdf.js.', 'Reportes', 'task_type' => 'improvement'],
+    [
+        'qa-fel-01',
+        'QA-FEL-01 - Entorno QA aislado y pruebas funcionales POS/FEL.',
+        'Infraestructura',
+        'not_started',
+        'Pendiente de implementar. Objetivo: disponer de un entorno QA reutilizable con base de datos independiente, empresas, sucursales, usuarios y productos ficticios. Simular certificaciones FEL exitosas, rechazos, timeouts, respuestas tardias y perdida de confirmacion Inertia. Bloquear comunicaciones con proveedores fiscales reales y prohibir la simulacion en produccion. Automatizar pruebas de navegador para POS clasico y JSON, recuperacion tras recargas, interrupciones de red, concurrencia entre pestanas, idempotencia, impresion y comprobantes provisionales. Verificar ausencia de duplicidades fiscales, comerciales, de inventario y caja. Reutilizar los mocks existentes y el mecanismo FEL_SIMULATE_CERTIFICATION_TIMEOUT. Documentar instalacion, ejecucion y limpieza del entorno. Antecedente: hotfix ea0fba5, 383 pruebas y 4658 aserciones aprobadas; validacion funcional en navegador aplazada. Esta tarea no bloquea el despliegue del hotfix.',
+        'Blunk Core / General',
+        'task_type' => 'infrastructure',
+    ],
 ];
