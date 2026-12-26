@@ -93,6 +93,10 @@ class OperationDraftController extends Controller
             return response()->json(['status' => $safe ? 'failed' : 'unresolved']);
         }
 
+        if (! in_array($record->result_type, ['sale', 'fiscal_document_intent'], true)) {
+            return response()->json(['status' => 'unresolved']);
+        }
+
         $sale = null;
 
         if ($record->result_type === 'fiscal_document_intent' && $record->result_id) {
@@ -100,6 +104,8 @@ class OperationDraftController extends Controller
                 ->where('business_id', $businessId)
                 ->where('branch_id', $branch->id)
                 ->where('created_by', $request->user()->id)
+                ->where('operation_type', 'sale')
+                ->where('idempotency_key', $data['idempotency_key'])
                 ->find($record->result_id);
 
             if (! $intent) {
@@ -122,6 +128,9 @@ class OperationDraftController extends Controller
             }
 
             $sale = $intent->finalizedSale()->first();
+            if ($sale && $sale->document_type !== $intent->document_type) {
+                return response()->json(['status' => 'unresolved']);
+            }
         }
 
         $saleId = $record->result_type === 'fiscal_document_intent'
@@ -134,16 +143,23 @@ class OperationDraftController extends Controller
             ->find($saleId) : null;
 
         if (! $sale || (int) $sale->business_id !== $businessId || (int) $sale->branch_id !== (int) $branch->id
+            || (int) $sale->created_by !== (int) $record->user_id
             || $record->status !== IdempotencyService::STATUS_COMPLETED) {
             return response()->json(['status' => 'unresolved']);
         }
-        if ($sale->document_type === 'invoice' && ($sale->certification_status !== 'certified'
-            || $sale->electronicDocument?->status !== 'certified' || ! filled($sale->electronicDocument->uuid))) {
+        if ($sale->document_type === 'invoice' && ($sale->status !== 'completed' || $sale->certification_status !== 'certified'
+            || $sale->electronicDocument?->status !== 'certified' || ! filled($sale->electronicDocument->uuid)
+            || (int) $sale->electronicDocument->business_id !== $businessId
+            || (int) $sale->electronicDocument->sale_id !== (int) $sale->id)) {
             return response()->json(['status' => 'unresolved']);
         }
 
         $canViewSale = Permissions::userHas($request->user(), Permissions::SALES_VIEW);
-        $canViewFelDocument = Permissions::userHas($request->user(), Permissions::FEL_DOCUMENTS_VIEW);
+        $canViewFelDocument = Permissions::userHas($request->user(), Permissions::FEL_DOCUMENTS_VIEW)
+            || (
+                (int) $sale->created_by === (int) $request->user()->id
+                && Permissions::userHas($request->user(), Permissions::POS_SELL)
+            );
 
         return response()->json([
             'status' => 'finalized',

@@ -295,6 +295,22 @@ class PurchaseController extends Controller
                     ->find($item['product_id']);
 
                 if (! $product) {
+                    $inactiveProduct = Product::query()
+                        ->where('business_id', $businessId)
+                        ->where('is_active', false)
+                        ->find($item['product_id']);
+
+                    if ($inactiveProduct) {
+                        throw ValidationException::withMessages([
+                            'items' => sprintf(
+                                'El producto "%s" (codigo: %s, ID: %s) esta inactivo. Activalo o retira esta linea de la compra.',
+                                $inactiveProduct->name,
+                                $inactiveProduct->code ?: '-',
+                                $inactiveProduct->id,
+                            ),
+                        ]);
+                    }
+
                     throw ValidationException::withMessages([
                         'items' => 'Uno o más productos no pertenecen a este negocio.',
                     ]);
