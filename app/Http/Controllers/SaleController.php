@@ -50,6 +50,7 @@ use App\Support\GuatemalaCustomerIdentityPolicy;
 use App\Support\DocumentCompanyHeader;
 use App\Support\DocumentCustomerDisplay;
 use App\Services\Fel\FelPrintIdentity;
+use App\Services\Fel\FelFiscalTotal;
 use App\Support\Inventory\StockPolicy;
 use App\Support\Inventory\ProductQuantityPolicy;
 use App\Support\ManualPricePolicy;
@@ -2394,7 +2395,7 @@ class SaleController extends Controller
 
         $receiptFormat = $settings?->receipt_format === 'document' ? 'document' : 'ticket';
         $uuid = $sale->fel_uuid ?: $sale->electronicDocument?->uuid;
-        $identity = FelPrintIdentity::forDocument($sale->electronicDocument, (string) $uuid);
+        $identity = FelPrintIdentity::forPrinting($sale, (string) $uuid);
         $identityIssue = match ($identity['xml_status'] ?? null) {
             'conflict' => 'Hay datos fiscales contradictorios; se requiere reconciliación.',
             'invalid', 'unclassified' => 'La evidencia XML requiere revisión.',
@@ -2411,7 +2412,7 @@ class SaleController extends Controller
         $receiverNit = isset($identity['receiver']) ? DigifactNit::cleanReceiverNit((string) $identity['receiver']) : '';
         $subtotal = round((float) ($sale->subtotal_before_discount ?? $sale->total), 2);
         $total = round((float) ($sale->total), 2);
-        $qrTotal = is_numeric($identity['total'] ?? null) ? (float) $identity['total'] : $total;
+        $qrTotal = FelFiscalTotal::cents($identity['total'] ?? null) ?? FelFiscalTotal::cents($sale->total);
         $printDetails = $this->salePrintDetails($sale);
         $taxable = round($total / 1.12, 2);
         $iva = round($total - $taxable, 2);
@@ -2419,7 +2420,7 @@ class SaleController extends Controller
             .'?tipo=autorizacion|numero='.$uuid
             .'|emisor='.$issuerNit
             .'|receptor='.$receiverNit
-            .'|monto='.number_format($qrTotal, 2, '.', '');
+            .'|monto='.$qrTotal;
 
         try {
             $qrDataUri = FelPrintIdentity::usable($identity) ? app(FelVerificationQr::class)->pngDataUri($verificationUrl) : null;

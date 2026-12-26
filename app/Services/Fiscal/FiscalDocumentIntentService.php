@@ -568,6 +568,8 @@ class FiscalDocumentIntentService
             (string) ($identifiers['uuid'] ?? ''), $identifiers['xml_base64'] ?? null);
         if (in_array($context['snapshot']['xml_status'], ['invalid', 'conflict'], true)) {
             $context['review_xml_base64'] = $identifiers['xml_base64'];
+        } elseif (FelPrintIdentity::hasAdditionalCertifiedTotalPrecision($context['snapshot'])) {
+            $context['certified_xml_base64'] = $identifiers['xml_base64'];
         }
 
         return $context;

@@ -77,7 +77,7 @@ class FiscalDocumentIntent extends Model
             return is_string($xml) && filled($xml) ? $xml : $existingXml;
         }
 
-        return $existingXml ?? $ordinaryXml;
+        return $existingXml ?? $this->fiscal_identity_context['certified_xml_base64'] ?? $ordinaryXml;
     }
 
     public function hasDefinitiveCheckoutRejection(): bool

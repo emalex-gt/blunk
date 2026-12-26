@@ -31,16 +31,19 @@ class FelCertifiedXmlParser
             return $child === null ? null : trim((string) $child);
         };
         $attribute = static fn ($node, string $name): ?string => isset($node[$name]) ? (string) $node[$name] : null;
-        $issuer = ($issuance[0]->xpath('./*[local-name()="Emisor"]') ?: [])[0] ?? null;
-        if (! $issuer) {
+        $issuanceFields = [
+            $issuance[0]->xpath('./*[local-name()="Emisor"]') ?: [],
+            $issuance[0]->xpath('./*[local-name()="Receptor"]') ?: [],
+            $issuance[0]->xpath('./*[local-name()="DatosGenerales"]') ?: [],
+            $issuance[0]->xpath('./*[local-name()="Totales"]/*[local-name()="GranTotal"]') ?: [],
+            $certification[0]->xpath('./*[local-name()="NumeroAutorizacion"]') ?: [],
+        ];
+        if ($issuanceFields[0] === [] || array_filter($issuanceFields, fn (array $nodes) => count($nodes) > 1)) {
             return [];
         }
+        [$issuer, $receiver, $general, $total, $authorization] = array_map(fn (array $nodes) => $nodes[0] ?? null, $issuanceFields);
         $address = ($issuer->xpath('./*[local-name()="DireccionEmisor"]') ?: [])[0] ?? null;
-        $receiver = ($issuance[0]->xpath('./*[local-name()="Receptor"]') ?: [])[0] ?? null;
-        $general = ($issuance[0]->xpath('./*[local-name()="DatosGenerales"]') ?: [])[0] ?? null;
-        $total = ($issuance[0]->xpath('./*[local-name()="Totales"]/*[local-name()="GranTotal"]') ?: [])[0] ?? null;
         $phraseNodes = ($issuance[0]->xpath('./*[local-name()="Frases"]') ?: [])[0] ?? null;
-        $authorization = ($certification[0]->xpath('./*[local-name()="NumeroAutorizacion"]') ?: [])[0] ?? null;
         $phrases = $phraseNodes === null ? null : array_map(fn ($phrase) => ['phrase_type' => (string) $phrase['TipoFrase'], 'scenario_code' => (string) $phrase['CodigoEscenario'],
             'resolution_number' => (string) $phrase['NumeroResolucion'], 'resolution_date' => (string) $phrase['FechaResolucion']],
             $issuance[0]->xpath('./*[local-name()="Frases"]/*[local-name()="Frase"]') ?: []);

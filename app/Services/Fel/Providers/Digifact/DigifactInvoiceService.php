@@ -132,7 +132,8 @@ class DigifactInvoiceService
                 'number' => $normalized['number'],
                 'certification_date' => $normalized['certification_date'],
                 'response_payload' => $sanitizedResponse,
-                'xml_base64' => $document->xml_base64 ?? (in_array($fiscalIdentity['xml_status'], ['invalid', 'conflict'], true) ? $normalized['xml_base64'] : null),
+                'xml_base64' => $document->xml_base64 ?? ((in_array($fiscalIdentity['xml_status'], ['invalid', 'conflict'], true)
+                    || FelPrintIdentity::hasAdditionalCertifiedTotalPrecision($fiscalIdentity)) ? $normalized['xml_base64'] : null),
                 'pdf_base64' => null,
                 'html' => null,
                 'error_message' => null,
@@ -707,7 +708,8 @@ class DigifactInvoiceService
             'number' => $normalized['number'],
             'certification_date' => $normalized['certification_date'],
             'response_payload' => $sanitizedResponse,
-            'xml_base64' => $document->xml_base64 ?? (in_array($fiscalIdentity['xml_status'], ['invalid', 'conflict'], true) ? $normalized['xml_base64'] : null),
+            'xml_base64' => $document->xml_base64 ?? ((in_array($fiscalIdentity['xml_status'], ['invalid', 'conflict'], true)
+                || FelPrintIdentity::hasAdditionalCertifiedTotalPrecision($fiscalIdentity)) ? $normalized['xml_base64'] : null),
             'pdf_base64' => null,
             'html' => null,
             'error_message' => null,

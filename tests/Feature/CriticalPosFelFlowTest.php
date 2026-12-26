@@ -5532,6 +5532,166 @@ class CriticalPosFelFlowTest extends TestCase
         }
     }
 
+    public function test_fel_certified_total_rounds_only_against_a_frozen_cent_amount(): void
+    {
+        $uuid = (string) Str::uuid();
+        $reference = (string) Str::uuid();
+        foreach ([
+            ['10482.28', '10482.2847', null, true],
+            ['10482.28', '10482.2751', null, true],
+            ['10482.28', '10482.2850', 'total', false],
+            ['10482.28', '10482.29', 'total', false],
+            ['10482.28', '10483.28', 'total', false],
+            ['10482.2801', '10482.2847', 'total', false],
+            ['10482.28', '10482.2847', 'currency', false],
+            ['10482.28', '10482.2847', 'receiver', false],
+            ['10482.28', '10482.2847', 'nit', false],
+            ['10482.28', '10482.2847', 'authorization', false],
+        ] as [$submitted, $certified, $conflict, $matches]) {
+            $payload = DigifactRecoveryEvidence::payload($submitted);
+            $encoded = $this->felTotalXml(
+                $conflict === 'authorization' ? (string) Str::uuid() : $uuid,
+                $certified,
+                $conflict === 'currency' ? 'USD' : 'GTQ',
+                $conflict === 'nit' ? '1234567' : '5888492',
+                $conflict === 'receiver' ? '1234567' : 'CF',
+            );
+            $identity = FelPrintIdentity::capture($payload, [], $uuid, $encoded);
+            $this->assertSame($matches ? 'matched' : 'conflict', $identity['xml_status']);
+            $this->assertSame($conflict === null ? [] : [$conflict], $identity['conflicts']);
+            $this->assertSame(hash('sha256', base64_decode($encoded, true)), $identity['xml_sha256']);
+            $this->assertSame($matches ? $certified : $submitted, $identity['total']);
+            $result = DigifactRecoveryEvidence::candidate($payload, $reference, ['GUID' => $uuid], $encoded);
+            $this->assertSame($matches, DigifactReconciliationService::verifiesFrozenDocument($result, $payload, $reference));
+        }
+
+        $payload = DigifactRecoveryEvidence::payload('10482.28');
+        $firstXml = $this->felTotalXml($uuid, '10482.2847');
+        $first = FelPrintIdentity::capture($payload, [], $uuid, $firstXml);
+        $other = FelPrintIdentity::capture($payload, [], $uuid, $this->felTotalXml($uuid, '10482.2751'));
+        $this->assertSame(['total'], FelPrintIdentity::verifiedConflicts($first, $other));
+        $withDuplicateTotal = base64_encode(str_replace('</Totales>', '<GranTotal>10482.29</GranTotal></Totales>', base64_decode($firstXml, true)));
+        $this->assertSame('invalid', FelPrintIdentity::capture($payload, [], $uuid, $withDuplicateTotal)['xml_status']);
+    }
+
+    public function test_fel_print_recovers_historical_total_conflict_only_from_linked_and_verified_xml(): void
+    {
+        $this->withoutVite();
+        Http::fake();
+        [$business, $owner] = $this->tenant(modules: ['pos', 'fel_gt'], role: 'owner');
+        [$foreignBusiness, $foreignOwner] = $this->tenant(modules: ['pos', 'fel_gt'], role: 'owner');
+        $this->felSettings($business);
+        $this->felSettings($foreignBusiness);
+        $this->actingAs($owner);
+
+        foreach ([
+            'document' => true, 'intent' => true, 'absent' => false, 'bad-hash' => false,
+            'other-tenant' => false, 'other-reference' => false, 'other-conflict' => false, 'real-difference' => false,
+        ] as $source => $recoverable) {
+            $uuid = (string) Str::uuid();
+            $reference = (string) Str::uuid();
+            $payload = DigifactRecoveryEvidence::payload('10482.28');
+            $xml = $this->felTotalXml($uuid, $source === 'real-difference' ? '10482.2850' : '10482.2847');
+            $snapshot = array_replace(FelPrintIdentity::capture($payload, [], $uuid), [
+                'xml_status' => 'conflict',
+                'conflicts' => $source === 'other-conflict' ? ['total', 'receiver'] : ['total'],
+                'xml_sha256' => hash('sha256', base64_decode($xml, true)),
+            ]);
+            $sale = Sale::create([
+                'business_id' => $business->id, 'total' => '10482.28', 'payment_method' => 'cash', 'document_type' => 'invoice',
+                'status' => 'completed', 'certification_status' => 'certified', 'fel_uuid' => $uuid, 'fel_internal_reference' => $reference,
+            ]);
+            $document = ElectronicDocument::create([
+                'business_id' => $business->id, 'sale_id' => $sale->id, 'provider' => 'digifact',
+                'environment' => 'test', 'document_type' => 'invoice', 'status' => 'certified',
+                'uuid' => $uuid, 'series' => 'A', 'number' => '42', 'request_payload' => $payload,
+                'internal_reference' => $reference, 'fiscal_identity' => $snapshot,
+                'xml_base64' => match ($source) {
+                    'document', 'other-conflict', 'real-difference' => $xml,
+                    'bad-hash' => $this->felTotalXml($uuid, '10482.2751'),
+                    default => null,
+                },
+            ]);
+            $sale->update(['electronic_document_id' => $document->id]);
+            $intent = in_array($source, ['intent', 'other-tenant', 'other-reference'], true) ? FiscalDocumentIntent::create([
+                'business_id' => $source === 'other-tenant' ? $foreignBusiness->id : $business->id, 'finalized_sale_id' => $sale->id,
+                'country' => 'GT', 'provider' => 'digifact', 'environment' => 'test', 'document_type' => 'invoice',
+                'operation_type' => 'sale', 'internal_reference' => $source === 'other-reference' ? (string) Str::uuid() : $reference,
+                'status' => FiscalDocumentIntent::FINALIZED, 'operation_payload' => [], 'fiscal_payload' => $payload,
+                'fiscal_identity_context' => ['snapshot' => $snapshot, 'review_xml_base64' => $xml],
+            ]) : null;
+            $documentBefore = $document->fresh()->getAttributes();
+            $intentBefore = $intent?->fresh()->getAttributes();
+            $url = route('sales.fel-document', $sale);
+            if ($recoverable) {
+                for ($attempt = 0; $attempt < 2; $attempt++) {
+                    $this->get($url)->assertOk()->assertViewHas('total', 10482.28);
+                }
+                $this->assertSame('10482.2847', FelPrintIdentity::forPrinting($sale->fresh(), $uuid)['total']);
+            } else {
+                $this->get($url)->assertStatus(409);
+            }
+            $this->actingAs($foreignOwner)->get($url)->assertForbidden();
+            $this->actingAs($owner);
+            $this->assertSame($documentBefore, $document->fresh()->getAttributes());
+            $this->assertSame($intentBefore, $intent?->fresh()->getAttributes());
+        }
+        Http::assertNothingSent();
+    }
+
+    public function test_fel_new_pos_certification_with_additional_total_precision_prints_without_recertifying(): void
+    {
+        $this->withoutVite();
+        [$business, $user, $product, $settings] = $this->realDigifactInvoiceContext();
+        $settings->update(['token' => 'cached-token', 'token_expires_at' => now()->addHour()]);
+        $uuid = (string) Str::uuid();
+        $xml = $this->felTotalXml($uuid, '100.0047', nit: $settings->issuer_tax_id, issuedAt: null);
+        Http::fake(['*v2/transform/nuc_json*' => Http::response([
+            'Codigo' => 1, 'GUID' => $uuid, 'Serie' => 'A', 'Numero' => '42', 'ResponseDATA1' => $xml,
+        ])]);
+        $checkout = $this->actingAs($user)->from(route('sales.create'))->post(route('sales.store'), $this->salePayload(
+            $product, quantity: 1, total: 100, documentType: 'invoice',
+            customer: ['name' => 'Consumidor Final', 'doc_type' => 'CF', 'doc_number' => 'CF', 'country' => 'GT', 'consumidor_final' => true],
+        ))->assertRedirect(route('sales.create'))->assertSessionHasNoErrors();
+
+        $intent = FiscalDocumentIntent::where('business_id', $business->id)->sole();
+        $this->assertSame(FiscalDocumentIntent::FINALIZED, $intent->status);
+        $sale = $intent->finalizedSale;
+        $checkout->assertSessionHas('fel_print_sale_id', $sale->id)->assertSessionHas('fel_print_url');
+        $printUrl = session('fel_print_url');
+
+        $document = $sale->electronicDocument;
+        $this->assertSame('matched', $document->fiscal_identity['xml_status']);
+        $this->assertSame('100.0047', $document->fiscal_identity['total']);
+        $this->assertSame(hash('sha256', base64_decode($xml, true)), $document->fiscal_identity['xml_sha256']);
+        $this->assertSame($xml, $document->xml_base64);
+        $this->assertFalse(Permissions::canViewFelDocuments($user));
+        $this->get(route('sales.fel-document', $sale))->assertForbidden();
+
+        $writer = Mockery::mock(WriterInterface::class);
+        $writer->shouldReceive('write')->once()
+            ->with(Mockery::on(fn (QrCodeInterface $qr) => str_contains($qr->getData(), 'numero='.$uuid.'|')
+                && str_ends_with($qr->getData(), '|monto=100.00')))
+            ->andReturnUsing(fn (QrCodeInterface $qr) => (new PngWriter)->write($qr));
+        $this->app->instance(FelVerificationQr::class, new FelVerificationQr($writer));
+        $this->get($printUrl)->assertOk()->assertViewHas('total', 100.0);
+        Http::assertSentCount(1);
+    }
+
+    private function felTotalXml(
+        string $uuid, string $total, string $currency = 'GTQ', string $nit = '5888492', string $buyer = 'CF',
+        ?string $issuedAt = '2026-10-30T15:33:25-06:00',
+    ): string {
+        $date = $issuedAt === null ? '' : ' FechaHoraEmision="'.$issuedAt.'"';
+
+        return base64_encode(<<<XML
+            <GTDocumento><DTE><DatosEmision><DatosGenerales Tipo="FACT" CodigoMoneda="$currency"$date/>
+            <Emisor NITEmisor="$nit" NombreEmisor="Emisor de prueba"/><Receptor IDReceptor="$buyer"/>
+            <Totales><GranTotal>$total</GranTotal></Totales></DatosEmision>
+            <Certificacion><NumeroAutorizacion Serie="A" Numero="42">$uuid</NumeroAutorizacion></Certificacion></DTE></GTDocumento>
+            XML);
+    }
+
     public function test_fel_identity_compares_issue_dates_as_instants_and_distinguishes_invalid_and_missing_dates(): void
     {
         $xml = static fn (string $attributes) => base64_encode('<GTDocumento><DTE><DatosDTE><DatosEmision>'

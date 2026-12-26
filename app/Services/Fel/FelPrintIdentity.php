@@ -4,6 +4,7 @@ namespace App\Services\Fel;
 
 use App\Models\ElectronicDocument;
 use App\Models\FiscalDocumentIntent;
+use App\Models\Sale;
 use App\Models\TenantFelSetting;
 use App\Services\Fel\Providers\Digifact\DigifactNit;
 use App\Support\FelPhraseRenderer;
@@ -78,6 +79,84 @@ final class FelPrintIdentity
         }
 
         return $identity;
+    }
+
+    public static function forPrinting(Sale $sale, string $authorization): array
+    {
+        $document = $sale->electronicDocument;
+        if ($document && ((int) $document->business_id !== (int) $sale->business_id
+            || (int) $document->sale_id !== (int) $sale->id
+            || (int) $sale->electronic_document_id !== (int) $document->id)) {
+            return ['xml_status' => 'conflict', 'conflicts' => ['document_scope']];
+        }
+
+        $snapshot = $document?->fiscal_identity ?? [];
+        if (($snapshot['xml_status'] ?? null) !== 'conflict' || ! in_array('total', $snapshot['conflicts'] ?? [], true)) {
+            return self::forDocument($document, $authorization);
+        }
+        if ($snapshot['conflicts'] !== ['total'] || ! filled($authorization)
+            || strcasecmp((string) $document->uuid, $authorization) !== 0
+            || ! in_array($document->status, ['certified', 'cancelled'], true)) {
+            return $snapshot;
+        }
+
+        $xml = $document->xml_base64;
+        if (blank($xml)) {
+            if (blank($document->internal_reference)
+                || (filled($sale->fel_internal_reference) && $sale->fel_internal_reference !== $document->internal_reference)) {
+                return $snapshot;
+            }
+            $intent = $sale->fiscalDocumentIntent()
+                ->where('business_id', $document->business_id)
+                ->where('provider', $document->provider)
+                ->where('environment', $document->environment)
+                ->where('internal_reference', $document->internal_reference)
+                ->where('status', FiscalDocumentIntent::FINALIZED)
+                ->first();
+            $context = $intent?->fiscal_identity_context ?? [];
+            $xml = $context['review_xml_base64'] ?? null;
+            $intentSnapshot = $context['snapshot'] ?? [];
+            if (! self::verifiedTotalConflict($intentSnapshot, $intent?->fiscal_payload ?? [], $context, $authorization, $xml)) {
+                return $snapshot;
+            }
+        }
+
+        $identity = self::verifiedTotalConflict($snapshot, $document->request_payload ?? [], $document->metadata ?? [], $authorization, $xml);
+        if ($identity === null || ! FelFiscalTotal::exact($snapshot['total'] ?? null, $sale->total)) {
+            return $snapshot;
+        }
+        foreach (['series', 'number'] as $field) {
+            foreach ([$document->{$field}, $sale->{'fel_'.$field}] as $expected) {
+                if (filled($expected) && self::fiscalText($expected) !== self::fiscalText($identity[$field] ?? null)) {
+                    return $snapshot;
+                }
+            }
+        }
+
+        return $identity;
+    }
+
+    private static function verifiedTotalConflict(array $snapshot, array $payload, array $metadata, string $authorization, mixed $encodedXml): ?array
+    {
+        $xml = is_string($encodedXml) ? base64_decode($encodedXml, true) : false;
+        if (! $xml || ($snapshot['xml_status'] ?? null) !== 'conflict' || ($snapshot['conflicts'] ?? []) !== ['total']
+            || strcasecmp((string) ($snapshot['authorization'] ?? ''), $authorization) !== 0
+            || ! is_string($snapshot['xml_sha256'] ?? null) || ! hash_equals($snapshot['xml_sha256'], hash('sha256', $xml))
+            || ! FelFiscalTotal::exact($snapshot['total'] ?? null, data_get($payload, 'Totals.GrandTotal.InvoiceTotal'))) {
+            return null;
+        }
+
+        $verified = self::capture($payload, $metadata, $authorization, $encodedXml);
+        if ($verified['xml_status'] !== 'matched' || ! self::usable($verified) || self::verifiedConflicts($snapshot, $verified)) {
+            return null;
+        }
+        foreach (['nit' => 'Seller.TaxID', 'receiver' => 'Buyer.TaxID', 'currency' => 'Header.Currency', 'document_type' => 'Header.DocType'] as $field => $path) {
+            if (blank(data_get($payload, $path)) || blank($verified[$field] ?? null) || ($verified['sources'][$field] ?? null) !== 'certified_xml') {
+                return null;
+            }
+        }
+
+        return $verified;
     }
 
     private static function reassessRetainedXml(ElectronicDocument $document, string $authorization, array $identity): array
@@ -171,7 +250,7 @@ final class FelPrintIdentity
             'receiver' => self::matches($identity['receiver'] ?? null, $data['receiver'], self::nit(...)),
             'document_type' => self::matches($identity['document_type'] ?? null, $data['document_type'], strtoupper(...)),
             'currency' => self::matches($identity['currency'] ?? null, $data['currency'], strtoupper(...)),
-            'total' => ! isset($identity['total']) || ! filled($data['total']) || self::sameTotal($identity['total'], $data['total']),
+            'total' => ! isset($identity['total']) || ! filled($data['total']) || FelFiscalTotal::matchesCertified($identity['total'], $data['total']),
             'issued_at' => $dateEvidence['issue_date_status'] !== 'conflict',
         ];
         $identity['issue_date_sources'] = $dateEvidence['issue_date_sources'];
@@ -181,7 +260,7 @@ final class FelPrintIdentity
             $identity['xml_status'] = 'conflict';
         } elseif ($identity['issue_date_status'] !== 'invalid' && filled($authorization) && filled($data['xml_authorization']) && filled($data['nit'])
             && filled($data['receiver']) && filled($data['document_type']) && filled($data['total'])
-            && self::sameTotal($data['total'], $data['total'])) {
+            && FelFiscalTotal::cents($data['total']) !== null) {
             $identity['xml_status'] = 'matched';
             $identity['field_states']['issued_at'] = $dateEvidence['field_states']['issued_at'];
             if (isset($dateEvidence['issued_at'])) {
@@ -267,7 +346,7 @@ final class FelPrintIdentity
             $new = $supplement[$field] ?? null;
             $same = match ($field) {
                 'nit', 'receiver', 'certifier_nit' => self::nit($original) === self::nit($new),
-                'total' => is_scalar($new) && self::sameTotal($original, (string) $new),
+                'total' => FelFiscalTotal::exact($original, $new),
                 'issued_at', 'certification_date' => ($date = self::parseIssueDate($original)) && ($other = self::parseIssueDate($new)) && $date->equalTo($other),
                 'phrases' => self::phraseSet($original) === self::phraseSet($new),
                 default => self::fiscalText($original) === self::fiscalText($new),
@@ -345,19 +424,15 @@ final class FelPrintIdentity
             && DigifactNit::clean((string) ($identity['receiver'] ?? '')) !== '';
     }
 
+    public static function hasAdditionalCertifiedTotalPrecision(array $identity): bool
+    {
+        return ($identity['sources']['total'] ?? null) === 'certified_xml'
+            && ! FelFiscalTotal::exact($identity['total'], FelFiscalTotal::cents($identity['total']));
+    }
+
     private static function matches(mixed $expected, mixed $received, callable $normalize): bool
     {
         return blank($expected) || blank($received) || $normalize($expected) === $normalize($received);
-    }
-
-    private static function sameTotal(mixed $expected, string $received): bool
-    {
-        $expected = (string) $expected;
-        if (! preg_match('/^\d+(?:\.\d+)?$/D', $received) || ! preg_match('/^\d+(?:\.\d+)?$/D', $expected)) {
-            return false;
-        }
-
-        return bccomp($expected, $received, max(strlen(strstr($expected, '.') ?: ''), strlen(strstr($received, '.') ?: ''))) === 0;
     }
 
     private static function nit(mixed $value): string

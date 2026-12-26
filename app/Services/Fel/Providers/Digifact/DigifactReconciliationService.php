@@ -6,6 +6,7 @@ use App\Models\Business;
 use App\Models\ElectronicDocument;
 use App\Services\Fel\FelCertifiedXmlParser;
 use App\Services\Fel\FelException;
+use App\Services\Fel\FelFiscalTotal;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Str;
 
@@ -246,6 +247,14 @@ class DigifactReconciliationService
             $fromXml = $identity[$xmlField] ?? null;
             if ($expected === null || (! filled($external) && ! filled($fromXml))) {
                 $incomplete = true;
+                continue;
+            }
+            if ($type === 'decimal' && filled($fromXml)) {
+                if (! FelFiscalTotal::matchesCertified($expected, $fromXml)
+                    || (filled($external) && ! FelFiscalTotal::exact($expected, $external) && ! FelFiscalTotal::exact($fromXml, $external))) {
+                    return 'reconciliation_identity_mismatch';
+                }
+
                 continue;
             }
             foreach ([$external, $fromXml] as $evidence) {
