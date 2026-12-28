@@ -23,6 +23,7 @@ import {
     KeyboardEvent,
     useCallback,
     useEffect,
+    useLayoutEffect,
     useMemo,
     useRef,
     useState,
@@ -98,6 +99,40 @@ type PosFiscalRecoveryState = {
     branchId: number | string | null;
     status: PosDraftRecoveryStatus;
 };
+
+type ClassicFelOperation = {
+    scope: string;
+    source: string | null;
+    key: string;
+    branchId: number;
+    draft: PosDraft;
+    restored: boolean;
+    timeout?: number;
+    cancel?: () => void;
+    checking?: boolean;
+    submitting?: boolean;
+    error?: string;
+};
+
+function readClassicFelSnapshot(storageKey: string) {
+    const snapshot = localStorage.getItem(storageKey);
+    if (snapshot === null) return null;
+    return JSON.parse(snapshot) as Pick<ClassicFelOperation, 'draft' | 'source'>;
+}
+
+function isSignedFelPrintUrl(saleId: number | undefined | null, url: string | undefined | null, traceId?: string) {
+    if (!saleId || !Number.isSafeInteger(saleId) || saleId < 1 || !url) return false;
+    try {
+        const document = new URL(url, window.location.href);
+        const expected = new URL(route('sales.fel-document', { sale: saleId }), window.location.href);
+        return document.origin === window.location.origin && document.pathname === expected.pathname
+            && Boolean(document.searchParams.get('signature'))
+            && Number(document.searchParams.get('expires')) > Date.now() / 1000
+            && (!traceId || document.searchParams.get('trace_id') === traceId);
+    } catch {
+        return false;
+    }
+}
 
 function hasPendingPosSubmission(draft: PosDraft) {
     return Boolean(draft.pending_v2_submission || draft.pending_json_checkout);
@@ -1146,6 +1181,7 @@ export default function POS({
     );
     const draftKey = useMemo(() => makeDraftKey('pos', businessId, userId, activeBranchId), [activeBranchId, businessId, userId]);
     const checkoutStorageKey = `${draftKey}:original-checkout`;
+    const classicFelStorageKey = `${draftKey}:pending-fel`;
     const checkoutIdentity = { businessId: Number(businessId), userId: Number(userId), branchId: Number(activeBranchId) };
     const [frozenCheckoutPending, setFrozenCheckoutPending] = useState(false);
     const [checkoutRecoveryMessage, setCheckoutRecoveryMessage] = useState('');
@@ -1237,9 +1273,24 @@ export default function POS({
     const [restoreDraft, setRestoreDraft] = useState<PosDraft | null>(null);
     const [recoveredCompletedSale, setRecoveredCompletedSale] = useState<PosDraftRecoveryStatus | null>(null);
     const [fiscalRecoveryState, setFiscalRecoveryState] = useState<PosFiscalRecoveryState | null>(null);
-    const [idempotencyKey, setIdempotencyKey] = useState(makeOperationKey);
+    const [idempotencyKey, updateIdempotencyKey] = useState(() => {
+        try {
+            const pending = readClassicFelSnapshot(classicFelStorageKey);
+            return pending ? pending.draft.idempotency_key ?? '' : makeOperationKey();
+        } catch {
+            // The scope initialization below blocks an unreadable recovery record.
+            return '';
+        }
+    });
     const checkoutOperationKeyRef = useRef(idempotencyKey);
-    checkoutOperationKeyRef.current = idempotencyKey;
+    const [classicFel, setClassicFel] = useState<ClassicFelOperation | null>(null);
+    const classicFelRef = useRef<ClassicFelOperation | null>(null);
+    const [classicFelStorageError, setClassicFelStorageError] = useState(false);
+    function setIdempotencyKey(key: string) {
+        if (classicFelRef.current && classicFelRef.current.key !== key) return;
+        checkoutOperationKeyRef.current = key;
+        updateIdempotencyKey(key);
+    }
     const [failedSubmission, setFailedSubmission] = useState(false);
     const [draftReady, setDraftReady] = useState(false);
     const [readySourceKey, setReadySourceKey] = useState<string | null>(null);
@@ -1253,6 +1304,8 @@ export default function POS({
     const [activeOperationDraftId, setActiveOperationDraftId] = useState<number | null>(null);
     const [savedDraftsOpen, setSavedDraftsOpen] = useState(false);
     const activeFiscalOperationBranchId = felSubmissionBranchId ?? activeBranchId;
+    const fiscalBranchRef = useRef(activeFiscalOperationBranchId);
+    fiscalBranchRef.current = activeFiscalOperationBranchId;
     const activeDraftRecoveryStatus = fiscalRecoveryState !== null
         && fiscalRecoveryState.idempotencyKey === idempotencyKey
         && String(fiscalRecoveryState.branchId ?? '') === String(activeFiscalOperationBranchId ?? '')
@@ -2184,7 +2237,7 @@ export default function POS({
         const preview = creditInvoicePreviews[creditLineId];
         return preview?.status === 'ready' && preview.quantity === quantity ? preview.commercial : null;
     }, [creditInvoiceContracts, creditInvoiceContractsVerified, creditInvoicePreviews]);
-    const reservationFiscalLocked = frozenCheckoutPending || pendingV2SubmissionKeyRef.current === idempotencyKey
+    const reservationFiscalLocked = Boolean(classicFel) || classicFelStorageError || frozenCheckoutPending || pendingV2SubmissionKeyRef.current === idempotencyKey
         || ((useReservationV2 || hasV2Draft) && (fiscalDraftRecoveryBlocked || activeDraftRecoveryStatus?.status === 'finalized'));
     const identityCustomerId = data.customer.id;
     const identityDocType = data.customer.doc_type.trim().toUpperCase();
@@ -2720,6 +2773,7 @@ export default function POS({
     }
 
     async function applyPosDraftRestore(draft: PosDraft, prepared: ReturnType<typeof preparePosDraftRestore>) {
+        if (classicFelRef.current || checkoutScopeRef.current !== checkoutScope) return false;
         const lineIds = [...new Set(prepared.cart.flatMap((item) => item.credit_line_id == null ? [] : [item.credit_line_id]))];
         if (lineIds.length > 0) {
             try {
@@ -2729,6 +2783,7 @@ export default function POS({
                     body: JSON.stringify({ line_ids: lineIds }),
                 });
                 const result = await readJsonResponse(response);
+                if (classicFelRef.current || checkoutScopeRef.current !== checkoutScope) return false;
                 if (!response.ok || typeof result?.reservation_invoice_context !== 'string') {
                     throw new Error(result?.message ?? 'No se pudo reactivar la facturación de la reserva.');
                 }
@@ -2824,8 +2879,8 @@ export default function POS({
     }
 
     function isCurrentFiscalOperation(operationKey: string, branchId: number | string | null) {
-        return operationKey === idempotencyKey
-            && String(branchId ?? '') === String((felSubmissionBranchId ?? activeBranchId) ?? '');
+        return checkoutScopeRef.current === checkoutScope && operationKey === checkoutOperationKeyRef.current
+            && String(branchId ?? '') === String(fiscalBranchRef.current ?? '');
     }
 
     function resetQuantityEdits() {
@@ -2835,6 +2890,7 @@ export default function POS({
     }
 
     function clearSaleState() {
+        if (classicFelRef.current) return;
         resetQuantityEdits();
         clearFiscalRecoveryState();
         pendingV2SubmissionKeyRef.current = null;
@@ -2871,6 +2927,7 @@ export default function POS({
             || processing
             || creditProcessing
             || saleSubmitLockedRef.current
+            || classicFelRef.current
             || pendingV2SubmissionKeyRef.current === idempotencyKey
             || fiscalDraftRecoveryBlocked
             || draftVerificationUnavailable
@@ -2915,12 +2972,14 @@ export default function POS({
     }
 
     function clearPosDraftAndState() {
+        if (classicFelRef.current) return;
         clearSaleState();
         clearCurrentPosDraft();
         focusSearch();
     }
 
     function clearCurrentPosDraft() {
+        if (classicFelRef.current) return;
         if (preservedUnverifiableDraftKeyRef.current !== draftKey) {
             clearDraft(draftKey);
         }
@@ -2943,6 +3002,7 @@ export default function POS({
         }), {
             headers: { Accept: 'application/json' },
             credentials: 'same-origin',
+            cache: 'no-store',
             signal,
         });
 
@@ -2951,6 +3011,177 @@ export default function POS({
         }
 
         return await response.json() as PosDraftRecoveryStatus;
+    }
+
+    function isCurrentClassicFel(operation: ClassicFelOperation) {
+        return classicFelRef.current === operation && operation.scope === checkoutScopeRef.current
+            && operation.key === checkoutOperationKeyRef.current && operation.branchId === activeBranchId;
+    }
+
+    function startClassicFel() {
+        if (!businessId || !userId || !activeBranchId || !draftReady || restoreDraft || draftScopeIsChanging) {
+            showError('Espera a que se identifique la sucursal y se verifique el borrador antes de facturar.');
+            return null;
+        }
+        const draft = buildDraft();
+        const operation: ClassicFelOperation = {
+            scope: checkoutScope, source: incomingSourceKey, key: idempotencyKey,
+            branchId: activeBranchId, draft, restored: false, submitting: true,
+        };
+        try {
+            // This snapshot must survive ordinary draft expiry and best-effort autosaves.
+            if (localStorage.getItem(classicFelStorageKey) !== null) {
+                restoreClassicFel();
+                return null;
+            }
+            const snapshot = JSON.stringify({ draft, source: operation.source });
+            localStorage.setItem(classicFelStorageKey, snapshot);
+            if (localStorage.getItem(classicFelStorageKey) !== snapshot) throw new Error();
+        } catch {
+            showError('No se pudo guardar la operación FEL para su recuperación. La factura no se envió.');
+            return null;
+        }
+        latestDraftRef.current = draft;
+        saveDraft(draftKey, draft);
+        draftRecoveryRequestRef.current++;
+        fiscalStatusRequestRef.current++;
+        classicFelRef.current = operation;
+        setClassicFel(operation);
+        setFelStatusMessage('Certificando factura FEL…');
+        setPendingPrintUrl(null);
+        clearErrors();
+        return operation;
+    }
+
+    function restoreClassicFel() {
+        const snapshot = readClassicFelSnapshot(classicFelStorageKey);
+        if (snapshot === null) return;
+        const { draft, source } = snapshot;
+        const branchId = normalizedDraftBranchId(draft);
+        if (!draft.idempotency_key || !draft.cart?.length || !branchId || branchId !== activeBranchId || draft.document_type !== 'invoice'
+            || makeDraftKey('pos', draft.business_id, draft.user_id, branchId) !== draftKey) {
+            throw new Error('El registro de recuperación FEL no coincide con esta sucursal.');
+        }
+        const operation: ClassicFelOperation = { scope: checkoutScope, source, key: draft.idempotency_key, branchId, draft, restored: true };
+        draftRecoveryRequestRef.current++;
+        fiscalStatusRequestRef.current++;
+        latestDraftRef.current = draft;
+        classicFelRef.current = operation;
+        setIdempotencyKey(operation.key);
+        setClassicFel(operation);
+        setFelStatusMessage('Verificando la factura de la operación original…');
+        setFelSubmissionBranchId(branchId);
+        setRestoreDraft(null);
+        setDraftReady(false);
+        setCheckingFelStatus(false);
+        setProvisionalIntent(null);
+        setPendingPrintUrl(null);
+    }
+
+    function releaseClassicFel(operation: ClassicFelOperation, correction?: PosDraft) {
+        if (!isCurrentClassicFel(operation)) return false;
+        try {
+            const snapshot = localStorage.getItem(classicFelStorageKey);
+            if (snapshot !== null && snapshot !== JSON.stringify({ draft: operation.draft, source: operation.source })) {
+                setFelStatusMessage('La operación cambió en otra pestaña. Recarga el POS para verificarla.');
+                return false;
+            }
+            const saved = loadDraft<PosDraft>(draftKey);
+            if (saved && saved.idempotency_key !== operation.key && saved.idempotency_key !== correction?.idempotency_key) {
+                setFelStatusMessage('Hay otro borrador en esta sucursal. Recarga el POS para revisar la operación.');
+                return false;
+            }
+            if (correction) {
+                saveDraft(draftKey, correction);
+                if (loadDraft<PosDraft>(draftKey)?.idempotency_key !== correction.idempotency_key) throw new Error();
+            } else {
+                clearDraft(draftKey);
+                if (localStorage.getItem(draftKey) !== null) throw new Error();
+            }
+            localStorage.removeItem(classicFelStorageKey);
+        } catch {
+            setFelStatusMessage('No se pudo actualizar el borrador. Vuelve a consultar el estado de la factura.');
+            return false;
+        }
+        window.clearTimeout(operation.timeout);
+        classicFelRef.current = null;
+        setClassicFel(null);
+        saleSubmitLockedRef.current = false;
+        operation.cancel?.();
+        latestDraftRef.current = correction ?? null;
+        clearErrors();
+        clearFiscalRecoveryState();
+        setProvisionalIntent(null);
+        return true;
+    }
+
+    function applyClassicFelStatus(operation: ClassicFelOperation, status: PosDraftRecoveryStatus) {
+        if (status.status === 'finalized' && status.document_type === 'invoice'
+            && isSignedFelPrintUrl(status.sale_id, status.document_url)) {
+            if (!releaseClassicFel(operation)) return;
+            clearSaleState();
+            cartRef.current = [];
+            setRestoredInvoiceContext(null);
+            setReadySourceKey(incomingSourceKey);
+            setDraftReady(true);
+            if (incomingSourceKey !== operation.source) {
+                creditInvoiceLoadedRef.current = false;
+                quotationLoadedRef.current = false;
+            } else if (incomingSourceKey || reservation_invoice_context) {
+                creditInvoiceLoadedRef.current = true;
+                quotationLoadedRef.current = true;
+                closingPosSourceRef.current = true;
+                router.replace({
+                    url: route('sales.create'),
+                    props: (props) => ({
+                        ...props, credit_invoice: null, reservation_invoice_context: null,
+                        quotation_source: null, quotation_edit_source: null,
+                    }),
+                    preserveState: true, preserveScroll: true,
+                });
+            }
+            const url = status.document_url!;
+            setPendingPrintUrl(url);
+            try {
+                window.open(url, '_blank');
+            } catch {
+                // The signed link stays available in the POS.
+            }
+            const message = `Factura FEL certificada. Venta ${status.sale_id} recuperada.`;
+            showMessage(message);
+            toast.success(message, { persistent: true });
+            focusSearch();
+            return;
+        }
+        if (status.status === 'failed' || (status.status === 'fiscal_rejected' && status.safe_to_edit === true)) {
+            const retryOriginalKey = status.status === 'failed' && !operation.restored;
+            const correction = {
+                ...operation.draft,
+                idempotency_key: retryOriginalKey ? operation.key : makeOperationKey(),
+                failed_submission: retryOriginalKey,
+            };
+            if (!releaseClassicFel(operation, correction)) return;
+            setIdempotencyKey(correction.idempotency_key);
+            setFailedSubmission(retryOriginalKey);
+            if (operation.restored) {
+                setRestoreDraft(correction);
+                setUnsafePreviousSale(false);
+                setPreviousSaleVerificationMessage('El servidor confirmó el rechazo. Puedes recuperar el borrador para corregirlo.');
+            }
+            const message = status.status === 'fiscal_rejected'
+                ? 'Digifact rechazó la factura. Revisa los datos antes de volver a confirmar.'
+                : operation.error || 'La validación falló. Revisa los datos antes de volver a confirmar.';
+            showError(message);
+            toast.error(message);
+            return;
+        }
+        setProvisionalIntent(null);
+        if (status.status === 'fiscal_unknown' && status.can_accept_provisional && status.fiscal_intent_id) {
+            setProvisionalIntent({ id: status.fiscal_intent_id, receiptUrl: status.provisional_receipt_url });
+        }
+        setFelStatusMessage(status.status === 'finalized'
+            ? 'No se pudo verificar la factura y su enlace de impresión. Vuelve a consultar el estado.'
+            : 'Verificación pendiente. Conserva la operación y vuelve a consultar su estado.');
     }
 
     async function recoverOriginalPosCheckout() {
@@ -3112,24 +3343,42 @@ export default function POS({
     }
 
     async function consultFelStatus(operationKey = idempotencyKey, branchId = felSubmissionBranchId ?? activeBranchId) {
-        if (checkingFelStatus) return;
+        const operation = classicFelRef.current;
+        if (operation) {
+            if (!isCurrentClassicFel(operation) || operation.key !== operationKey || operation.branchId !== branchId
+                || operation.checking || acceptingProvisionalReceipt) return;
+            operation.submitting = false;
+            operation.checking = true;
+            window.clearTimeout(operation.timeout);
+            setFelStatusMessage('Verificando la factura de la operación original…');
+        } else if (checkingFelStatus || !isCurrentFiscalOperation(operationKey, branchId)) return;
 
         const requestId = ++fiscalStatusRequestRef.current;
+        const controller = operation ? new AbortController() : undefined;
+        const timeout = controller ? window.setTimeout(() => controller.abort(), 8000) : undefined;
         setCheckingFelStatus(true);
         try {
-            const status = await posSaleStatusForKey(operationKey, branchId);
+            const status = await posSaleStatusForKey(operationKey, branchId, controller?.signal);
             if (requestId !== fiscalStatusRequestRef.current) {
                 return;
             }
 
-            applyFiscalStatus(status, operationKey, branchId);
+            if (operation) {
+                if (isCurrentClassicFel(operation)) applyClassicFelStatus(operation, status);
+            } else {
+                applyFiscalStatus(status, operationKey, branchId);
+            }
         } catch {
-            if (requestId === fiscalStatusRequestRef.current && isCurrentFiscalOperation(operationKey, branchId)) {
+            if (operation && requestId === fiscalStatusRequestRef.current && isCurrentClassicFel(operation)) {
+                setFelStatusMessage('Verificación pendiente. No se pudo consultar la factura. Vuelve a consultar su estado.');
+            } else if (!operation && requestId === fiscalStatusRequestRef.current && isCurrentFiscalOperation(operationKey, branchId)) {
                 setFelStatusMessage(pendingV2SubmissionKeyRef.current === operationKey
                     ? 'No se pudo consultar la operación original. Conserva el carrito y vuelve a comprobar su estado.'
                     : 'No se pudo verificar el estado en este momento. Conserva el carrito y no reenvíes la factura.');
             }
         } finally {
+            window.clearTimeout(timeout);
+            if (operation) operation.checking = false;
             if (requestId === fiscalStatusRequestRef.current) {
                 setCheckingFelStatus(false);
             }
@@ -3137,7 +3386,8 @@ export default function POS({
     }
 
     function acceptProvisionalReceipt() {
-        if (!provisionalIntent || acceptingProvisionalReceipt) {
+        const operation = classicFelRef.current;
+        if (!provisionalIntent || acceptingProvisionalReceipt || operation?.checking) {
             return;
         }
 
@@ -3147,12 +3397,23 @@ export default function POS({
             onSuccess: (page) => {
                 const flash = page.props.flash as { provisional_receipt_url?: string | null } | undefined;
                 const receiptUrl = flash?.provisional_receipt_url ?? provisionalIntent.receiptUrl;
+                if (operation && (!isCurrentClassicFel(operation) || !receiptUrl
+                    || receiptUrl !== route('fiscal-intents.provisional-receipt', provisionalIntent.id)
+                    || !releaseClassicFel(operation))) return;
                 if (receiptUrl) {
-                    window.open(receiptUrl, '_blank');
+                    try {
+                        if (!window.open(receiptUrl, '_blank')) setPendingPrintUrl(receiptUrl);
+                    } catch {
+                        setPendingPrintUrl(receiptUrl);
+                    }
                 }
                 releaseAcceptedProvisionalOperationForNewSale();
                 setProvisionalIntent(null);
                 clearPosDraftAndState();
+                if (operation) {
+                    setDraftReady(true);
+                    setReadySourceKey(incomingSourceKey);
+                }
                 showMessage('Constancia provisional de operación generada. La certificación FEL sigue en verificación.');
                 toast.warning('Constancia provisional generada. No reenvíes la factura mientras se concilia.', { persistent: true });
             },
@@ -3172,6 +3433,7 @@ export default function POS({
     }
 
     function requestClearSale() {
+        if (classicFelRef.current) return;
         if (reservationFiscalLocked && activeDraftRecoveryStatus?.status !== 'finalized') return;
         if (reservationInvoiceActive || cart.length > 0 || isMeaningfulCustomer(data.customer) || data.note.trim() !== '' || discount) {
             setShowClearSaleModal(true);
@@ -3196,6 +3458,7 @@ export default function POS({
     }
 
     async function confirmClearSale() {
+        if (classicFelRef.current) return;
         try {
             await leaveReservationInvoice();
             setShowClearSaleModal(false);
@@ -4020,6 +4283,7 @@ export default function POS({
     }
 
     function cancelSale(force = false) {
+        if (classicFelRef.current) return;
         if (reservationFiscalLocked && activeDraftRecoveryStatus?.status !== 'finalized') return;
         if (cart.length > 0 && !force && !window.confirm(t('pos.cancel_current_sale'))) {
             focusSearch();
@@ -4342,6 +4606,7 @@ export default function POS({
     }
 
     async function discardSavedSaleDraft(draft: OperationDraftRecord<PosDraft>) {
+        if (classicFelRef.current) return;
         if (!window.confirm('¿Descartar este borrador?')) {
             return;
         }
@@ -4551,6 +4816,7 @@ export default function POS({
     }
 
     function submitSale() {
+        if (classicFelRef.current || classicFelStorageError || checkoutOperationKeyRef.current !== idempotencyKey || checkoutScopeRef.current !== checkoutScope) return;
         if (cart.length === 0 || processing || creditProcessing || saleSubmitLockedRef.current || closingPosSourceRef.current) {
             return;
         }
@@ -4781,7 +5047,17 @@ export default function POS({
             }];
 
         const submittedBranchId = activeBranchId;
+        const classicInvoice = !json_checkout && !useReservationV2 && effectiveDocumentType === 'invoice';
+        const operation = classicInvoice ? startClassicFel() : null;
+        if (classicInvoice && !operation) return;
+        let verificationStarted = false;
         const verifyOperationOutcome = () => {
+            if (operation) {
+                if (!isCurrentClassicFel(operation) || verificationStarted) return;
+                verificationStarted = true;
+                void consultFelStatus(operation.key, operation.branchId);
+                return;
+            }
             if (useReservationV2 || json_checkout) {
                 rememberFiscalStatus({ status: 'verification_unavailable' }, idempotencyKey, submittedBranchId);
                 void consultFelStatus(idempotencyKey, submittedBranchId);
@@ -4790,6 +5066,8 @@ export default function POS({
         const posTrace = diagnostics.pos_trace_enabled
             ? { id: makeOperationKey(), startedAt: performance.now() }
             : null;
+        // The signed print URL echoes this request's trace even when timing collection is disabled.
+        const printTraceId = operation ? posTrace?.id ?? window.crypto?.randomUUID?.() : undefined;
         const tracePosSale = posTrace ? createPosTraceBuffer(route('sales.trace.timing'), posTrace) : () => undefined;
         tracePosSale('submit_clicked');
         const autoRegisteredCreditCustomer = paymentCondition === 'credit'
@@ -4820,7 +5098,7 @@ export default function POS({
                 reservation_preview_fingerprint: reservationPreview.fingerprint,
                 ...reservationGeneralPayload,
             } : {}),
-            trace_id: posTrace?.id ?? null,
+            trace_id: printTraceId ?? posTrace?.id ?? null,
             note: data.note,
             branch_id: json_checkout ? checkoutIdentity.branchId : activeBranchId,
             ...(json_checkout ? {
@@ -4873,6 +5151,18 @@ export default function POS({
             const receiptSaleId = flash?.receipt_sale_id;
             const felPrintSaleId = flash?.fel_print_sale_id;
 
+            if (operation) {
+                if (!isCurrentClassicFel(operation)) return;
+                if (!printTraceId || !isSignedFelPrintUrl(felPrintSaleId, flash?.fel_print_url, printTraceId)
+                    || flash?.warning || flash?.fiscal_intent_id || flash?.receipt_sale_id) {
+                    verifyOperationOutcome();
+                    return;
+                }
+                if (!releaseClassicFel(operation)) {
+                    verifyOperationOutcome();
+                    return;
+                }
+            }
             if (useReservationV2 && effectiveDocumentType === 'receipt' && !receiptSaleId) {
                 latestSubmitFailureHandledRef.current = true;
                 setFailedSubmission(true);
@@ -4921,7 +5211,7 @@ export default function POS({
             setCashReceived('');
             resetPaymentsForNewSale();
             setActiveOperationDraftId(null);
-            clearCurrentPosDraft();
+            if (!operation) clearCurrentPosDraft();
             const successMessage = effectiveDocumentType === 'invoice'
                 ? (flash?.fel_success_message ?? 'Factura FEL certificada correctamente.')
                 : 'Venta guardada correctamente.';
@@ -5006,7 +5296,12 @@ export default function POS({
 
                 try {
                     const url = flash?.fel_print_url ?? route('sales.fel-document', { sale: felPrintSaleId, trace_id: traceId });
-                    const printWindow = window.open(url, '_blank');
+                    let printWindow: Window | null = null;
+                    try {
+                        printWindow = window.open(url, '_blank');
+                    } catch {
+                        setPendingPrintUrl(url);
+                    }
                     if (printWindow) tracePosSale('print_open_started', traceId);
                     if (printWindow && posTrace) observePosPrintLoad(printWindow, () => tracePosSale('print_document_loaded', traceId));
                     if (!printWindow) setPendingPrintUrl(url);
@@ -5022,6 +5317,12 @@ export default function POS({
             toast.success(completionMessage, { persistent: true });
         };
         const handleCheckoutErrors = (errors: Record<string, string>, definite = false) => {
+            if (operation) {
+                if (!isCurrentClassicFel(operation)) return;
+                operation.error = errors.document_type ?? Object.values(errors)[0];
+                verifyOperationOutcome();
+                return;
+            }
             if (useReservationV2) {
                 if (!definite && !isDefiniteV2CheckoutRejection(errors, effectiveDocumentType)) {
                     latestSubmitFailureHandledRef.current = true;
@@ -5041,6 +5342,12 @@ export default function POS({
             handleOperationSubmitError(errors, 'No se pudo completar la venta. Revisa los datos.');
         };
         const finishCheckout = () => {
+            if (operation) {
+                operation.cancel = undefined;
+                if (isCurrentClassicFel(operation)) verifyOperationOutcome();
+                return;
+            }
+            if (classicFelRef.current) return;
             if (!latestSubmitSucceededRef.current && !latestSubmitFailureHandledRef.current) {
                 verifyOperationOutcome();
             }
@@ -5050,16 +5357,29 @@ export default function POS({
 
         tracePosSale('post_started');
         if (!json_checkout) {
+            if (operation) {
+                operation.timeout = window.setTimeout(verifyOperationOutcome, 30_000);
+            }
             transform(() => submission);
             post(route('sales.store'), {
                 preserveScroll: true,
+                onCancelToken: (token) => {
+                    if (operation) operation.cancel = () => token.cancel();
+                },
+                onCancel: () => {
+                    if (operation) verifyOperationOutcome();
+                },
                 onSuccess: (page) => {
+                    if (operation ? !isCurrentClassicFel(operation) : classicFelRef.current) return;
+                    if (operation) operation.cancel = undefined;
                     const traceId = (page.props.diagnostics as { pos_trace_id?: string | null } | undefined)?.pos_trace_id ?? posTrace?.id;
                     tracePosSale('inertia_on_success', traceId);
                     requestAnimationFrame(() => tracePosSale('destination_first_frame', traceId));
                     completeCheckout(page.props.flash as SaleFlash | undefined, traceId);
                 },
                 onError: (errors) => {
+                    if (operation ? !isCurrentClassicFel(operation) : classicFelRef.current) return;
+                    if (operation) operation.cancel = undefined;
                     tracePosSale('inertia_on_error');
                     handleCheckoutErrors(errors as Record<string, string>);
                 },
@@ -5174,7 +5494,47 @@ export default function POS({
         setData('branch_id', activeBranchId);
     }, [activeBranchId, setData]);
 
+    useLayoutEffect(() => {
+        setClassicFel(null);
+        setClassicFelStorageError(false);
+        const recover = () => {
+            if (classicFelRef.current) return;
+            try {
+                restoreClassicFel();
+            } catch {
+                setClassicFelStorageError(true);
+            }
+        };
+        const onStorage = (event: StorageEvent) => {
+            if (event.key === classicFelStorageKey && event.newValue !== null) recover();
+        };
+        recover();
+        window.addEventListener('storage', onStorage);
+        return () => {
+            window.removeEventListener('storage', onStorage);
+            const operation = classicFelRef.current;
+            if (!operation) return;
+            classicFelRef.current = null;
+            latestDraftRef.current = null;
+            fiscalStatusRequestRef.current++;
+            window.clearTimeout(operation.timeout);
+            operation.cancel?.();
+            saleSubmitLockedRef.current = false;
+        };
+    }, [checkoutScope]);
+
     useEffect(() => {
+        if (classicFel?.restored && isCurrentClassicFel(classicFel)) {
+            void consultFelStatus(classicFel.key, classicFel.branchId);
+        }
+    }, [classicFel]);
+
+    useEffect(() => {
+        if (classicFelRef.current || classicFelStorageError) {
+            initializedDraftScopeRef.current = draftKey;
+            draftLoadInitializedRef.current = true;
+            return;
+        }
         if (quotation_edit_source) {
             setRestoreDraft(null);
             setReadySourceKey(null);
@@ -5429,7 +5789,7 @@ export default function POS({
     }, [incomingSourceKey, draftKey, draftReady, readySourceKey, restoreDraft]);
 
     useEffect(() => {
-        if (draftScopeIsChanging || quotation_edit_source || !draftReady || restoreDraft
+        if (classicFelRef.current || classicFelStorageError || draftScopeIsChanging || quotation_edit_source || !draftReady || restoreDraft
             || (incomingSourceKey && readySourceKey !== incomingSourceKey)) {
             return;
         }
@@ -5441,7 +5801,7 @@ export default function POS({
         const draft = buildDraft();
         latestDraftRef.current = draft;
         const timer = window.setTimeout(() => {
-            if (latestDraftRef.current !== draft) return;
+            if (classicFelRef.current || latestDraftRef.current !== draft) return;
             if (isMeaningfulPosDraft(draft)) {
                 saveDraft(draftKey, draft);
             } else {
@@ -5483,6 +5843,7 @@ export default function POS({
             const draft = latestDraftRef.current;
 
             if (!quotation_edit_source && draft && isMeaningfulPosDraft(draft)
+                && !classicFelRef.current
                 && makeDraftKey('pos', businessId, userId, draft.branch_id) === draftKey) {
                 saveDraft(draftKey, draft);
             }
@@ -5533,6 +5894,7 @@ export default function POS({
 
     useEffect(() => {
         function handleShortcut(event: globalThis.KeyboardEvent) {
+            if (classicFelRef.current || classicFelStorageError) return;
             if (event.key === 'F2') {
                 event.preventDefault();
                 focusSearch();
@@ -5564,7 +5926,7 @@ export default function POS({
         return () => window.removeEventListener('keydown', handleShortcut);
     }, [cart, processing, data.note, productsById, total, mainPaymentMethod, hasOpenCashRegister,
         reservationPreview, reservationPreviewError, snapshotCommercialUnavailable, requiresCreditInvoiceContractVerification,
-        useReservationV2, hasV2Draft]);
+        useReservationV2, hasV2Draft, classicFelStorageError]);
 
     useEffect(() => {
         if (!showCheckoutModal || splitPayment || (useReservationV2 && !reservationPreview)) {
@@ -5879,6 +6241,24 @@ export default function POS({
             <Head title={t('nav.sales')} />
             <Toast toasts={toast.toasts} onClose={toast.removeToast} />
 
+            {classicFel || classicFelStorageError ? (
+                <section className="mx-auto mt-8 max-w-lg rounded-2xl border border-amber-200 bg-white p-6 shadow-sm">
+                    <h2 className="text-lg font-semibold text-slate-950">Verificación de factura FEL</h2>
+                    <p role="status" className="mt-3 text-sm text-slate-700">
+                        {classicFelStorageError
+                            ? 'No se pudo leer la operación guardada. Recarga el POS para verificarla antes de continuar.'
+                            : felStatusMessage}
+                    </p>
+                    <p className="mt-2 text-sm text-slate-700">No vuelvas a cobrar esta venta mientras se verifica su resultado.</p>
+                    {classicFel && (
+                        <button type="button" className="mt-4 rounded-xl bg-orange-600 px-4 py-2 text-sm font-semibold text-white disabled:opacity-60"
+                            disabled={classicFel.submitting || checkingFelStatus || acceptingProvisionalReceipt}
+                            onClick={() => void consultFelStatus(classicFel.key, classicFel.branchId)}>
+                            {checkingFelStatus ? 'Consultando estado…' : 'Consultar estado'}
+                        </button>
+                    )}
+                </section>
+            ) : <>
             <div className="min-h-[calc(100vh-4rem)] overflow-x-hidden bg-[#f3f4f6]">
                 <div className="mx-auto grid w-full max-w-[1800px] min-w-0 items-start gap-3 p-3 sm:p-4 min-[900px]:grid-cols-[minmax(0,1fr)_minmax(300px,360px)] lg:grid-cols-[minmax(0,1fr)_minmax(340px,420px)] xl:grid-cols-[minmax(0,1fr)_minmax(380px,460px)] 2xl:min-h-[calc(100vh-4rem)] 2xl:grid-cols-[minmax(0,1fr)_minmax(480px,560px)] 2xl:gap-5 2xl:p-5">
                     <section className="flex min-w-0 flex-col rounded-2xl border border-slate-200/80 bg-white/95 shadow-[0_8px_30px_rgba(15,23,42,0.06)] 2xl:max-h-[calc(100vh-6.5rem)]">
@@ -8218,6 +8598,7 @@ export default function POS({
                 </div>
             )}
 
+            </>}
             {provisionalIntent && (
                 <div className="fixed inset-0 z-[95] flex items-center justify-center bg-slate-950/50 p-4 backdrop-blur-sm">
                     <section role="dialog" aria-modal="true" aria-labelledby="provisional-receipt-title" className="w-full max-w-lg rounded-2xl border border-amber-200 bg-white p-6 shadow-2xl">

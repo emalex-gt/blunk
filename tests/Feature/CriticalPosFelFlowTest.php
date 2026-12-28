@@ -550,11 +550,15 @@ class CriticalPosFelFlowTest extends TestCase
 
     public function test_finalized_fel_sale_can_be_verified_before_a_local_pos_draft_is_restored(): void
     {
+        $this->withoutVite();
         [$business, $user] = $this->tenant(country: 'GT', modules: ['pos', 'cash_register', 'fel_gt'], allowInvoices: true);
+        $this->assertTrue(Permissions::userHas($user, Permissions::POS_SELL));
+        $this->assertFalse(Permissions::userHas($user, Permissions::FEL_DOCUMENTS_VIEW));
         $this->felSettings($business);
         $product = $this->product($business, stock: 10, salePrice: 100);
         $this->openCashRegister($business, $user);
-        $this->mockResilientIntentCertification('UUID-DRAFT-RECOVERY');
+        $this->setConfirmedFelBranchLocation($business);
+        $this->mockRealIntentPayload($this->successfulIntentCertification('UUID-DRAFT-RECOVERY'));
 
         $payload = $this->salePayload($product, quantity: 1, total: 100, documentType: 'invoice', customer: [
             'name' => 'Consumidor Final',
@@ -573,17 +577,20 @@ class CriticalPosFelFlowTest extends TestCase
         $sale = Sale::query()->where('business_id', $business->id)->sole();
         $branch = BranchInventory::defaultBranchForBusiness($business);
 
-        $this->actingAs($user)
-            ->getJson(route('operation-drafts.pos-sale-status', [
-                'idempotency_key' => $payload['idempotency_key'],
-                'branch_id' => $branch->id,
-            ]))
+        $statusUrl = route('operation-drafts.pos-sale-status', [
+            'idempotency_key' => $payload['idempotency_key'],
+            'branch_id' => $branch->id,
+        ]);
+        $this->travelTo(now()->startOfSecond());
+        $recovery = $this->actingAs($user)->getJson($statusUrl)
             ->assertOk()
             ->assertJsonPath('status', 'finalized')
             ->assertJsonPath('sale_id', $sale->id)
             ->assertJsonPath('document_type', 'invoice')
             ->assertJsonPath('sale_url', route('sales.show', $sale))
-            ->assertJsonPath('document_url', null);
+            ->assertJsonPath('document_url', URL::temporarySignedRoute('sales.fel-document', now()->addMinutes(10), ['sale' => $sale->id]));
+        $this->get(route('sales.fel-document', $sale))->assertForbidden();
+        $this->get($recovery->json('document_url'))->assertOk()->assertSee('UUID-DRAFT-RECOVERY');
 
         $this->actingAs($user)
             ->withHeaders(['X-Inertia' => 'true', 'X-Inertia-Version' => 'outdated-assets'])
@@ -604,6 +611,35 @@ class CriticalPosFelFlowTest extends TestCase
 
         $this->assertDatabaseCount('sales', 1);
         $this->assertDatabaseCount('fiscal_document_intents', 1);
+        $this->assertDatabaseCount('electronic_documents', 1);
+        $this->assertDatabaseCount('sale_items', 1);
+        $this->assertDatabaseCount('sale_payments', 1);
+        $this->assertDatabaseCount('stock_movements', 1);
+        $this->assertDatabaseCount('cash_movements', 1);
+        $this->assertSame(9.0, (float) ProductBranchStock::query()
+            ->where('branch_id', $branch->id)->where('product_id', $product->id)->value('stock'));
+        app(DigifactInvoiceService::class)->shouldHaveReceived('certifyIntent')->once();
+
+        $other = User::factory()->create(['business_id' => $business->id, 'is_active' => true, 'all_branches_access' => true]);
+        Permissions::assignRole($other, 'cashier');
+        $this->actingAs($other)->getJson($statusUrl)->assertOk()->assertExactJson(['status' => 'not_found']);
+
+        $otherBranch = Branch::create(['business_id' => $business->id, 'name' => 'Otra sucursal', 'code' => 'OTHER', 'is_active' => true]);
+        $this->actingAs($user)->getJson(route('operation-drafts.pos-sale-status', [
+            'branch_id' => $otherBranch->id, 'idempotency_key' => $payload['idempotency_key'],
+        ]))->assertForbidden();
+        [, $foreignUser] = $this->tenant(modules: ['pos', 'fel_gt']);
+        $this->actingAs($foreignUser)->getJson($statusUrl)->assertNotFound();
+
+        $this->actingAs($user);
+        $record = OperationIdempotencyKey::query()->where('idempotency_key', $payload['idempotency_key'])->sole();
+        $record->update(['idempotency_key' => 'mismatched-intent-key']);
+        $this->getJson(route('operation-drafts.pos-sale-status', [
+            'branch_id' => $branch->id, 'idempotency_key' => $record->idempotency_key,
+        ]))->assertOk()->assertExactJson(['status' => 'unresolved']);
+        $record->update(['idempotency_key' => $payload['idempotency_key']]);
+        $sale->update(['created_by' => $other->id]);
+        $this->getJson($statusUrl)->assertOk()->assertExactJson(['status' => 'unresolved']);
     }
 
     public function test_unresolved_fel_intent_is_not_reported_as_a_completed_pos_sale(): void
@@ -611,7 +647,7 @@ class CriticalPosFelFlowTest extends TestCase
         [$business, $user] = $this->tenant(country: 'GT', modules: ['pos', 'fel_gt'], allowInvoices: true);
         $branch = BranchInventory::defaultBranchForBusiness($business);
         $intent = $this->unknownFiscalIntent($business, $user);
-        $key = 'draft-unknown-'.uniqid();
+        $key = $intent->idempotency_key;
 
         OperationIdempotencyKey::query()->create([
             'business_id' => $business->id,
@@ -666,8 +702,17 @@ class CriticalPosFelFlowTest extends TestCase
         $this->actingAs($user)->from(route('sales.create'))->post(route('sales.store'), $payload)
             ->assertRedirect(route('sales.create'));
 
+        $intent = FiscalDocumentIntent::query()->sole();
+        $this->getJson(route('operation-drafts.pos-sale-status', [
+            'branch_id' => $intent->branch_id, 'idempotency_key' => $payload['idempotency_key'],
+        ]))->assertOk()
+            ->assertJsonPath('status', 'fiscal_unknown')
+            ->assertJsonPath('safe_to_edit', false)
+            ->assertJsonMissingPath('sale_id')
+            ->assertJsonMissingPath('document_url');
+
         // Pending intents created before this migration have no persisted fingerprint.
-        FiscalDocumentIntent::query()->sole()->update(['operation_fingerprint' => null]);
+        $intent->update(['operation_fingerprint' => null]);
 
         $replayedAsNewOperation = [...$payload, 'idempotency_key' => 'lost-local-draft-'.uniqid()];
         $this->actingAs($user)->from(route('sales.create'))->post(route('sales.store'), $replayedAsNewOperation)
@@ -819,7 +864,7 @@ class CriticalPosFelFlowTest extends TestCase
         foreach ([FiscalDocumentIntent::PENDING, FiscalDocumentIntent::CERTIFIED, FiscalDocumentIntent::RETRYABLE, FiscalDocumentIntent::REJECTED] as $intentStatus) {
             $intent = $this->unknownFiscalIntent($business, $user);
             $intent->update(['status' => $intentStatus]);
-            $key = 'draft-'.$intentStatus.'-'.uniqid();
+            $key = $intent->idempotency_key;
 
             OperationIdempotencyKey::query()->create([
                 'business_id' => $business->id,
@@ -10676,7 +10721,7 @@ class CriticalPosFelFlowTest extends TestCase
         $this->assertStringContainsString('performance.now()', $source);
         $this->assertStringContainsString('requestAnimationFrame', $source);
         $this->assertStringContainsString('pos_trace_id', $source);
-        $this->assertStringContainsString('trace_id: posTrace?.id ?? null', $source);
+        $this->assertStringContainsString('trace_id: printTraceId ?? posTrace?.id ?? null', $source);
         $this->assertStringContainsString("'trace_id' => ['nullable', 'uuid']", $controller);
         $this->assertStringContainsString('destination_get_finished', $controller);
         $this->assertStringContainsString("'pos_trace_id' => \$posTraceId", $invoiceService);

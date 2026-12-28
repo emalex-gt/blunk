@@ -82,6 +82,40 @@ class PurchasePrecisionTest extends TestCase
         $this->assertDatabaseCount('stock_movements', 0);
     }
 
+    public function test_purchase_rejects_an_inactive_product_without_partial_effects(): void
+    {
+        [$business, $user, $product] = $this->context(stock: 2, cost: '1.00000');
+        $inactive = $product->replicate();
+        $inactive->fill(['name' => 'Tornillo', 'code' => 'TOR-01', 'is_active' => false])->save();
+        $payload = $this->payload($product, '10.00000');
+        $payload['supplier_name'] = 'Proveedor nuevo';
+        $payload['items'][] = ['product_id' => $inactive->id, 'quantity' => 1, 'unit_cost' => '5.00000'];
+
+        $this->actingAs($user)->post(route('purchases.store'), $payload)->assertSessionHasErrors([
+            'items' => sprintf('El producto "Tornillo" (codigo: TOR-01, ID: %s) esta inactivo. Activalo o retira esta linea de la compra.', $inactive->id),
+        ]);
+
+        $this->assertDatabaseCount('purchases', 0);
+        $this->assertDatabaseCount('purchase_items', 0);
+        $this->assertDatabaseCount('stock_movements', 0);
+        $this->assertDatabaseCount('cash_movements', 0);
+        $this->assertDatabaseMissing('suppliers', ['business_id' => $business->id, 'name' => 'Proveedor nuevo']);
+        $this->assertSame('1.00000', $product->fresh()->cost_price);
+        $this->assertSame(2.0, (float) ProductBranchStock::query()->where('product_id', $product->id)->value('stock'));
+    }
+
+    public function test_purchase_keeps_the_generic_error_for_an_inactive_product_from_another_business(): void
+    {
+        [, $user] = $this->context();
+        [, , $foreign] = $this->context();
+        $foreign->update(['is_active' => false]);
+
+        $this->actingAs($user)->post(route('purchases.store'), $this->payload($foreign, '10.00000'))
+            ->assertSessionHasErrors(['items' => 'Uno o más productos no pertenecen a este negocio.']);
+        $this->assertDatabaseCount('purchases', 0);
+        $this->assertDatabaseCount('stock_movements', 0);
+    }
+
     public function test_purchase_idempotency_canonicalizes_equivalent_decimal_quantity_formats(): void
     {
         [, $user, $product] = $this->context();
