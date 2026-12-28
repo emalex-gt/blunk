@@ -28,6 +28,7 @@ final class ProvisionalCashSaleCancellation
 {
     public function assertEligibleIntent(FiscalDocumentIntent $intent): void
     {
+        $retry = last($intent->last_reconciliation_result['manual_retries'] ?? []);
         if ($intent->status !== FiscalDocumentIntent::UNKNOWN || $intent->country !== 'GT'
             || $intent->provider !== 'digifact' || $intent->document_type !== 'invoice' || $intent->operation_type !== 'sale'
             || ! $intent->provisional_accepted_at || ! $intent->provisional_accepted_by
@@ -37,6 +38,8 @@ final class ProvisionalCashSaleCancellation
             || $this->hasAuthorization($intent->provider_response) || $this->hasAuthorization($intent->certification_dispatch_response)
             || $this->hasAuthorization(data_get($intent->last_reconciliation_result, 'response.raw'))
             || $this->hasAuthorization(data_get($intent->last_reconciliation_result, 'primary.raw'))
+            || in_array($retry['status'] ?? null, ['dispatched', 'conflict', 'certified'], true)
+            || filled($retry['xml_base64'] ?? null) || $this->hasAuthorization($retry['response'] ?? null)
             || filled(data_get($intent->last_reconciliation_result, 'identity_conflict.authNumber'))) {
             throw new FelException('La intención no es elegible para cierre comercial sin DTE.');
         }

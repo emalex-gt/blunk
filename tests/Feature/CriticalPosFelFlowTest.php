@@ -9842,7 +9842,10 @@ class CriticalPosFelFlowTest extends TestCase
         $this->assertStringContainsString('Consultar y conciliar sin emitir', $source);
         $this->assertStringContainsString("intent.status === 'certified'", $source);
         $this->assertStringContainsString('Reintentar finalización local', $source);
-        $this->assertStringNotContainsString('Reintentar certificación', $source);
+        $this->assertStringContainsString('Reintentar certificación', $source);
+        $this->assertStringContainsString('intent.certification_retry?.token && <button', $source);
+        $this->assertStringContainsString('if (form.processing || !form.data.token) return;', $source);
+        $this->assertStringContainsString('super-admin.fel-incidents.intents.retry-certification', $source);
         $this->assertStringContainsString('Cerrar alerta administrativa', $source);
     }
 

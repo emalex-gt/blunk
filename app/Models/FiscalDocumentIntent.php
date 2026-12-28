@@ -64,12 +64,14 @@ class FiscalDocumentIntent extends Model
         if ($this->status !== self::FINALIZED || ! $this->finalized_at || ! $this->provisional_accepted_at
             || ! $this->provisional_accepted_by || $this->operation_type !== 'sale' || $this->document_type !== 'invoice'
             || $this->country !== 'GT' || $this->provider !== 'digifact' || ! $this->branch_id
-            || data_get($this->last_reconciliation_result, 'outcome') !== 'found') {
+            || ! in_array(data_get($this->last_reconciliation_result, 'outcome'), ['found', 'manual_retry_certified'], true)) {
             return false;
         }
 
         $sale = $this->finalizedSale;
-        $uuid = data_get($this->last_reconciliation_result, 'response.authNumber');
+        $uuid = data_get($this->last_reconciliation_result, 'outcome') === 'found'
+            ? data_get($this->last_reconciliation_result, 'response.authNumber')
+            : data_get($this->fiscal_identity_context, 'snapshot.authorization');
 
         return $sale && (int) $sale->business_id === (int) $this->business_id
             && (int) $sale->branch_id === (int) $this->branch_id && $sale->document_type === 'invoice'

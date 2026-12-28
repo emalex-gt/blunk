@@ -464,7 +464,7 @@ class DigifactClient
         return $results;
     }
 
-    public function certify(array $payload, string $format = 'XML'): array
+    public function certify(array $payload, string $format = 'XML', ?\Closure $beforeSend = null): array
     {
         $this->ensureReadyForCalls();
 
@@ -481,7 +481,7 @@ class DigifactClient
             'TAXID' => $this->issuerTaxId(),
             'USERNAME' => $this->settings->username,
             'FORMAT' => $format,
-        ], (int) config('digifact.certification_timeout', 20));
+        ], (int) config('digifact.certification_timeout', 20), $beforeSend);
     }
 
     public function findDocumentByInternalReference(
@@ -764,11 +764,13 @@ class DigifactClient
         ];
     }
 
-    private function postCertification(string $endpoint, array $payload, array $query, int $timeout): array
+    private function postCertification(string $endpoint, array $payload, array $query, int $timeout, ?\Closure $beforeSend): array
     {
         $started = microtime(true);
         $url = $this->buildUrl($endpoint);
-        $response = $this->authorizedRequest($timeout)->post($url.'?'.http_build_query($query), $payload);
+        $request = $this->authorizedRequest($timeout);
+        $beforeSend?->__invoke();
+        $response = $request->post($url.'?'.http_build_query($query), $payload);
 
         if ($response->status() === 401) {
             $this->settings->forceFill(['token' => null, 'token_expires_at' => null])->save();

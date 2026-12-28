@@ -212,6 +212,13 @@ type FiscalIntent = {
     business: { id: number; name: string } | null;
     sale_id: number | null;
     recovered_invoice_url: string | null;
+    certification_retry: {
+        issued_at: string | null;
+        expires_at: string | null;
+        age_seconds: number | null;
+        token: string | null;
+        reason: string | null;
+    } | null;
     branch_id: number | null;
     internal_reference: string;
     provider: string;
@@ -292,6 +299,54 @@ function reconciliationSummary(result: Record<string, unknown> | null): string {
     return outcome ? (summaries[outcome] ?? 'Resultado de conciliación registrado. Revisa el detalle técnico.') : 'Sin resultado de conciliación disponible.';
 }
 
+function RetryCertification({ intent, onClose, onResult }: {
+    intent: FiscalIntent;
+    onClose: () => void;
+    onResult: (flash: unknown) => void;
+}) {
+    const form = useForm({ token: intent.certification_retry?.token ?? '', reason: '', confirm_send: false });
+
+    function submit(event: FormEvent<HTMLFormElement>) {
+        event.preventDefault();
+        if (form.processing || !form.data.token) return;
+        form.post(route('super-admin.fel-incidents.intents.retry-certification', intent.id), {
+            preserveScroll: true,
+            onSuccess: (page) => {
+                onResult(page.props.flash);
+                onClose();
+            },
+        });
+    }
+
+    return (
+        <Modal show closeable={!form.processing} onClose={onClose}>
+            <form onSubmit={submit} className="space-y-4 p-5 sm:p-6">
+                <h2 className="text-lg font-semibold">Reintentar certificación</h2>
+                <p className="text-sm">{intent.business?.name} · Venta #{intent.sale_id} · {intent.environment}</p>
+                <p className="break-all text-sm">Referencia {intent.internal_reference}</p>
+                <p className="text-sm">Primero se consultará el DTE original. Si Digifact confirma su ausencia y el plazo sigue vigente, se enviará una vez la solicitud original con VALIDAR.</p>
+                <label className="block text-sm">Motivo
+                    <textarea required minLength={10} maxLength={500} disabled={form.processing}
+                        value={form.data.reason} onChange={(event) => form.setData('reason', event.target.value)}
+                        className="mt-1 block w-full rounded-md border-gray-300" />
+                </label>
+                <label className="flex items-start gap-2 text-sm">
+                    <input type="checkbox" required disabled={form.processing} checked={form.data.confirm_send}
+                        onChange={(event) => form.setData('confirm_send', event.target.checked)} />
+                    Autorizo el reenvío fiscal de esta venta si se cumplen las condiciones.
+                </label>
+                {Object.values(form.errors).map((error) => <p role="alert" key={error} className="text-sm text-red-700">{error}</p>)}
+                <div className="flex flex-wrap justify-end gap-2">
+                    <button type="button" onClick={onClose} disabled={form.processing} className="rounded-md border px-3 py-2 text-sm">Cancelar</button>
+                    <button type="submit" disabled={form.processing || !form.data.confirm_send} className="rounded-md bg-orange-600 px-3 py-2 text-sm font-semibold text-white disabled:opacity-60">
+                        {form.processing ? 'Verificando…' : 'Confirmar reintento'}
+                    </button>
+                </div>
+            </form>
+        </Modal>
+    );
+}
+
 function ProvisionalCashCancellation({ intent, onClose, onResult }: {
     intent: FiscalIntent;
     onClose: () => void;
@@ -355,6 +410,7 @@ export default function Index({ incidents, intents, reconciliations, cancellatio
     const [actionFeedback, setActionFeedback] = useState<ActionFeedback | null>(null);
     const [uuidReview, setUuidReview] = useState<{ id: number; uuid: string; reason: string } | null>(null);
     const [cashCancellation, setCashCancellation] = useState<FiscalIntent | null>(null);
+    const [certificationRetry, setCertificationRetry] = useState<FiscalIntent | null>(null);
 
     function markReviewed(id: number) {
         router.post(route('super-admin.fel-incidents.review', id), {}, { preserveScroll: true });
@@ -466,7 +522,21 @@ export default function Index({ incidents, intents, reconciliations, cancellatio
                                         <td className="px-3 py-3 text-xs text-gray-600"><div>Negativas válidas: {intent.negative_reconciliation_count}</div><div>Última: {formatLocalDateTime(intent.last_reconciliation_at)}</div>{intent.status !== 'finalized' && intent.next_reconciliation_at && <div>Siguiente: {formatLocalDateTime(intent.next_reconciliation_at)}</div>}<div className="mt-1 max-w-md">Resultado: {reconciliationSummary(intent.last_reconciliation_result)}</div>{intent.last_reconciliation_result && <details className="mt-1"><summary className="cursor-pointer font-medium text-orange-700">Ver detalle técnico</summary><pre className="mt-1 max-h-48 max-w-md overflow-auto whitespace-pre-wrap break-all rounded bg-gray-50 p-2 text-[11px] text-gray-500">{JSON.stringify(intent.last_reconciliation_result, null, 2)}</pre></details>}</td>
                                         <td className="px-3 py-3">
                                             {intent.certification_dispatched_at && <p className="mb-1 text-right text-xs text-gray-500">Intento registrado: {formatLocalDateTime(intent.certification_dispatched_at)}</p>}
+                                            {intent.certification_retry && (
+                                                <div className="mb-2 text-right text-xs text-gray-600">
+                                                    <p>Emisión fiscal: {formatLocalDateTime(intent.certification_retry.issued_at)}</p>
+                                                    {intent.certification_retry.age_seconds !== null && intent.certification_retry.age_seconds >= 0 && (
+                                                        <p>Antigüedad: {Math.floor(intent.certification_retry.age_seconds / 3600)} h {Math.floor(intent.certification_retry.age_seconds % 3600 / 60)} min</p>
+                                                    )}
+                                                    <p>Vencimiento: {formatLocalDateTime(intent.certification_retry.expires_at)}</p>
+                                                    {intent.certification_retry.reason && <p className="max-w-xs text-amber-800">{intent.certification_retry.reason}</p>}
+                                                </div>
+                                            )}
                                             <div className="flex flex-wrap justify-end gap-2">
+                                                {intent.certification_retry?.token && <button type="button" disabled={activeIntentAction !== null} onClick={() => {
+                                                    setActionFeedback(null);
+                                                    setCertificationRetry(intent);
+                                                }} className="rounded-md border border-orange-200 px-3 py-1.5 text-xs font-semibold text-orange-700 disabled:opacity-60">Reintentar certificación</button>}
                                                 {intent.recovered_invoice_url && <a href={intent.recovered_invoice_url} target="_blank" rel="noopener noreferrer" className="rounded-md border border-orange-200 px-3 py-1.5 text-xs font-semibold text-orange-700">Abrir factura recuperada</a>}
                                                 {intent.can_reconcile && <button type="button" onClick={() => reconcileIntent(intent.id)} disabled={activeIntentAction !== null} className="rounded-md border border-orange-200 px-3 py-1.5 text-xs font-semibold text-orange-700 hover:bg-orange-50 disabled:cursor-not-allowed disabled:opacity-60">{activeIntentAction === intent.id ? 'Consultando Digifact...' : 'Consultar y conciliar sin emitir'}</button>}
                                                 {(intent.can_reconcile || intent.can_review_closed) && <button type="button" onClick={() => setUuidReview({ id: intent.id, uuid: '', reason: '' })} disabled={activeIntentAction !== null} className="rounded-md border border-gray-200 px-3 py-1.5 text-xs font-semibold text-gray-700">Verificar por UUID</button>}
@@ -575,6 +645,7 @@ export default function Index({ incidents, intents, reconciliations, cancellatio
                 )}
             </div>
             {cashCancellation && <ProvisionalCashCancellation key={cashCancellation.id} intent={cashCancellation} onClose={() => setCashCancellation(null)} onResult={showIntentResult} />}
+            {certificationRetry && <RetryCertification key={certificationRetry.id} intent={certificationRetry} onClose={() => setCertificationRetry(null)} onResult={showIntentResult} />}
         </SuperAdminLayout>
     );
 }

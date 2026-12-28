@@ -30,6 +30,8 @@ use App\Services\Fel\FelProviderRejectedException;
 use App\Services\Fel\Providers\Digifact\DigifactInvoiceService;
 use App\Services\Fel\Providers\Digifact\DigifactReconciliationService;
 use App\Services\Fiscal\FiscalDocumentIntentService;
+use App\Services\Fiscal\ProvisionalCertificationRetry;
+use App\Services\Fel\FelException;
 use App\Support\BranchInventory;
 use App\Support\Permissions;
 use Illuminate\Foundation\Testing\DatabaseTruncation;
@@ -39,6 +41,7 @@ use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
 use Mockery;
+use PHPUnit\Framework\Attributes\DataProvider;
 use Tests\Support\DigifactRecoveryEvidence;
 use Tests\TestCase;
 
@@ -689,6 +692,260 @@ class FiscalDocumentIntentDurabilityTest extends TestCase
         $this->assertSame($before['payments'], SalePayment::query()->count());
         $this->assertSame($before['stock'], StockMovement::query()->count());
         $this->assertSame($before['cash'], CashMovement::query()->count());
+    }
+
+    public function test_manual_provisional_retry_persists_before_sending_and_finalizes_the_same_sale_once(): void
+    {
+        $observer = $this->independentObserverConnection();
+        $uuid = DigifactRecoveryEvidence::UUID;
+        [$intent, $admin, $data] = $this->provisionalRetryFixture(function ($request) use ($observer, $uuid) {
+            $row = $observer->table('fiscal_document_intents')->sole();
+            $history = json_decode($row->last_reconciliation_result, true, flags: JSON_THROW_ON_ERROR);
+            $attempt = $history['manual_retries'][0];
+            $this->assertSame('dispatched', $attempt['status']);
+            $this->assertSame($row->internal_reference, $attempt['reference']);
+            $this->assertSame(json_decode($row->fiscal_payload, true), $request->data());
+            $this->assertSame(hash('sha256', json_encode($request->data(), JSON_THROW_ON_ERROR)), $attempt['payload_sha256']);
+            $this->assertSame(0, DB::transactionLevel());
+            DB::usingConnection('pgsql_fel_observer', function () use ($row, $attempt) {
+                $current = FiscalDocumentIntent::findOrFail($row->id);
+                $service = app(FiscalDocumentIntentService::class);
+                $actor = User::findOrFail($attempt['actor_id']);
+                $this->assertSame(FiscalDocumentIntent::UNKNOWN, $service->retryProvisionalCertification(
+                    $current, $actor, $attempt['token'], $attempt['reason'],
+                )->status);
+                $this->assertSame(FiscalDocumentIntent::UNKNOWN, $service->certify($current)->status);
+                $this->assertSame(FiscalDocumentIntent::UNKNOWN, $service->reconcile($current)->status);
+                $this->assertSame(FiscalDocumentIntent::UNKNOWN, $service->cancelProvisionalCashSale(
+                    $current, $actor, 'Cierre concurrente de prueba', 'Evidencia sintética del portal', now(),
+                    app(\App\Services\Fiscal\ProvisionalCashSaleCancellation::class),
+                )->status);
+            });
+            $issued = $request->data()['Header']['IssuedDateTime'];
+            $xml = '<GTDocumento><DTE><DatosEmision><DatosGenerales Tipo="FACT" CodigoMoneda="GTQ" FechaHoraEmision="'.$issued.'"/>'
+                .'<Emisor NITEmisor="5888492"/><Receptor IDReceptor="CF"/><Totales><GranTotal>100.00</GranTotal></Totales>'
+                .'</DatosEmision><Certificacion><NumeroAutorizacion Serie="A" Numero="42">'.$uuid.'</NumeroAutorizacion>'
+                .'</Certificacion></DTE></GTDocumento>';
+
+            return Http::response(['Codigo' => 1, 'GUID' => $uuid, 'Serie' => 'A', 'Numero' => '42', 'ResponseDATA1' => base64_encode($xml)]);
+        });
+        $this->mockRetryLookup($intent, $this->negativeLookup());
+        $url = route('super-admin.fel-incidents.intents.retry-certification', $intent);
+        $this->actingAs($intent->createdBy)->post($url, $data)->assertForbidden();
+        $this->actingAs($admin)->post($url, array_replace($data, ['confirm_send' => false]))->assertSessionHasErrors('confirm_send');
+        $this->post($url, array_replace($data, ['reason' => '']))->assertSessionHasErrors('reason');
+        $this->post($url, $data)->assertSessionHas('success');
+        $this->post($url, $data)->assertSessionHas('success');
+        $current = $intent->fresh();
+        $this->assertSame(FiscalDocumentIntent::FINALIZED, $current->status);
+        $this->assertSame($intent->finalized_sale_id, $current->finalized_sale_id);
+        $this->assertSame($intent->certification_dispatch, $current->certification_dispatch);
+        $this->assertSame($intent->certification_dispatch_response, $current->certification_dispatch_response);
+        $this->assertSame($intent->fiscal_payload, $current->fiscal_payload);
+        $this->assertSame($uuid, $current->finalizedSale->fel_uuid);
+        $this->assertSame('certified', $current->last_reconciliation_result['manual_retries'][0]['status']);
+        $this->assertSame($admin->id, $current->last_reconciliation_result['manual_retries'][0]['actor_id']);
+        $this->assertSame($data['reason'], $current->last_reconciliation_result['manual_retries'][0]['reason']);
+        $this->assertCount(1, $current->last_reconciliation_result['manual_retries']);
+        $this->assertDatabaseCount('electronic_documents', 1);
+        $this->assertProvisionalRetryCommerce($intent);
+    }
+
+    #[DataProvider('provisionalRetryOutcomes')]
+    public function test_manual_provisional_retry_never_sends_twice_or_infers_certification(string $scenario): void
+    {
+        [$intent, $admin, $data] = $this->provisionalRetryFixture(fn () => match ($scenario) {
+            'duplicate' => Http::response(['message' => 'Referencia interna duplicada'], 400),
+            'timeout' => throw new ConnectionException('timeout'),
+            'rejected' => Http::response(['code' => 400, 'message' => 'El contenido del mensaje en formato JSON no coincide con el esquema NUC'], 400),
+            'unknown' => Http::response(['message' => 'Respuesta no concluyente'], 200),
+            default => $this->fail('El escenario no permite un segundo POST.'),
+        });
+        $candidate = DigifactRecoveryEvidence::candidate($intent->fiscal_payload, $intent->internal_reference, [
+            'GUID' => DigifactRecoveryEvidence::UUID, 'Serie' => 'A', 'Numero' => '42',
+        ]);
+        $this->mockRetryLookup($intent, ...match ($scenario) {
+            'existing' => [$candidate],
+            'duplicate' => [$this->negativeLookup(), $candidate],
+            'conflict' => [array_replace($candidate, ['receiverTaxID' => '1234567'])],
+            'ambiguous', 'unavailable' => [['found' => false, 'outcome' => $scenario]],
+            default => [$this->negativeLookup()],
+        });
+        $url = route('super-admin.fel-incidents.intents.retry-certification', $intent);
+        $response = $this->actingAs($admin)->post($url, $data);
+        $current = $intent->fresh();
+        $this->assertProvisionalRetryCommerce($intent);
+        if (in_array($scenario, ['duplicate', 'existing'], true)) {
+            $response->assertSessionHas('success');
+            $this->assertSame(FiscalDocumentIntent::FINALIZED, $current->status);
+            $this->assertSame(DigifactRecoveryEvidence::UUID, $current->finalizedSale->fel_uuid);
+            $this->assertDatabaseCount('electronic_documents', 1);
+        } else {
+            $response->assertSessionHas('warning');
+            $this->assertSame(FiscalDocumentIntent::UNKNOWN, $current->status);
+            $this->assertDatabaseCount('electronic_documents', 0);
+        }
+        $attempts = $current->last_reconciliation_result['manual_retries'] ?? [];
+        $this->assertCount(in_array($scenario, ['existing', 'conflict', 'ambiguous', 'unavailable'], true) ? 0 : 1, $attempts);
+        if ($attempts && $current->status === FiscalDocumentIntent::UNKNOWN) {
+            $this->assertSame($scenario === 'rejected' ? 'rejected' : 'unknown', $attempts[0]['status']);
+            $this->post($url, $data)->assertSessionHasErrors('retry');
+            $this->assertCount(1, $intent->fresh()->last_reconciliation_result['manual_retries']);
+        }
+    }
+
+    public static function provisionalRetryOutcomes(): array
+    {
+        return array_map(fn ($scenario) => [$scenario], ['existing', 'duplicate', 'conflict', 'ambiguous', 'unavailable', 'timeout', 'rejected', 'unknown']);
+    }
+
+    public function test_manual_provisional_retry_checks_the_fiscal_window_again_after_lookup(): void
+    {
+        [$intent, $admin, $data] = $this->provisionalRetryFixture(fn () => $this->fail('No debe reenviar.'));
+        $issued = DigifactReconciliationService::fiscalTimestamp($intent->fiscal_payload['Header']['IssuedDateTime']);
+        $guard = app(ProvisionalCertificationRetry::class);
+        $this->travelTo($issued->copy()->addHours(120)->subSecond());
+        $this->assertNotNull($guard->options($intent)['token']);
+        $lookup = Mockery::mock(DigifactReconciliationService::class);
+        $lookup->shouldReceive('findByInternalReference')->once()->andReturnUsing(function () use ($issued) {
+            $this->travelTo($issued->copy()->addHours(120));
+
+            return $this->negativeLookup();
+        });
+        $this->app->instance(DigifactReconciliationService::class, $lookup);
+        $this->actingAs($admin)->post(route('super-admin.fel-incidents.intents.retry-certification', $intent), $data)
+            ->assertSessionHasErrors('retry');
+        $this->assertNull($guard->options($intent->fresh())['token']);
+        $this->assertSame(FiscalDocumentIntent::UNKNOWN, $intent->fresh()->status);
+        $this->assertProvisionalRetryCommerce($intent);
+        $this->mockRetryLookup($intent, DigifactRecoveryEvidence::candidate($intent->fiscal_payload, $intent->internal_reference, [
+            'GUID' => DigifactRecoveryEvidence::UUID, 'Serie' => 'A', 'Numero' => '42',
+        ]));
+        $this->post(route('super-admin.fel-incidents.intents.reconcile', $intent))->assertSessionHas('success');
+        $this->assertSame(FiscalDocumentIntent::FINALIZED, $intent->fresh()->status);
+        $this->assertProvisionalRetryCommerce($intent);
+        $this->travelBack();
+    }
+
+    public function test_manual_provisional_retry_rechecks_expiry_immediately_before_the_post(): void
+    {
+        [$intent, $admin, $data] = $this->provisionalRetryFixture(fn () => $this->fail('No debe reenviar.'));
+        $issued = DigifactReconciliationService::fiscalTimestamp($intent->fiscal_payload['Header']['IssuedDateTime']);
+        $this->travelTo($issued->copy()->addHours(120)->subSecond());
+        $this->mockRetryLookup($intent, $this->negativeLookup());
+        $invoice = Mockery::mock(DigifactInvoiceService::class)->makePartial();
+        $invoice->shouldReceive('certifyIntent')->once()->andReturnUsing(function ($current, $traceId, $beforeSend) use ($issued) {
+            $this->travelTo($issued->copy()->addHours(120));
+            $beforeSend();
+            $this->fail('El plazo venció antes del envío.');
+        });
+        $this->app->instance(DigifactInvoiceService::class, $invoice);
+        $this->actingAs($admin)->post(route('super-admin.fel-incidents.intents.retry-certification', $intent), $data)
+            ->assertSessionHas('warning');
+        $this->assertSame('not_sent', $intent->fresh()->last_reconciliation_result['manual_retries'][0]['status']);
+        $this->assertProvisionalRetryCommerce($intent);
+        $this->travelBack();
+    }
+
+    public function test_manual_provisional_retry_blocks_invalid_dates_payload_scope_and_closed_sales(): void
+    {
+        [$intent, $admin, $data] = $this->provisionalRetryFixture(fn () => $this->fail('No debe reenviar.'));
+        $guard = app(ProvisionalCertificationRetry::class);
+        $copy = clone $intent;
+        $payload = $copy->fiscal_payload;
+        $payload['Header']['IssuedDateTime'] = '2026-10-30T15:33:25';
+        $copy->fiscal_payload = $payload;
+        $this->travelTo(\Illuminate\Support\Carbon::parse('2026-11-04T21:33:24Z'));
+        $guard->assertWindow($copy);
+        $this->travelTo(\Illuminate\Support\Carbon::parse('2026-11-04T21:33:25Z'));
+        $this->assertNull($guard->options($copy)['token']);
+        $this->travelBack();
+        foreach (['', '2026-02-31T12:00:00', now()->addDay()->toIso8601String()] as $date) {
+            $copy = clone $intent;
+            $payload = $copy->fiscal_payload;
+            $payload['Header']['IssuedDateTime'] = $date;
+            $copy->fiscal_payload = $payload;
+            $this->assertNull($guard->options($copy)['token']);
+        }
+        foreach (['Items', 'Buyer.TaxID', 'AdditionalDocumentInfo.AdditionalInfo.0.Code',
+            'AdditionalDocumentInfo.AdditionalInfo.0.AditionalInfo.0.Value', 'AdditionalDocumentInfo.AdditionalInfo.0.AditionalInfo.1.Value'] as $path) {
+            $copy = clone $intent;
+            $payload = $copy->fiscal_payload;
+            data_set($payload, $path, null);
+            $copy->fiscal_payload = $payload;
+            $this->assertNull($guard->options($copy)['token']);
+            $copy->certification_dispatch = array_replace($copy->certification_dispatch, ['payload_sha256' => hash('sha256', json_encode($payload))]);
+            $this->assertNull($guard->options($copy)['token']);
+        }
+        foreach (['provider' => 'other', 'environment' => 'production', 'issuer_tax_id' => '1234567'] as $key => $value) {
+            $settings = $intent->business->tenantFelSetting;
+            $previous = $settings->{$key};
+            $settings->update([$key => $value]);
+            $this->assertNull($guard->options($intent->fresh())['token']);
+            $settings->update([$key => $previous]);
+        }
+        [$foreign, , , $branch] = $this->context();
+        foreach (['business_id' => $foreign->id, 'branch_id' => $branch->id] as $key => $value) {
+            $copy = clone $intent;
+            $copy->{$key} = $value;
+            $this->assertNull($guard->options($copy)['token']);
+        }
+        $intent->update(['status' => FiscalDocumentIntent::CANCELLED_NO_DTE]);
+        $this->actingAs($admin)->post(route('super-admin.fel-incidents.intents.retry-certification', $intent), $data)
+            ->assertSessionHasErrors('retry');
+        $this->assertSame(FiscalDocumentIntent::CANCELLED_NO_DTE, $intent->fresh()->status);
+        $this->assertProvisionalRetryCommerce($intent);
+    }
+
+    private function provisionalRetryFixture(\Closure $retryResponse): array
+    {
+        [$business, $user, $product] = $this->context();
+        $posts = 0;
+        Http::fake(['*v2/transform/nuc_json*' => function ($request) use (&$posts, $retryResponse) {
+            if (++$posts === 1) {
+                throw new ConnectionException('Simulated original timeout.');
+            }
+            $this->assertSame(2, $posts);
+
+            return $retryResponse($request);
+        }]);
+        $this->actingAs($user)->from(route('sales.create'))
+            ->post(route('sales.store'), $this->invoicePayload($product, 'manual-retry-'.uniqid()))->assertSessionHas('warning');
+        $intent = FiscalDocumentIntent::where('business_id', $business->id)->sole();
+        $this->post(route('fiscal-intents.provisional-receipt.accept', $intent))->assertSessionHasNoErrors();
+        $intent->refresh();
+        $admin = User::factory()->create(['is_super_admin' => true, 'is_active' => true, 'role' => 'super_admin']);
+        $options = app(ProvisionalCertificationRetry::class)->options($intent);
+        $this->assertNotNull($options['token'], $options['reason'] ?? '');
+
+        return [$intent, $admin, ['token' => $options['token'], 'reason' => 'Revisión manual de la venta provisional', 'confirm_send' => true]];
+    }
+
+    private function negativeLookup(): array
+    {
+        return ['found' => false, 'outcome' => DigifactReconciliationService::CONFIRMED_ABSENCE,
+            'raw' => ['REQUEST_DATA' => [['Respuesta' => 1, 'Codigo' => 1]], 'RESPONSE' => []]];
+    }
+
+    private function mockRetryLookup(FiscalDocumentIntent $intent, array ...$outcomes): void
+    {
+        $lookup = Mockery::mock(DigifactReconciliationService::class);
+        $lookup->shouldReceive('findByInternalReference')->times(count($outcomes))
+            ->withArgs(fn (Business $scope, string $reference, string $date) => $scope->id === $intent->business_id
+                && $reference === $intent->internal_reference && $date === $intent->fiscal_payload['Header']['IssuedDateTime'])
+            ->andReturn(...$outcomes);
+        $this->app->instance(DigifactReconciliationService::class, $lookup);
+    }
+
+    private function assertProvisionalRetryCommerce(FiscalDocumentIntent $intent): void
+    {
+        $this->assertDatabaseCount('sales', 1);
+        $this->assertDatabaseCount('sale_payments', 1);
+        $this->assertDatabaseCount('stock_movements', 1);
+        $this->assertDatabaseCount('cash_movements', 1);
+        $this->assertDatabaseCount('customer_account_movements', 0);
+        $this->assertSame($intent->finalized_sale_id, $intent->fresh()->finalized_sale_id);
+        $this->assertSame($intent->finalizedSale->business_number, $intent->fresh()->finalizedSale->business_number);
     }
 
     public function test_replayed_unconfirmed_pos_invoice_never_resends_fel_to_provider(): void

@@ -15,6 +15,7 @@ use App\Services\Fel\FelCancellationRequestService;
 use App\Services\Fel\FelException;
 use App\Services\Fiscal\FiscalDocumentIntentService;
 use App\Services\Fiscal\ProvisionalCashSaleCancellation;
+use App\Services\Fiscal\ProvisionalCertificationRetry;
 use App\Services\Fel\Providers\Digifact\DigifactReconciliationService;
 use App\Services\Fel\Providers\Digifact\DigifactInvoiceService;
 use App\Support\AccountsReceivable;
@@ -28,7 +29,7 @@ use Inertia\Response;
 
 class FelIncidentController extends Controller
 {
-    public function index(Request $request, FelCancellationRequestService $service): Response
+    public function index(Request $request, FelCancellationRequestService $service, ProvisionalCertificationRetry $retry): Response
     {
         $incidents = FelIncident::query()
             ->with(['business:id,name', 'sale:id,business_id'])
@@ -51,8 +52,8 @@ class FelIncidentController extends Controller
             ]);
 
         $intents = FiscalDocumentIntent::query()
-            ->with(['business:id,name,currency,is_active', 'branch:id,business_id,name',
-                'finalizedSale:id,business_id,branch_id,total,status,payment_method,is_credit_sale,document_type,certification_status,fel_uuid,electronic_document_id',
+            ->with(['business:id,name,country,currency,is_active', 'business.tenantFelSetting', 'branch:id,business_id,name,is_active',
+                'finalizedSale:id,business_id,branch_id,total,status,payment_method,is_credit_sale,document_type,certification_status,fel_uuid,electronic_document_id,customer_doc_number,fel_internal_reference,fel_certified_at,fel_series,fel_number,fel_raw_response,cancelled_at',
                 'provisionalAcceptedBy:id,name'])
             ->whereIn('status', [
                 FiscalDocumentIntent::PENDING,
@@ -86,6 +87,7 @@ class FelIncidentController extends Controller
                 'can_reconcile' => in_array($intent->status, [FiscalDocumentIntent::UNKNOWN, FiscalDocumentIntent::RETRYABLE], true)
                     || ($intent->status === FiscalDocumentIntent::PENDING && ! $intent->certification_send_ready),
                 'can_review_closed' => $intent->status === FiscalDocumentIntent::CANCELLED_NO_DTE,
+                'certification_retry' => $retry->options($intent),
                 'provisional_cash_total' => $intent->status === FiscalDocumentIntent::UNKNOWN
                     && $intent->operation_type === 'sale' && $intent->provisional_accepted_at
                     && $intent->finalizedSale?->status === 'completed' && $intent->finalizedSale->payment_method === 'cash'
@@ -438,6 +440,36 @@ class FelIncidentController extends Controller
         return $intent->status === FiscalDocumentIntent::CANCELLED_NO_DTE
             ? back()->with('success', 'Se registró la anulación comercial. La revisión fiscal sigue abierta.')
             : back()->with('warning', 'La intención está siendo procesada. Consulta su estado antes de reintentar.');
+    }
+
+    public function retryProvisionalCertification(Request $request, FiscalDocumentIntent $intent, FiscalDocumentIntentService $service): RedirectResponse
+    {
+        abort_unless($request->user()->is_super_admin && $request->user()->is_active, 403);
+        $data = $request->validate([
+            'token' => ['required', 'string', 'size:64'],
+            'reason' => ['required', 'string', 'min:10', 'max:500'],
+            'confirm_send' => ['accepted'],
+        ]);
+        try {
+            $intent = $service->retryProvisionalCertification($intent, $request->user(), $data['token'], $data['reason']);
+        } catch (FelException $exception) {
+            return back()->withErrors(['retry' => $exception->getMessage()]);
+        }
+
+        if ($intent->status === FiscalDocumentIntent::FINALIZED) {
+            return back()->with('success', 'Factura certificada y vinculada a la venta #'.$intent->finalized_sale_id.'.');
+        }
+        if ($intent->status === FiscalDocumentIntent::CERTIFIED) {
+            return back()->with('warning', 'DTE confirmado. Reintenta únicamente la finalización local.');
+        }
+        $message = match (data_get($intent->last_reconciliation_result, 'outcome')) {
+            'manual_retry_rejected' => 'Digifact rechazó el envío. Revisa el motivo registrado.',
+            'manual_retry_unknown', 'manual_retry_conflict' => 'El resultado requiere revisión. Consulta el DTE original.',
+            'manual_retry_not_sent' => 'El envío se detuvo antes del POST. Revisa el motivo registrado.',
+            default => 'Revisa el estado de la intención. La consulta no confirmó una factura recuperable o existe otro proceso en curso.',
+        };
+
+        return back()->with('warning', $message);
     }
 
     public function retryIntent(FiscalDocumentIntent $intent, FiscalDocumentIntentService $service): RedirectResponse

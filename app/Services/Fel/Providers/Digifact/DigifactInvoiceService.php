@@ -301,7 +301,7 @@ class DigifactInvoiceService
      *
      * @return array{request_payload: array, response_payload: array, identifiers: array, issued_at: ?Carbon}
      */
-    public function certifyIntent(FiscalDocumentIntent $intent, ?string $traceId = null): array
+    public function certifyIntent(FiscalDocumentIntent $intent, ?string $traceId = null, ?\Closure $beforeSend = null): array
     {
         $business = $intent->business()->firstOrFail();
         $settings = $this->settings($business);
@@ -326,7 +326,7 @@ class DigifactInvoiceService
         $issuedAt = $this->parseIssuedAt((string) ($payload['Header']['IssuedDateTime'] ?? now('America/Guatemala')->format('Y-m-d\\TH:i:sP')));
         $client = DigifactClient::forBusiness($business, $settings);
         try {
-            $response = $client->certify($payload, 'XML');
+            $response = $client->certify($payload, 'XML', $beforeSend);
         } catch (\Throwable $exception) {
             $this->recordIntentProviderTimings($intent, $settings, $traceId, $client->timingSummary());
 
@@ -760,7 +760,7 @@ class DigifactInvoiceService
         ]);
     }
 
-    private function validateInvoicePayload(array $payload, ?TenantFelSetting $settings = null): void
+    public function validateInvoicePayload(array $payload, ?TenantFelSetting $settings = null): void
     {
         foreach (['Version', 'CountryCode', 'Header', 'Seller', 'Buyer', 'Items', 'Totals', 'AdditionalDocumentInfo'] as $key) {
             if (! array_key_exists($key, $payload)) {

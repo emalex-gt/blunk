@@ -386,7 +386,163 @@ class FiscalDocumentIntentService
         });
     }
 
-    private function reconcileLocked(FiscalDocumentIntent $intent, bool $dailyFallback, ?array $administrativeReview): FiscalDocumentIntent
+    public function retryProvisionalCertification(FiscalDocumentIntent $intent, User $actor, string $token, string $reason): FiscalDocumentIntent
+    {
+        abort_unless($actor->is_super_admin && $actor->is_active, 403);
+        $reason = trim($reason);
+        if (mb_strlen($reason) < 10 || mb_strlen($reason) > 500) {
+            throw ValidationException::withMessages(['reason' => 'Indica el motivo del reintento.']);
+        }
+
+        return $this->withProviderLock($intent, function () use ($intent, $actor, $token, $reason) {
+            $guard = new ProvisionalCertificationRetry($this->invoiceService);
+            $intent->refresh();
+            if ($intent->status === FiscalDocumentIntent::FINALIZED) {
+                return $intent;
+            }
+            if (! hash_equals($guard->token($intent), $token)) {
+                throw new FelException('La solicitud ya fue procesada. Actualiza la intención antes de continuar.');
+            }
+            $guard->assertEligible($intent);
+
+            return $this->reconcileLocked($intent, false, null, function (FiscalDocumentIntent $current) use ($guard, $actor, $token, $reason) {
+                $reserved = DB::transaction(function () use ($current, $guard, $actor, $token, $reason) {
+                    $locked = FiscalDocumentIntent::query()->lockForUpdate()->findOrFail($current->id);
+                    $locked->setRelation('finalizedSale', $locked->finalizedSale()->lockForUpdate()->first());
+                    abort_unless(User::query()->whereKey($actor->id)->where('is_active', true)->where('is_super_admin', true)->exists(), 403);
+                    $guard->assertEligible($locked);
+                    $history = $locked->last_reconciliation_result;
+                    if (! hash_equals($guard->token($locked), $token)
+                        || data_get($history, 'response.outcome') !== DigifactReconciliationService::CONFIRMED_ABSENCE) {
+                        throw new FelException('La evidencia o la solicitud cambió. Vuelve a consultar la intención.');
+                    }
+                    // The dispatch trigger freezes the original payload. Reference it by digest without copying it.
+                    $history['manual_retries'][] = [
+                        'token' => $token, 'actor_id' => $actor->id, 'reason' => $reason,
+                        'started_at' => now()->toIso8601String(), 'status' => 'dispatched',
+                        'reference' => $locked->certification_dispatch['reference'],
+                        'issued_date' => $locked->certification_dispatch['issued_date'],
+                        'payload_sha256' => $locked->certification_dispatch['payload_sha256'],
+                        'lookup' => $history['response'],
+                    ];
+                    $locked->update(['last_reconciliation_result' => $history, 'next_reconciliation_at' => now()->addMinutes(5)]);
+
+                    return $locked;
+                });
+
+                return $this->sendProvisionalRetry($reserved, $guard);
+            });
+        });
+    }
+
+    private function sendProvisionalRetry(FiscalDocumentIntent $intent, ProvisionalCertificationRetry $guard): FiscalDocumentIntent
+    {
+        $sendStarted = false;
+        try {
+            $result = $this->invoiceService->certifyIntent($intent, beforeSend: function () use ($intent, $guard, &$sendStarted) {
+                $guard->assertEligible($intent->refresh());
+                $guard->assertWindow($intent);
+                $sendStarted = true;
+            });
+        } catch (\Throwable $exception) {
+            $message = $exception instanceof FelException ? $exception->getMessage() : 'No se confirmó el resultado de la certificación.';
+            $response = $exception instanceof FelException ? $exception->responsePayload() : null;
+            $status = ! $sendStarted ? 'not_sent' : ($exception instanceof FelProviderRejectedException ? 'rejected' : 'unknown');
+            $intent = $this->recordProvisionalRetry($intent, $status, $response, $message);
+            if ($status === 'unknown' && preg_match('/\b(?:duplicad[ao]|duplicate|ya existe|ya fue certificad[ao])\b/iu', $message)) {
+                // A duplicate notice only motivates another lookup. It never proves authorization.
+                $uuid = $response ? ($this->invoiceService->extractCertificationIdentifiers($response)['uuid'] ?? null) : null;
+                return $this->reconcileLocked($intent, false, is_string($uuid) && Str::isUuid($uuid)
+                    ? ['uuid' => $uuid, 'reason' => 'Verificación de la respuesta del reintento',
+                        'actor_id' => last($intent->last_reconciliation_result['manual_retries'])['actor_id']]
+                    : null);
+            }
+
+            return $intent;
+        }
+
+        $ids = $result['identifiers'] ?? [];
+        $uuid = $ids['uuid'] ?? null;
+        $context = $this->certifiedIdentityContext($intent, $ids);
+        $identity = $context['snapshot'];
+        $response = $result['response_payload'] ?? [];
+        if (! is_string($uuid) || ! Str::isUuid($uuid) || ! $this->verifiedRetryXml($identity, $ids)) {
+            $conflict = ($identity['xml_status'] ?? null) === 'conflict'
+                || (($identity['xml_status'] ?? null) === 'matched' && ! $this->retryIdentifiersMatch($identity, $ids));
+            $intent = $this->recordProvisionalRetry($intent, $conflict ? 'conflict' : 'unknown', $response,
+                'La respuesta requiere verificar la autorización original.', $ids['xml_base64'] ?? null);
+            if (! $conflict && is_string($uuid) && Str::isUuid($uuid)) {
+                return $this->reconcileLocked($intent, false, ['uuid' => $uuid, 'reason' => 'Verificación de la respuesta del reintento',
+                    'actor_id' => last($intent->last_reconciliation_result['manual_retries'])['actor_id']]);
+            }
+
+            return $intent;
+        }
+
+        $context['certified_xml_base64'] = $ids['xml_base64'];
+        $history = $this->retryResult($intent, 'certified', $response, null);
+        $intent = $this->persistCertification($intent, [
+            'status' => FiscalDocumentIntent::CERTIFIED,
+            'provider_response' => $response, 'fiscal_identity_context' => $context,
+            'certified_at' => $ids['certification_date'] ?? null,
+            'last_reconciliation_at' => now(), 'last_reconciliation_error' => null,
+            'last_reconciliation_result' => $history,
+        ], $uuid);
+
+        return $this->finalizeSafely($intent);
+    }
+
+    private function verifiedRetryXml(array $identity, array $ids): bool
+    {
+        if (($identity['xml_status'] ?? null) !== 'matched' || ! FelPrintIdentity::usable($identity)) {
+            return false;
+        }
+        foreach (['nit', 'receiver', 'document_type', 'currency', 'issued_at', 'total'] as $field) {
+            if (($identity['sources'][$field] ?? null) !== 'certified_xml' || blank($identity[$field] ?? null)) {
+                return false;
+            }
+        }
+        return $this->retryIdentifiersMatch($identity, $ids);
+    }
+
+    private function retryIdentifiersMatch(array $identity, array $ids): bool
+    {
+        foreach (['series', 'number'] as $field) {
+            if (filled($ids[$field] ?? null) && (string) $ids[$field] !== (string) ($identity[$field] ?? '')) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private function retryResult(FiscalDocumentIntent $intent, string $status, ?array $response, ?string $message): array
+    {
+        $history = $intent->last_reconciliation_result;
+        $index = array_key_last($history['manual_retries']);
+        $history['manual_retries'][$index] = array_replace($history['manual_retries'][$index], [
+            'status' => $status, 'finished_at' => now()->toIso8601String(), 'response' => $response, 'error' => $message,
+        ]);
+        $history['outcome'] = 'manual_retry_'.$status;
+
+        return $history;
+    }
+
+    private function recordProvisionalRetry(FiscalDocumentIntent $intent, string $status, ?array $response, string $message, ?string $xml = null): FiscalDocumentIntent
+    {
+        return DB::transaction(function () use ($intent, $status, $response, $message, $xml) {
+            $locked = FiscalDocumentIntent::query()->lockForUpdate()->findOrFail($intent->id);
+            $history = $this->retryResult($locked, $status, $response, $message);
+            if ($xml !== null) {
+                $history['manual_retries'][array_key_last($history['manual_retries'])]['xml_base64'] = $xml;
+            }
+            $locked->update(['last_reconciliation_result' => $history, 'last_reconciliation_error' => $message]);
+
+            return $locked;
+        });
+    }
+
+    private function reconcileLocked(FiscalDocumentIntent $intent, bool $dailyFallback, ?array $administrativeReview, ?\Closure $onConfirmedAbsence = null): FiscalDocumentIntent
     {
         $closed = $intent->status === FiscalDocumentIntent::CANCELLED_NO_DTE;
         if ($closed && $administrativeReview === null) {
@@ -492,7 +648,10 @@ class FiscalDocumentIntentService
         }
 
         if ($outcome === DigifactReconciliationService::CONFIRMED_ABSENCE) {
-            return $this->recordValidNegative($intent, $result);
+            $intent = $this->recordValidNegative($intent, $result);
+
+            return $onConfirmedAbsence && $intent->status === FiscalDocumentIntent::UNKNOWN
+                ? $onConfirmedAbsence($intent) : $intent;
         }
 
         return $this->markUnknown(
@@ -1863,6 +2022,18 @@ class FiscalDocumentIntentService
 
     public function hasVerifiedRecovery(FiscalDocumentIntent $intent): bool
     {
+        if (data_get($intent->last_reconciliation_result, 'outcome') === 'manual_retry_certified') {
+            $context = $intent->fiscal_identity_context ?? [];
+            $xml = $context['certified_xml_base64'] ?? null;
+            $document = $intent->finalizedSale?->electronicDocument;
+            if (! is_string($xml) || $document?->xml_base64 !== $xml) {
+                return false;
+            }
+            $identity = FelPrintIdentity::capture($intent->fiscal_payload ?? [], $context, (string) $document->uuid, $xml);
+
+            return ($identity['xml_sha256'] ?? null) === data_get($context, 'snapshot.xml_sha256')
+                && $this->verifiedRetryXml($identity, ['series' => $document->series, 'number' => $document->number]);
+        }
         $evidence = data_get($intent->last_reconciliation_result, 'response');
         $reference = $intent->certification_dispatch['reference'] ?? $this->providerInternalReference($intent);
 

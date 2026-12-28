@@ -123,6 +123,7 @@ Route::middleware(['auth', 'super.admin'])
         Route::get('/fel-incidents/intents/{intent}/recovered-invoice', [SaleController::class, 'recoveredProvisionalInvoice'])->name('fel-incidents.intents.recovered-invoice');
         Route::post('/fel-incidents/intents/{intent}/cancel-provisional-cash', [SuperAdminFelIncidentController::class, 'cancelProvisionalCashSale'])->name('fel-incidents.intents.cancel-provisional-cash');
         Route::post('/fel-incidents/intents/{intent}/retry', [SuperAdminFelIncidentController::class, 'retryIntent'])->name('fel-incidents.intents.retry');
+        Route::post('/fel-incidents/intents/{intent}/retry-certification', [SuperAdminFelIncidentController::class, 'retryProvisionalCertification'])->name('fel-incidents.intents.retry-certification');
         Route::post('/fel-incidents/intents/{intent}/finalize', [SuperAdminFelIncidentController::class, 'finalizeIntent'])->name('fel-incidents.intents.finalize');
         Route::post('/fel-incidents/reconciliations/{reconciliation}/check', [SuperAdminFelIncidentController::class, 'reconcileLegacy'])->name('fel-incidents.reconciliations.check');
         Route::post('/fel-incidents/{incident}/review', [SuperAdminFelIncidentController::class, 'review'])->name('fel-incidents.review');
