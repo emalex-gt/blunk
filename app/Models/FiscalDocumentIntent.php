@@ -59,6 +59,25 @@ class FiscalDocumentIntent extends Model
         return in_array($this->status, [self::PENDING, self::UNKNOWN, self::CERTIFIED, self::RETRYABLE], true);
     }
 
+    public function hasRecoveredProvisionalInvoice(): bool
+    {
+        if ($this->status !== self::FINALIZED || ! $this->finalized_at || ! $this->provisional_accepted_at
+            || ! $this->provisional_accepted_by || $this->operation_type !== 'sale' || $this->document_type !== 'invoice'
+            || $this->country !== 'GT' || $this->provider !== 'digifact' || ! $this->branch_id
+            || data_get($this->last_reconciliation_result, 'outcome') !== 'found') {
+            return false;
+        }
+
+        $sale = $this->finalizedSale;
+        $uuid = data_get($this->last_reconciliation_result, 'response.authNumber');
+
+        return $sale && (int) $sale->business_id === (int) $this->business_id
+            && (int) $sale->branch_id === (int) $this->branch_id && $sale->document_type === 'invoice'
+            && $sale->status === 'completed' && $sale->certification_status === 'certified'
+            && $sale->electronic_document_id && is_string($uuid) && filled($uuid)
+            && strcasecmp($uuid, (string) $sale->fel_uuid) === 0;
+    }
+
     public function certificationResponseForFinalization(): array
     {
         if (data_get($this->last_reconciliation_result, 'outcome') === 'found') {

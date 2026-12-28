@@ -2357,14 +2357,40 @@ class SaleController extends Controller
 
     public function felDocument(Request $request, Sale $sale)
     {
-        $documentStarted = microtime(true);
         $this->ensureSaleBelongsToCurrentBusiness($sale);
         $this->authorizeSaleBranch($request, $sale);
         $this->authorizeFelDocumentAccess($request, allowSignedUrl: true);
 
+        return $this->renderFelDocument($request, $sale);
+    }
+
+    public function recoveredProvisionalInvoice(Request $request, FiscalDocumentIntent $intent, FiscalDocumentIntentService $service)
+    {
+        abort_unless($request->user()?->is_super_admin && $request->user()->is_active, 403);
+        $this->authorizeFelDocumentAccess($request);
+        abort_unless($intent->hasRecoveredProvisionalInvoice(), 404);
+        abort_unless($intent->business?->is_active && module_enabled('fel_gt', (int) $intent->business_id), 403);
+
+        $sale = $intent->finalizedSale;
+        $document = $sale->electronicDocument;
+        abort_unless($service->hasVerifiedRecovery($intent), 409);
+        abort_unless((int) $intent->branch?->business_id === (int) $intent->business_id
+            && $document && (int) $document->business_id === (int) $intent->business_id
+            && (int) $document->sale_id === (int) $sale->id && $document->status === 'certified'
+            && $document->provider === $intent->provider && $document->environment === $intent->environment
+            && $document->internal_reference === $intent->internal_reference
+            && $sale->fel_internal_reference === $intent->internal_reference
+            && strcasecmp((string) $document->uuid, (string) $sale->fel_uuid) === 0, 404);
+
+        return $this->renderFelDocument($request, $sale);
+    }
+
+    private function renderFelDocument(Request $request, Sale $sale)
+    {
+        $documentStarted = microtime(true);
         abort_unless($this->hasCertifiedFelDocument($sale), 404);
 
-        $businessId = currentBusinessId();
+        $businessId = (int) $sale->business_id;
         $business = Business::query()
             ->with(['tenantSetting', 'tenantFelSetting'])
             ->findOrFail($businessId);

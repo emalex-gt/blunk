@@ -956,6 +956,10 @@ class DigifactCancellationContractTest extends TestCase
         $tenantUser = User::factory()->create(['business_id' => $document->business_id]);
         $url = route('super-admin.fel-incidents.cancellations.retry', $request);
         $data = ['retry_token' => $token, 'review_note' => self::REVIEW_NOTE];
+        $this->actingAs($admin)->get(route('super-admin.fel-incidents.index', ['cancellation' => $request->id]))
+            ->assertInertia(fn (AssertableInertia $page) => $page
+                ->where('cancellation.retry_token', $token)
+                ->where('cancellation.can_finalize', false));
         $this->actingAs($admin)->post($url, $data)->assertSessionHasErrors('confirm_send');
         $this->actingAs($tenantUser)->post($url, $data + ['confirm_send' => '1'])->assertForbidden();
         Http::assertSentCount(1);
@@ -973,6 +977,18 @@ class DigifactCancellationContractTest extends TestCase
         $this->assertSame(self::REVIEW_NOTE, $attempt->data['review_note']);
         $this->assertSame(0, $request->events()->where('kind', 'evidence_recorded')->count());
         $this->post($url, $data + ['confirm_send' => '1'])->assertSessionHasErrors();
+        Http::assertSentCount(2);
+        $this->assertSame('open', $request->incident()->sole()->status);
+        $finalize = route('super-admin.fel-incidents.cancellations.finalize', $request);
+        $this->post($finalize)->assertSessionHas('success');
+        $this->post($finalize)->assertSessionHas('success');
+        $this->assertSame('resolved', $request->incident()->sole()->status);
+        $this->assertSame('cancelled', $document->sale->fresh()->status);
+        $this->assertDatabaseCount('cash_register_closing_corrections', 1);
+        $this->assertDatabaseCount('sales', 1);
+        $this->assertDatabaseCount('cash_movements', 0);
+        $this->assertDatabaseCount('stock_movements', 0);
+        $this->assertDatabaseCount('customer_account_movements', 0);
         Http::assertSentCount(2);
     }
 
@@ -1359,6 +1375,54 @@ class DigifactCancellationContractTest extends TestCase
         [, $jsonDocument] = $this->certifiedDocument();
         Http::fake(['*CancelFelGT' => Http::response('{"Codigo":', 200, ['Content-Type' => 'application/json'])]);
         $this->assertCancellationIsUncertain($jsonDocument);
+    }
+
+    public function test_super_admin_conciliates_unknown_cancellation_with_evidence_and_closes_once_without_resending(): void
+    {
+        $this->withoutVite();
+        [, $document] = $this->certifiedDocument();
+        $calls = 0;
+        Http::fake(function () use (&$calls) {
+            $calls++;
+            throw new ConnectionException('cancellation timeout');
+        });
+        $request = $this->requestCancellation($document);
+        $this->assertSame(FelCancellationRequest::UNKNOWN, $request->status);
+        $admin = User::factory()->create(['is_super_admin' => true]);
+        $this->actingAs($admin);
+        $index = route('super-admin.fel-incidents.index', ['cancellation' => $request->id]);
+        $this->get($index)->assertInertia(fn (AssertableInertia $page) => $page
+            ->where('cancellation.retry_token', null)
+            ->where('cancellation.can_finalize', false));
+        $this->post(route('super-admin.fel-incidents.cancellations.retry', $request), [
+            'retry_token' => str_repeat('a', 64), 'review_note' => self::REVIEW_NOTE, 'confirm_send' => '1',
+        ])->assertSessionHasErrors('retry');
+        $this->post(route('super-admin.fel-incidents.cancellations.evidence', $request), $this->recoveryEvidence('cancelled') + [
+            'cancelled_at' => now('America/Guatemala')->subMinute()->format('Y-m-d\TH:i'),
+            'document' => $this->evidenceFile(),
+        ])->assertSessionHas('success');
+        $evidence = $request->events()->where('kind', 'evidence_recorded')->sole();
+        $this->post(route('super-admin.fel-incidents.cancellations.approve', $request), [
+            'evidence_id' => $evidence->id, 'reference' => $evidence->data['reference'],
+            'independently_verified' => '1', 'review_note' => self::REVIEW_NOTE,
+        ])->assertSessionHas('success');
+        $this->assertSame('completed', $document->sale->fresh()->status);
+        $this->get($index)->assertInertia(fn (AssertableInertia $page) => $page
+            ->where('cancellation.status', FelCancellationRequest::CONFIRMED)
+            ->where('cancellation.can_finalize', true)
+            ->where('cancellation.retry_token', null));
+        $finalize = route('super-admin.fel-incidents.cancellations.finalize', $request);
+        $this->post($finalize)->assertSessionHas('success');
+        $this->post($finalize)->assertSessionHas('success');
+        $this->assertSame(1, $calls);
+        $this->assertSame('resolved', $request->incident()->sole()->status);
+        $this->assertSame('cancelled', $document->sale->fresh()->status);
+        $this->assertSame($evidence->id, $document->fresh()->cancellation_reconciliation['evidence_event_id']);
+        $this->assertDatabaseCount('sales', 1);
+        $this->assertDatabaseCount('cash_register_closing_corrections', 1);
+        $this->assertDatabaseCount('cash_movements', 0);
+        $this->assertDatabaseCount('stock_movements', 0);
+        $this->assertDatabaseCount('customer_account_movements', 0);
     }
 
     public function test_unknown_cancellation_is_not_sent_again_automatically(): void

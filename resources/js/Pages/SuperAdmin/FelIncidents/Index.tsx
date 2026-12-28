@@ -136,6 +136,7 @@ function CancellationRecovery({ item }: { item: CancellationDetail }) {
         </form>}
         {canReview && item.impossibility_evidence_id && <p className="text-amber-800">Existe evidencia de imposibilidad fiscal. Solo una aclaración posterior de Digifact permite reconsiderar el envío.</p>}
         {feedback && <p role="status" className="rounded-lg bg-gray-50 p-2">{feedback}</p>}
+        {item.status === 'unknown' && <p className="text-amber-800">El resultado es incierto. Registra evidencia del intento original. Si la anulación está verificada, concilia sin reenviar.</p>}
         {item.retry_token && (
             <form onSubmit={(event) => submit(event, 'retry')} className="space-y-2 rounded-lg border p-3">
                 <h4 className="font-semibold">Reintentar anulación fiscal</h4>
@@ -210,6 +211,7 @@ type FiscalIntent = {
     id: number;
     business: { id: number; name: string } | null;
     sale_id: number | null;
+    recovered_invoice_url: string | null;
     branch_id: number | null;
     internal_reference: string;
     provider: string;
@@ -290,7 +292,11 @@ function reconciliationSummary(result: Record<string, unknown> | null): string {
     return outcome ? (summaries[outcome] ?? 'Resultado de conciliación registrado. Revisa el detalle técnico.') : 'Sin resultado de conciliación disponible.';
 }
 
-function ProvisionalCashCancellation({ intent, onClose }: { intent: FiscalIntent; onClose: () => void }) {
+function ProvisionalCashCancellation({ intent, onClose, onResult }: {
+    intent: FiscalIntent;
+    onClose: () => void;
+    onResult: (flash: unknown) => void;
+}) {
     const form = useForm({
         reason: '',
         portal_evidence: '',
@@ -307,7 +313,10 @@ function ProvisionalCashCancellation({ intent, onClose }: { intent: FiscalIntent
         }
         form.post(route('super-admin.fel-incidents.intents.cancel-provisional-cash', intent.id), {
             preserveScroll: true,
-            onSuccess: onClose,
+            onSuccess: (page) => {
+                onResult(page.props.flash);
+                onClose();
+            },
         });
     }
 
@@ -355,6 +364,14 @@ export default function Index({ incidents, intents, reconciliations, cancellatio
         router.post(route('super-admin.fel-incidents.resolve', id), {}, { preserveScroll: true });
     }
 
+    function showIntentResult(value: unknown) {
+        const flash = value as { success?: string | null; warning?: string | null } | undefined;
+        setActionFeedback({
+            tone: flash?.success && !flash.warning ? 'success' : 'warning',
+            message: flash?.warning ?? flash?.success ?? 'Revisa el estado fiscal actualizado antes de continuar.',
+        });
+    }
+
     function reconcileIntent(id: number, evidence?: { uuid: string; reason: string }) {
         if (activeIntentAction !== null) {
             return;
@@ -365,16 +382,8 @@ export default function Index({ incidents, intents, reconciliations, cancellatio
         router.post(route('super-admin.fel-incidents.intents.reconcile', id), { daily_fallback: true, ...evidence }, {
             preserveScroll: true,
             onSuccess: (page) => {
-                const flash = page.props.flash as {
-                    success?: string | null;
-                    warning?: string | null;
-                } | undefined;
-                const message = flash?.warning ?? flash?.success;
-
-                setActionFeedback({
-                    tone: flash?.warning ? 'warning' : 'success',
-                    message: message ?? 'La consulta de Digifact terminó. Revisa el estado fiscal actualizado.',
-                });
+                showIntentResult(page.props.flash);
+                setUuidReview(null);
             },
             onError: (errors) => {
                 setActionFeedback({
@@ -387,7 +396,18 @@ export default function Index({ incidents, intents, reconciliations, cancellatio
     }
 
     function finalizeIntent(id: number) {
-        router.post(route('super-admin.fel-incidents.intents.finalize', id), {}, { preserveScroll: true });
+        if (activeIntentAction !== null) return;
+        setActionFeedback(null);
+        setActiveIntentAction(id);
+        router.post(route('super-admin.fel-incidents.intents.finalize', id), {}, {
+            preserveScroll: true,
+            onSuccess: (page) => showIntentResult(page.props.flash),
+            onError: (errors) => setActionFeedback({
+                tone: 'error',
+                message: errors.finalization ?? 'No se pudo completar la finalización local. Revisa el estado de la intención.',
+            }),
+            onFinish: () => setActiveIntentAction(null),
+        });
     }
 
     function reconcileLegacy(id: number) {
@@ -401,7 +421,7 @@ export default function Index({ incidents, intents, reconciliations, cancellatio
                 <p className="mt-1 text-sm text-amber-800">Las intenciones pendientes, desconocidas y reintentables se administran únicamente desde Super Admin.</p>
             </div>
             {actionFeedback && (
-                <div className={`mb-6 rounded-xl border p-4 text-sm font-medium ${
+                <div role="status" className={`mb-6 rounded-xl border p-4 text-sm font-medium ${
                     actionFeedback.tone === 'success'
                         ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
                         : actionFeedback.tone === 'warning'
@@ -447,10 +467,11 @@ export default function Index({ incidents, intents, reconciliations, cancellatio
                                         <td className="px-3 py-3">
                                             {intent.certification_dispatched_at && <p className="mb-1 text-right text-xs text-gray-500">Intento registrado: {formatLocalDateTime(intent.certification_dispatched_at)}</p>}
                                             <div className="flex flex-wrap justify-end gap-2">
-                                                {intent.can_reconcile && <button type="button" onClick={() => reconcileIntent(intent.id)} disabled={activeIntentAction !== null} className="rounded-md border border-orange-200 px-3 py-1.5 text-xs font-semibold text-orange-700 hover:bg-orange-50 disabled:cursor-not-allowed disabled:opacity-60">{activeIntentAction === intent.id ? 'Consultando Digifact...' : 'Consultar Digifact ahora'}</button>}
+                                                {intent.recovered_invoice_url && <a href={intent.recovered_invoice_url} target="_blank" rel="noopener noreferrer" className="rounded-md border border-orange-200 px-3 py-1.5 text-xs font-semibold text-orange-700">Abrir factura recuperada</a>}
+                                                {intent.can_reconcile && <button type="button" onClick={() => reconcileIntent(intent.id)} disabled={activeIntentAction !== null} className="rounded-md border border-orange-200 px-3 py-1.5 text-xs font-semibold text-orange-700 hover:bg-orange-50 disabled:cursor-not-allowed disabled:opacity-60">{activeIntentAction === intent.id ? 'Consultando Digifact...' : 'Consultar y conciliar sin emitir'}</button>}
                                                 {(intent.can_reconcile || intent.can_review_closed) && <button type="button" onClick={() => setUuidReview({ id: intent.id, uuid: '', reason: '' })} disabled={activeIntentAction !== null} className="rounded-md border border-gray-200 px-3 py-1.5 text-xs font-semibold text-gray-700">Verificar por UUID</button>}
                                                 {intent.provisional_cash_total && <button type="button" onClick={() => setCashCancellation(intent)} disabled={activeIntentAction !== null} className="rounded-md border border-red-200 px-3 py-1.5 text-xs font-semibold text-red-700">Anular comercialmente</button>}
-                                                {intent.status === 'certified' && <button type="button" onClick={() => finalizeIntent(intent.id)} className="rounded-md border border-orange-200 px-3 py-1.5 text-xs font-semibold text-orange-700 hover:bg-orange-50">Reintentar finalización local</button>}
+                                                {intent.status === 'certified' && <button type="button" onClick={() => finalizeIntent(intent.id)} disabled={activeIntentAction !== null} className="rounded-md border border-orange-200 px-3 py-1.5 text-xs font-semibold text-orange-700 disabled:opacity-60">{activeIntentAction === intent.id ? 'Finalizando...' : 'Reintentar finalización local'}</button>}
                                             </div>
                                             {uuidReview?.id === intent.id && (
                                                 <form className="mt-2 grid gap-2 text-xs" onSubmit={(event) => {
@@ -553,7 +574,7 @@ export default function Index({ incidents, intents, reconciliations, cancellatio
                     </div>
                 )}
             </div>
-            {cashCancellation && <ProvisionalCashCancellation key={cashCancellation.id} intent={cashCancellation} onClose={() => setCashCancellation(null)} />}
+            {cashCancellation && <ProvisionalCashCancellation key={cashCancellation.id} intent={cashCancellation} onClose={() => setCashCancellation(null)} onResult={showIntentResult} />}
         </SuperAdminLayout>
     );
 }

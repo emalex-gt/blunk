@@ -51,7 +51,9 @@ class FelIncidentController extends Controller
             ]);
 
         $intents = FiscalDocumentIntent::query()
-            ->with(['business:id,name,currency', 'branch:id,name', 'finalizedSale:id,business_id,total,status,payment_method,is_credit_sale', 'provisionalAcceptedBy:id,name'])
+            ->with(['business:id,name,currency,is_active', 'branch:id,business_id,name',
+                'finalizedSale:id,business_id,branch_id,total,status,payment_method,is_credit_sale,document_type,certification_status,fel_uuid,electronic_document_id',
+                'provisionalAcceptedBy:id,name'])
             ->whereIn('status', [
                 FiscalDocumentIntent::PENDING,
                 FiscalDocumentIntent::UNKNOWN,
@@ -67,6 +69,10 @@ class FelIncidentController extends Controller
                 'id' => $intent->id,
                 'business' => $intent->business ? ['id' => $intent->business->id, 'name' => $intent->business->name] : null,
                 'sale_id' => $intent->finalized_sale_id,
+                'recovered_invoice_url' => $intent->hasRecoveredProvisionalInvoice() && $intent->business?->is_active
+                    && (int) $intent->branch?->business_id === (int) $intent->business_id
+                    && module_enabled('fel_gt', (int) $intent->business_id)
+                        ? route('super-admin.fel-incidents.intents.recovered-invoice', $intent) : null,
                 'branch_id' => $intent->branch_id,
                 'branch_name' => $intent->branch?->name,
                 'sale_status' => $intent->finalizedSale?->status,
@@ -208,7 +214,11 @@ class FelIncidentController extends Controller
         ]);
         $data['total'] = (string) $data['total'];
         unset($data['document']);
-        $service->recordEvidence($cancellation, $request->user(), $data, $request->file('document'));
+        try {
+            $service->recordEvidence($cancellation, $request->user(), $data, $request->file('document'));
+        } catch (FelException $exception) {
+            return back()->withErrors(['evidence' => $exception->getMessage()]);
+        }
 
         return back()->with('success', 'Evidencia registrada. Confirma la verificación documental antes de aplicar una decisión.');
     }
@@ -297,6 +307,9 @@ class FelIncidentController extends Controller
             }
             if ($exception instanceof FelException) {
                 return back()->withErrors(['finalization' => $exception->getMessage()]);
+            }
+            if ($exception instanceof \Illuminate\Database\QueryException) {
+                return back()->withErrors(['finalization' => 'La finalización local falló. Revisa el diagnóstico de la solicitud antes de reintentar.']);
             }
             throw $exception;
         }
@@ -387,7 +400,9 @@ class FelIncidentController extends Controller
         }
 
         if ($intent->status === FiscalDocumentIntent::FINALIZED) {
-            return back()->with('success', 'DTE encontrado y venta finalizada localmente una sola vez.');
+            return back()->with('success', $intent->hasRecoveredProvisionalInvoice()
+                ? 'DTE recuperado y vinculado a la venta provisional #'.$intent->finalized_sale_id.'.'
+                : 'DTE encontrado y venta finalizada localmente una sola vez.');
         }
 
         if ($intent->status === FiscalDocumentIntent::CERTIFIED) {

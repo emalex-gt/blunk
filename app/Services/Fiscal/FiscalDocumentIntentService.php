@@ -1861,6 +1861,16 @@ class FiscalDocumentIntentService
         }
     }
 
+    public function hasVerifiedRecovery(FiscalDocumentIntent $intent): bool
+    {
+        $evidence = data_get($intent->last_reconciliation_result, 'response');
+        $reference = $intent->certification_dispatch['reference'] ?? $this->providerInternalReference($intent);
+
+        return is_array($evidence) && DigifactReconciliationService::verifiesFrozenDocument(
+            $evidence, $intent->fiscal_payload ?? [], $reference,
+        );
+    }
+
     private function providerInternalReference(FiscalDocumentIntent $intent): string
     {
         $reference = data_get($intent->fiscal_payload, 'AdditionalDocumentInfo.AdditionalInfo.0.Code');
