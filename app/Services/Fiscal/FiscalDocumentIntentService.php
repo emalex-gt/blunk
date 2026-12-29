@@ -244,9 +244,9 @@ class FiscalDocumentIntentService
         });
     }
 
-    public function certify(FiscalDocumentIntent $intent, bool $allowCommercialFinalization = false, ?string $traceId = null): FiscalDocumentIntent
+    public function certify(FiscalDocumentIntent $intent, bool $allowCommercialFinalization = false, ?string $traceId = null, ?int $posDeadlineNs = null): FiscalDocumentIntent
     {
-        return $this->withProviderLock($intent, function () use ($intent, $allowCommercialFinalization, $traceId) {
+        return $this->withProviderLock($intent, function () use ($intent, $allowCommercialFinalization, $traceId, $posDeadlineNs) {
             $claimed = $this->claimForCertification($intent);
             if (! $claimed) {
                 return $intent->refresh();
@@ -266,7 +266,7 @@ class FiscalDocumentIntentService
             $certificationStarted = microtime(true);
             try {
                 $this->assertProviderIdentity($intent);
-                $certification = $this->invoiceService->certifyIntent($intent, $traceId);
+                $certification = $this->invoiceService->certifyIntent($intent, $traceId, posDeadlineNs: $posDeadlineNs);
             } catch (FelException $exception) {
                 return $this->recordCertificationFailure($intent, $exception);
             } catch (\Throwable $exception) {
@@ -860,13 +860,12 @@ class FiscalDocumentIntentService
             $this->lockInventoryConfiguration($businessId, (int) $intent->id);
 
             $intent = FiscalDocumentIntent::query()->lockForUpdate()->findOrFail($intent->id);
-            if ($intent->status === FiscalDocumentIntent::FINALIZED
-                && $intent->provisional_accepted_at
-                && $intent->finalized_sale_id) {
+            if ($intent->operation_type === 'sale' && $intent->finalized_sale_id
+                && ($intent->status === FiscalDocumentIntent::FINALIZED
+                    || ($intent->provisional_accepted_at && $intent->status === FiscalDocumentIntent::UNKNOWN))) {
                 return $intent;
             }
-            if ($intent->status !== FiscalDocumentIntent::UNKNOWN || $intent->operation_type !== 'sale'
-                || data_get($intent->last_reconciliation_result, 'outcome') === 'dispatch_reserved') {
+            if (! $intent->canAcceptProvisional()) {
                 throw \Illuminate\Validation\ValidationException::withMessages([
                     'intent' => 'La constancia provisional sólo puede aceptarse mientras la certificación FEL esté en verificación.',
                 ]);

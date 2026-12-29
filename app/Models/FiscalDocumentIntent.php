@@ -59,6 +59,13 @@ class FiscalDocumentIntent extends Model
         return in_array($this->status, [self::PENDING, self::UNKNOWN, self::CERTIFIED, self::RETRYABLE], true);
     }
 
+    public function canAcceptProvisional(): bool
+    {
+        return $this->status === self::UNKNOWN && $this->operation_type === 'sale'
+            && data_get($this->last_reconciliation_result, 'outcome') !== 'dispatch_reserved'
+            && ! $this->provisional_accepted_at && ! $this->finalized_sale_id;
+    }
+
     public function hasRecoveredProvisionalInvoice(): bool
     {
         if ($this->status !== self::FINALIZED || ! $this->finalized_at || ! $this->provisional_accepted_at

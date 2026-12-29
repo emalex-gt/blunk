@@ -113,17 +113,20 @@ class OperationDraftController extends Controller
             }
 
             if ($intent->status !== FiscalDocumentIntent::FINALIZED || ! $intent->finalized_sale_id) {
+                $provisional = $intent->provisional_accepted_at && $intent->finalized_sale_id
+                    && $intent->status !== FiscalDocumentIntent::CANCELLED_NO_DTE
+                    && Permissions::userHas($request->user(), Permissions::SALES_PRINT)
+                    && $intent->finalizedSale()->where('business_id', $businessId)->where('branch_id', $branch->id)
+                        ->where('created_by', $request->user()->id)->where('status', 'completed')->exists();
+
                 return response()->json([
                     'status' => 'fiscal_'.$intent->status,
                     'fiscal_intent_id' => $intent->id,
                     'safe_to_edit' => $intent->hasDefinitiveCheckoutRejection(),
-                    'can_accept_provisional' => $intent->status === FiscalDocumentIntent::UNKNOWN
-                        && $intent->operation_type === 'sale'
-                        && data_get($intent->last_reconciliation_result, 'outcome') !== 'dispatch_reserved'
-                        && ! $intent->provisional_accepted_at
-                        && ! $intent->finalized_sale_id
+                    'can_accept_provisional' => $intent->canAcceptProvisional()
                         && Permissions::userHas($request->user(), Permissions::POS_SELL),
                     'provisional_accepted' => (bool) $intent->provisional_accepted_at,
+                    'provisional_receipt_url' => $provisional ? route('fiscal-intents.provisional-receipt', $intent) : null,
                 ]);
             }
 

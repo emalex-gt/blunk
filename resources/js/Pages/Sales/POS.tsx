@@ -9,6 +9,7 @@ import { t } from '@/lib/i18n';
 import { clearDraft, loadDraft, makeDraftKey, saveDraft } from '@/lib/draftStorage';
 import { forgetPosCheckout, persistPosCheckout, readPosCheckout, type FrozenPosCheckout } from '@/lib/posCheckoutStorage';
 import { recoverPosCustomerIdentity } from '@/lib/posCustomerIdentity';
+import { watchClassicFel } from '@/lib/posFelWatch';
 import { reservationInvoiceContract } from '@/lib/reservationInvoiceContract';
 import { discardOperationDraft, formatOperationDraftUpdatedAt, listOperationDrafts, OperationDraftRecord, saveOperationDraft } from '@/lib/operationDrafts';
 import { formatCurrency } from '@/utils/currency';
@@ -107,7 +108,7 @@ type ClassicFelOperation = {
     branchId: number;
     draft: PosDraft;
     restored: boolean;
-    timeout?: number;
+    watch?: ReturnType<typeof watchClassicFel>;
     cancel?: () => void;
     checking?: boolean;
     submitting?: boolean;
@@ -1222,7 +1223,7 @@ export default function POS({
     const [quantityEdits, setQuantityEdits] = useState<Record<string, { text: string; error: string | null }>>({});
     const [message, setMessage] = useState('');
     const [errorMessage, setErrorMessage] = useState('');
-    const [provisionalIntent, setProvisionalIntent] = useState<{ id: number; receiptUrl?: string | null } | null>(null);
+    const [provisionalIntent, setProvisionalIntent] = useState<{ id: number } | null>(null);
     const [acceptingProvisionalReceipt, setAcceptingProvisionalReceipt] = useState(false);
     const [felSlowNotice, setFelSlowNotice] = useState(false);
     const [checkingFelStatus, setCheckingFelStatus] = useState(false);
@@ -3103,7 +3104,7 @@ export default function POS({
             setFelStatusMessage('No se pudo actualizar el borrador. Vuelve a consultar el estado de la factura.');
             return false;
         }
-        window.clearTimeout(operation.timeout);
+        operation.watch?.stop();
         classicFelRef.current = null;
         setClassicFel(null);
         saleSubmitLockedRef.current = false;
@@ -3116,6 +3117,11 @@ export default function POS({
     }
 
     function applyClassicFelStatus(operation: ClassicFelOperation, status: PosDraftRecoveryStatus) {
+        if (status.provisional_accepted && status.fiscal_intent_id && status.provisional_receipt_url
+            && status.provisional_receipt_url === route('fiscal-intents.provisional-receipt', status.fiscal_intent_id)) {
+            finishProvisionalReceipt(status.provisional_receipt_url, operation);
+            return;
+        }
         if (status.status === 'finalized' && status.document_type === 'invoice'
             && isSignedFelPrintUrl(status.sale_id, status.document_url)) {
             if (!releaseClassicFel(operation)) return;
@@ -3177,7 +3183,7 @@ export default function POS({
         }
         setProvisionalIntent(null);
         if (status.status === 'fiscal_unknown' && status.can_accept_provisional && status.fiscal_intent_id) {
-            setProvisionalIntent({ id: status.fiscal_intent_id, receiptUrl: status.provisional_receipt_url });
+            setProvisionalIntent({ id: status.fiscal_intent_id });
         }
         setFelStatusMessage(status.status === 'finalized'
             ? 'No se pudo verificar la factura y su enlace de impresión. Vuelve a consultar el estado.'
@@ -3321,7 +3327,6 @@ export default function POS({
             if (status.can_accept_provisional && status.fiscal_intent_id) {
                 setProvisionalIntent({
                     id: status.fiscal_intent_id,
-                    receiptUrl: status.provisional_receipt_url,
                 });
             }
             return;
@@ -3349,13 +3354,13 @@ export default function POS({
                 || operation.checking || acceptingProvisionalReceipt) return;
             operation.submitting = false;
             operation.checking = true;
-            window.clearTimeout(operation.timeout);
             setFelStatusMessage('Verificando la factura de la operación original…');
         } else if (checkingFelStatus || !isCurrentFiscalOperation(operationKey, branchId)) return;
 
         const requestId = ++fiscalStatusRequestRef.current;
         const controller = operation ? new AbortController() : undefined;
-        const timeout = controller ? window.setTimeout(() => controller.abort(), 8000) : undefined;
+        const remaining = operation?.watch?.remaining() ?? 0;
+        const timeout = controller ? window.setTimeout(() => controller.abort(), remaining || 2500) : undefined;
         setCheckingFelStatus(true);
         try {
             const status = await posSaleStatusForKey(operationKey, branchId, controller?.signal);
@@ -3364,12 +3369,16 @@ export default function POS({
             }
 
             if (operation) {
-                if (isCurrentClassicFel(operation)) applyClassicFelStatus(operation, status);
+                if (isCurrentClassicFel(operation)) {
+                    applyClassicFelStatus(operation, status);
+                    operation.watch?.observe(status);
+                }
             } else {
                 applyFiscalStatus(status, operationKey, branchId);
             }
         } catch {
             if (operation && requestId === fiscalStatusRequestRef.current && isCurrentClassicFel(operation)) {
+                operation.watch?.stop();
                 setFelStatusMessage('Verificación pendiente. No se pudo consultar la factura. Vuelve a consultar su estado.');
             } else if (!operation && requestId === fiscalStatusRequestRef.current && isCurrentFiscalOperation(operationKey, branchId)) {
                 setFelStatusMessage(pendingV2SubmissionKeyRef.current === operationKey
@@ -3385,6 +3394,24 @@ export default function POS({
         }
     }
 
+    function finishProvisionalReceipt(receiptUrl: string, operation: ClassicFelOperation | null) {
+        if (operation && !releaseClassicFel(operation)) return;
+        releaseAcceptedProvisionalOperationForNewSale();
+        setProvisionalIntent(null);
+        clearPosDraftAndState();
+        if (operation) {
+            setDraftReady(true);
+            setReadySourceKey(incomingSourceKey);
+        }
+        try {
+            if (!window.open(receiptUrl, '_blank')) setPendingPrintUrl(receiptUrl);
+        } catch {
+            setPendingPrintUrl(receiptUrl);
+        }
+        showMessage('Constancia provisional de operación generada. La certificación FEL sigue en verificación.');
+        toast.warning('Constancia provisional generada. No reenvíes la factura mientras se concilia.', { persistent: true });
+    }
+
     function acceptProvisionalReceipt() {
         const operation = classicFelRef.current;
         if (!provisionalIntent || acceptingProvisionalReceipt || operation?.checking) {
@@ -3395,30 +3422,29 @@ export default function POS({
         router.post(route('fiscal-intents.provisional-receipt.accept', provisionalIntent.id), {}, {
             preserveScroll: true,
             onSuccess: (page) => {
+                if (operation && !isCurrentClassicFel(operation)) return;
                 const flash = page.props.flash as { provisional_receipt_url?: string | null } | undefined;
-                const receiptUrl = flash?.provisional_receipt_url ?? provisionalIntent.receiptUrl;
-                if (operation && (!isCurrentClassicFel(operation) || !receiptUrl
-                    || receiptUrl !== route('fiscal-intents.provisional-receipt', provisionalIntent.id)
-                    || !releaseClassicFel(operation))) return;
-                if (receiptUrl) {
-                    try {
-                        if (!window.open(receiptUrl, '_blank')) setPendingPrintUrl(receiptUrl);
-                    } catch {
-                        setPendingPrintUrl(receiptUrl);
-                    }
+                const receiptUrl = flash?.provisional_receipt_url;
+                if (receiptUrl && receiptUrl === route('fiscal-intents.provisional-receipt', provisionalIntent.id)) {
+                    finishProvisionalReceipt(receiptUrl, operation);
+                    return;
                 }
-                releaseAcceptedProvisionalOperationForNewSale();
+                // A late certification or a lost flash must be verified by the original key.
                 setProvisionalIntent(null);
-                clearPosDraftAndState();
-                if (operation) {
-                    setDraftReady(true);
-                    setReadySourceKey(incomingSourceKey);
-                }
-                showMessage('Constancia provisional de operación generada. La certificación FEL sigue en verificación.');
-                toast.warning('Constancia provisional generada. No reenvíes la factura mientras se concilia.', { persistent: true });
+                void consultFelStatus(operation?.key ?? idempotencyKey, operation?.branchId ?? felSubmissionBranchId ?? activeBranchId);
             },
             onError: (errors) => {
                 showError(Object.values(errors)[0] ?? 'No se pudo registrar la constancia provisional.');
+                if (operation && isCurrentClassicFel(operation)) {
+                    setProvisionalIntent(null);
+                    void consultFelStatus(operation.key, operation.branchId);
+                }
+            },
+            onCancel: () => {
+                if (operation && isCurrentClassicFel(operation)) {
+                    setProvisionalIntent(null);
+                    void consultFelStatus(operation.key, operation.branchId);
+                }
             },
             onFinish: () => setAcceptingProvisionalReceipt(false),
         });
@@ -4816,6 +4842,7 @@ export default function POS({
     }
 
     function submitSale() {
+        const submittedAt = performance.now();
         if (classicFelRef.current || classicFelStorageError || checkoutOperationKeyRef.current !== idempotencyKey || checkoutScopeRef.current !== checkoutScope) return;
         if (cart.length === 0 || processing || creditProcessing || saleSubmitLockedRef.current || closingPosSourceRef.current) {
             return;
@@ -5055,7 +5082,7 @@ export default function POS({
             if (operation) {
                 if (!isCurrentClassicFel(operation) || verificationStarted) return;
                 verificationStarted = true;
-                void consultFelStatus(operation.key, operation.branchId);
+                operation.watch?.verify();
                 return;
             }
             if (useReservationV2 || json_checkout) {
@@ -5358,7 +5385,9 @@ export default function POS({
         tracePosSale('post_started');
         if (!json_checkout) {
             if (operation) {
-                operation.timeout = window.setTimeout(verifyOperationOutcome, 30_000);
+                operation.watch = watchClassicFel(submittedAt, () => {
+                    if (isCurrentClassicFel(operation)) void consultFelStatus(operation.key, operation.branchId);
+                });
             }
             transform(() => submission);
             post(route('sales.store'), {
@@ -5517,7 +5546,7 @@ export default function POS({
             classicFelRef.current = null;
             latestDraftRef.current = null;
             fiscalStatusRequestRef.current++;
-            window.clearTimeout(operation.timeout);
+            operation.watch?.stop();
             operation.cancel?.();
             saleSubmitLockedRef.current = false;
         };
@@ -6126,10 +6155,10 @@ export default function POS({
             return;
         }
 
-        const timer = window.setTimeout(() => setFelSlowNotice(true), 30_000);
+        const timer = window.setTimeout(() => setFelSlowNotice(true), classicFel ? 10_000 : 30_000);
 
         return () => window.clearTimeout(timer);
-    }, [isFelProcessing, idempotencyKey]);
+    }, [isFelProcessing, idempotencyKey, classicFel]);
 
     const checkoutProcessingReason = 'La operación actual se está procesando. Espera su resultado antes de confirmar otra vez.';
     const checkoutDisabledReasons = useMemo(() => {
@@ -8608,7 +8637,7 @@ export default function POS({
                         <p className="mt-3 rounded-xl bg-amber-50 p-3 text-sm font-semibold text-amber-900">La constancia provisional no es factura ni documento tributario.</p>
                         <div className="mt-6 flex flex-col-reverse gap-3 sm:flex-row sm:justify-end">
                             <button type="button" onClick={() => setProvisionalIntent(null)} disabled={acceptingProvisionalReceipt} className="rounded-xl border border-slate-300 bg-white px-4 py-3 text-sm font-semibold text-slate-700 hover:bg-slate-50 focus:outline-none focus:ring-2 focus:ring-orange-500 focus:ring-offset-2 disabled:opacity-60">Cancelar</button>
-                            <button type="button" onClick={acceptProvisionalReceipt} disabled={acceptingProvisionalReceipt} className="rounded-xl bg-orange-600 px-4 py-3 text-sm font-semibold text-white hover:bg-orange-700 focus:outline-none focus:ring-2 focus:ring-orange-500 focus:ring-offset-2 disabled:opacity-60">{acceptingProvisionalReceipt ? 'Generando constancia...' : 'Aceptar y generar constancia'}</button>
+                            <button type="button" onClick={acceptProvisionalReceipt} disabled={acceptingProvisionalReceipt} className="rounded-xl bg-orange-600 px-4 py-3 text-sm font-semibold text-white hover:bg-orange-700 focus:outline-none focus:ring-2 focus:ring-orange-500 focus:ring-offset-2 disabled:opacity-60">{acceptingProvisionalReceipt ? 'Generando constancia...' : 'Guardar venta e imprimir comprobante temporal'}</button>
                         </div>
                     </section>
                 </div>

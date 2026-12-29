@@ -233,6 +233,13 @@ class FiscalDocumentIntentDurabilityTest extends TestCase
                     $service = app(FiscalDocumentIntentService::class);
                     $this->assertSame(FiscalDocumentIntent::UNKNOWN, $service->certify($competing)->status);
                     $this->assertSame('dispatch_reserved', $service->reconcile($competing)->last_reconciliation_result['outcome']);
+                    $this->assertFalse($competing->fresh()->canAcceptProvisional());
+                    try {
+                        $service->acceptProvisionalCommercialFinalization($competing, $competing->created_by);
+                        $this->fail('Un envío activo no autoriza el cierre provisional por reloj.');
+                    } catch (ValidationException $exception) {
+                        $this->assertArrayHasKey('intent', $exception->errors());
+                    }
                 });
                 $this->assertNotEmpty($intent->fiscal_payload);
                 $this->assertNotEmpty($intent->operation_payload);
@@ -275,6 +282,94 @@ class FiscalDocumentIntentDurabilityTest extends TestCase
         $this->assertDatabaseCount('sales', 0);
         $this->assertDatabaseCount('stock_movements', 0);
         $this->assertDatabaseCount('cash_movements', 0);
+    }
+
+    public function test_pos_fel_budget_is_shared_by_authentication_and_certification(): void
+    {
+        [$business, $user, $product] = $this->context();
+        $business->tenantFelSetting->update(['token' => null, 'token_expires_at' => null]);
+        config(['digifact.token_timeout' => 10, 'digifact.certification_timeout' => 20, 'digifact.connect_timeout' => 9]);
+        $timeouts = [];
+        Http::fake(function ($request, $options) use (&$timeouts) {
+            $timeouts[] = $options['timeout'];
+            $this->assertLessThanOrEqual($options['timeout'], $options['connect_timeout']);
+
+            return str_contains($request->url(), 'login/get_token')
+                ? Http::response(['Token' => 'synthetic-token'])
+                : Http::response(['Codigo' => 1, 'GUID' => DigifactRecoveryEvidence::UUID, 'Serie' => 'A', 'Numero' => '42']);
+        });
+        $this->actingAs($user)->post(route('sales.store'), $this->invoicePayload($product, 'fel-budget-'.uniqid()))
+            ->assertSessionHas('fel_print_url');
+        $this->assertCount(2, $timeouts);
+        $this->assertLessThanOrEqual(7, $timeouts[0]);
+        $this->assertLessThan($timeouts[0], $timeouts[1]);
+        $intent = FiscalDocumentIntent::sole();
+        $this->assertSame(FiscalDocumentIntent::FINALIZED, $intent->status);
+        $this->post(route('fiscal-intents.provisional-receipt.accept', $intent))
+            ->assertSessionHas('fel_print_sale_id', $intent->finalized_sale_id)
+            ->assertSessionMissing('provisional_receipt_url');
+        $this->assertNull($intent->fresh()->provisional_accepted_at);
+        $this->assertProvisionalRetryCommerce($intent);
+        Http::assertSentCount(2);
+    }
+
+    public function test_pos_fel_exhausted_budget_skips_provider_and_preserves_the_original_intent(): void
+    {
+        [, $user, $product, $branch] = $this->context();
+        config(['digifact.pos_certification_budget_ms' => 0]);
+        Http::fake();
+        $key = 'fel-expired-budget-'.uniqid();
+        $this->actingAs($user)->post(route('sales.store'), $this->invoicePayload($product, $key))->assertSessionHas('warning');
+        $intent = FiscalDocumentIntent::sole();
+        $this->assertSame(FiscalDocumentIntent::UNKNOWN, $intent->status);
+        $this->assertSame($key, $intent->idempotency_key);
+        $this->assertNotNull($intent->certification_dispatched_at);
+        $this->getJson(route('operation-drafts.pos-sale-status', ['idempotency_key' => $key, 'branch_id' => $branch->id]))
+            ->assertJsonPath('can_accept_provisional', true);
+        $this->assertDatabaseCount('sales', 0);
+        $this->assertDatabaseCount('cash_movements', 0);
+        $this->assertDatabaseCount('stock_movements', 0);
+        $this->assertDatabaseCount('sale_payments', 0);
+        Http::assertNothingSent();
+    }
+
+    public function test_pos_fel_late_recovery_serializes_provisional_acceptance_and_reuses_the_original_sale(): void
+    {
+        [$business, $user, $product, $branch] = $this->context();
+        $key = 'fel-late-'.uniqid();
+        $posts = 0;
+        Http::fake(function () use (&$posts) {
+            $posts++;
+            throw new ConnectionException('Simulated transport timeout');
+        });
+        $this->actingAs($user)->post(route('sales.store'), $this->invoicePayload($product, $key))->assertSessionHas('warning');
+        $intent = FiscalDocumentIntent::sole();
+        $status = route('operation-drafts.pos-sale-status', ['idempotency_key' => $key, 'branch_id' => $branch->id]);
+        $this->getJson($status)->assertJsonPath('can_accept_provisional', true);
+        $this->independentObserverConnection();
+        $lookup = Mockery::mock(DigifactReconciliationService::class);
+        $lookup->shouldReceive('findByInternalReference')->once()->andReturnUsing(function () use ($intent, $user, $status) {
+            DB::usingConnection('pgsql_fel_observer', function () use ($intent, $user) {
+                $current = FiscalDocumentIntent::findOrFail($intent->id);
+                app(FiscalDocumentIntentService::class)->acceptProvisionalCommercialFinalization($current, $user->id);
+            });
+            $this->post(route('fiscal-intents.provisional-receipt.accept', $intent))->assertSessionHas('provisional_receipt_url');
+            $this->getJson($status)->assertJsonPath('provisional_accepted', true)
+                ->assertJsonPath('provisional_receipt_url', route('fiscal-intents.provisional-receipt', $intent));
+
+            return DigifactRecoveryEvidence::candidate($intent->fiscal_payload, $intent->internal_reference,
+                ['GUID' => DigifactRecoveryEvidence::UUID, 'Serie' => 'A', 'Numero' => '42']);
+        });
+        $service = new FiscalDocumentIntentService(app(DigifactInvoiceService::class), $lookup);
+        $result = $service->reconcile($intent);
+        $this->assertSame(FiscalDocumentIntent::FINALIZED, $result->status);
+        $this->assertSame($result->finalized_sale_id, $service->reconcile($result)->finalized_sale_id);
+        $this->getJson($status)->assertJsonPath('status', 'finalized')->assertJsonPath('sale_id', $result->finalized_sale_id)
+            ->assertJsonStructure(['document_url']);
+        $this->assertSame(1, $posts);
+        $this->assertDatabaseCount('fiscal_document_intents', 1);
+        $this->assertDatabaseCount('electronic_documents', 1);
+        $this->assertProvisionalRetryCommerce($result);
     }
 
     public function test_reserved_dispatch_survives_worker_exit_before_sending_and_historical_pending_is_never_sent(): void

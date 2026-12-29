@@ -10708,7 +10708,10 @@ class CriticalPosFelFlowTest extends TestCase
         $this->assertStringContainsString("if (effectiveDocumentType === 'invoice' && !felPrintSaleId)", $source);
         $this->assertStringContainsString('Conserva la operación y no la reenvíes.', $source);
         $this->assertStringContainsString("route('fiscal-intents.provisional-receipt.accept', provisionalIntent.id)", $source);
-        $this->assertStringContainsString('Aceptar y generar constancia', $source);
+        $this->assertStringContainsString('Guardar venta e imprimir comprobante temporal', $source);
+        $this->assertStringContainsString('La constancia provisional no es factura ni documento tributario.', $source);
+        $this->assertStringContainsString('watchClassicFel(submittedAt', $source);
+        $this->assertStringNotContainsString('provisionalIntent.receiptUrl', $source);
         $this->assertStringContainsString("if (effectiveDocumentType === 'invoice' && felPrintSaleId)", $source);
     }
 

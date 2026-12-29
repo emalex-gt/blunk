@@ -486,6 +486,7 @@ class SaleController extends Controller
     private function storePosSale(Request $request, bool $jsonCheckout): RedirectResponse|JsonResponse
     {
         $saleRequestStarted = microtime(true);
+        $posDeadlineNs = $jsonCheckout ? null : hrtime(true) + (int) config('digifact.pos_certification_budget_ms', 7000) * 1_000_000;
         abort_unless(module_enabled('pos'), 403, 'Este módulo no está habilitado para esta empresa.');
 
         $business = Business::query()->findOrFail(currentBusinessId());
@@ -1548,7 +1549,8 @@ class SaleController extends Controller
             $intentService = app(FiscalDocumentIntentService::class);
 
             if ($intent->status === FiscalDocumentIntent::PENDING && ! $idempotencyResult->replayed) {
-                $intent = $intentService->certify($intent, allowCommercialFinalization: true, traceId: $posTraceId);
+                $intent = $intentService->certify($intent, allowCommercialFinalization: true, traceId: $posTraceId,
+                    posDeadlineNs: $commercialV2 ? null : $posDeadlineNs);
             } elseif ($intent->status === FiscalDocumentIntent::CERTIFIED && ! $jsonCheckout) {
                 $intent = $intentService->finalize($intent, traceId: $posTraceId);
             }
