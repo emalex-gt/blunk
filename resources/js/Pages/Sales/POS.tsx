@@ -11,6 +11,7 @@ import { forgetPosCheckout, persistPosCheckout, readPosCheckout, type FrozenPosC
 import { recoverPosCustomerIdentity } from '@/lib/posCustomerIdentity';
 import { watchClassicFel } from '@/lib/posFelWatch';
 import { reservationInvoiceContract } from '@/lib/reservationInvoiceContract';
+import { editReservationLine, lineDiscountFormFor, matchReservationPreview, reservationDraftPrices, reservationLineKey } from '@/lib/posReservationLines';
 import { discardOperationDraft, formatOperationDraftUpdatedAt, listOperationDrafts, OperationDraftRecord, saveOperationDraft } from '@/lib/operationDrafts';
 import { formatCurrency } from '@/utils/currency';
 import { limitDecimalPlaces } from '@/utils/decimalInput';
@@ -319,7 +320,12 @@ type ReservationCartPreview = {
     fingerprint: string;
     lines: {
         definitive: ReservationV2Money;
-        plan: { original?: Omit<CreditReservationCommercial, 'quantity'> & { unit_price: string } } | null;
+        plan: {
+            credit_line_id: number;
+            product_id: number;
+            quantity: string;
+            original?: Omit<CreditReservationCommercial, 'quantity'> & { unit_price: string };
+        } | null;
     }[];
     totals: Omit<ReservationV2Money, 'unit_price'>;
 };
@@ -503,23 +509,8 @@ type PosDraft = {
     discount_reason: string;
 };
 
-const cartLineId = (item: Pick<CartItem, 'cart_line_id' | 'product'>) => item.cart_line_id || `product-${item.product.id}`;
-const newCartLineId = (productId: number, creditLineId?: number | null) => creditLineId
-    ? `credit-${creditLineId}`
-    : `product-${productId}-${makeOperationKey()}`;
-
-function uniqueCartLineId(productId: number, creditLineId: number | null | undefined, usedIds: Set<string>) {
-    const preferred = newCartLineId(productId, creditLineId);
-
-    if (!usedIds.has(preferred)) {
-        usedIds.add(preferred);
-        return preferred;
-    }
-
-    const unique = `${preferred}-${makeOperationKey()}`;
-    usedIds.add(unique);
-    return unique;
-}
+const cartLineId = (item: Pick<CartItem, 'cart_line_id'>) => item.cart_line_id;
+const newCartLineId = (productId: number) => `product-${productId}-${makeOperationKey()}`;
 
 const unsafeRecentProductsKey = 'pos_recent_products';
 
@@ -1319,8 +1310,8 @@ export default function POS({
     const [draftListLoading, setDraftListLoading] = useState(false);
     const [draftSaving, setDraftSaving] = useState(false);
     const [showDiscountModal, setShowDiscountModal] = useState(false);
-    const [lineDiscountProductId, setLineDiscountProductId] = useState<string | null>(null);
-    const [lineDiscountForm, setLineDiscountForm] = useState({ amount: '', reason: '', type: 'fixed' as SaleDiscount['type'] });
+    const [lineDiscountForm, setLineDiscountForm] = useState<ReturnType<typeof lineDiscountFormFor> | null>(null);
+    const selectedDiscountLine = lineDiscountForm && cart.find((item) => cartLineId(item) === lineDiscountForm.lineId);
     const [lineDiscountFormError, setLineDiscountFormError] = useState('');
     const [duplicateProductChoices, setDuplicateProductChoices] = useState<Product[]>([]);
     const [duplicateProductSearchTerm, setDuplicateProductSearchTerm] = useState('');
@@ -1726,7 +1717,7 @@ export default function POS({
                     current[line.credit_line_id] = line;
                     return current;
                 }, {});
-                if (Object.keys(contracts).length !== lineIds.length
+                if (lines.length !== lineIds.length || lineIds.some((id) => !contracts[id])
                     || (activeBranchId !== null && lines.some((line) => line.branch_id !== activeBranchId))) {
                     throw new Error('No se pudo cargar el detalle completo de la reserva.');
                 }
@@ -1747,6 +1738,14 @@ export default function POS({
         return () => controller.abort();
     }, [creditInvoiceContractRequestKey]);
 
+    const reservationIdentityMismatch = creditInvoiceContractsVerified && cart.some((item) => {
+        if (item.credit_line_id == null) return false;
+        const contract = creditInvoiceContracts[item.credit_line_id];
+        if (!contract || contract.product.id !== item.product.id) return true;
+        // Historical lines could store the selected list price as the manual price reference.
+        if (contract.snapshot_version === null && (item.manual_price || item.price_source === 'price_list')) return false;
+        return reservationMoney(contract.unit_price) !== reservationMoney(item.original_price);
+    });
     const snapshotCreditItems = useMemo(
         () => creditInvoiceContractsVerified
             ? cart.filter((item) => item.credit_line_id != null && creditInvoiceContracts[item.credit_line_id]?.snapshot_version === 1)
@@ -1941,8 +1940,10 @@ export default function POS({
                     return null;
                 }
 
+                const key = reservationLineKey(line.credit_line_id, usedCartLineIds);
+                if (!key || !Number.isFinite(line.unit_price) || line.unit_price < 0) return null;
                 return {
-                    cart_line_id: uniqueCartLineId(product.id, line.credit_line_id, usedCartLineIds),
+                    cart_line_id: key,
                     product,
                     quantity: canonicalQuantityForProduct(line.quantity, Boolean(product.allow_decimal_quantity))!,
                     unit_price: String(line.unit_price),
@@ -1961,6 +1962,7 @@ export default function POS({
             .filter(Boolean) as CartItem[];
 
         if (creditItems.length !== credit_invoice.lines.length) {
+            creditInvoiceLoadedRef.current = true;
             showError('No se pudieron cargar todos los productos seleccionados de la reserva. No se cargó ninguna línea al POS.');
             return;
         }
@@ -2305,7 +2307,7 @@ export default function POS({
 
     const isSnapshotItem = (item: CartItem) => item.credit_line_id != null
         && creditInvoiceContracts[item.credit_line_id]?.snapshot_version === 1;
-    const canEditReservationTerms = (item: CartItem) => useReservationV2 && creditInvoiceContractsVerified
+    const canEditReservationTerms = (item: CartItem) => useReservationV2 && creditInvoiceContractsVerified && !reservationIdentityMismatch
         && !reservationFiscalLocked && !processing
         && isSnapshotItem(item)
         && creditInvoiceContracts[item.credit_line_id!]?.commercial.monetary_allocation_state === 'complete';
@@ -2344,7 +2346,7 @@ export default function POS({
         };
     });
     const reservationPreviewBody = useReservationV2 && creditInvoiceContractsVerified && !quotation_source && data.customer.id
-        && !reservationFiscalLocked && !draftVerificationUnavailable
+        && !reservationFiscalLocked && !draftVerificationUnavailable && !reservationIdentityMismatch
         && cart.every((item) => !quantityError(item.quantity, Boolean(item.product.allow_decimal_quantity)))
         ? JSON.stringify({
             reservation_invoice_version: 2,
@@ -2388,7 +2390,10 @@ export default function POS({
                         ?? payload?.message ?? 'No se pudo calcular la vista previa comercial.');
                 }
                 if (!controller.signal.aborted && reservationPreviewSequence.current === requestId) {
-                    setReservationPreviewState({ scope: reservationPreviewScope, data: payload.data });
+                    const lines = matchReservationPreview(commercialItems, payload.data.lines,
+                        (left, right) => compareQuantity(left, right) === 0);
+                    if (!lines) throw new Error('La vista previa no corresponde a las líneas de la reserva. Vuelve a verificarla.');
+                    setReservationPreviewState({ scope: reservationPreviewScope, data: { ...payload.data, lines } });
                 }
             } catch (error) {
                 if (!controller.signal.aborted && reservationPreviewSequence.current === requestId) {
@@ -2408,7 +2413,9 @@ export default function POS({
     const currentReservationPreview = reservationScopeIsCurrent && reservationPreviewKey !== null
         && reservationPreviewState?.scope === reservationPreviewScope ? reservationPreviewState : null;
     const reservationPreview = currentReservationPreview?.data ?? null;
-    const reservationPreviewError = reservationFiscalLocked
+    const reservationPreviewError = reservationIdentityMismatch
+        ? 'El producto o precio original no coincide con la reserva. Revisa la selección o el borrador.'
+        : reservationFiscalLocked
         ? 'Consulta el estado de la operación original antes de continuar.'
         : reservationV2Blocked
         ? 'Este borrador requiere la edición comercial de reservas v2. Vuelve a habilitarla para continuar.'
@@ -2441,7 +2448,7 @@ export default function POS({
             net: roundMoney(totals.net + Number(line!.net)),
         }), { gross: 0, lineDiscount: 0, generalDiscount: 0, net: 0 });
     }, [snapshotCreditItems, creditInvoiceCommercialFor]);
-    const snapshotCommercialUnavailable = reservationV2Blocked
+    const snapshotCommercialUnavailable = reservationIdentityMismatch || reservationV2Blocked
         || (useReservationV2 ? !reservationPreview : hasNewCreditReservationSnapshot && creditInvoiceTotals === null);
     // The backend excludes commercial snapshot lines from any new POS discount.
     const discountEligibleSubtotal = useMemo(() => cartSubtotalAfterLineDiscount(cart.filter((item) =>
@@ -2738,24 +2745,38 @@ export default function POS({
                 return items;
             }
 
-            const price = priceFromList(product, item.price_type_id ?? default_price_type_id, default_price_type_id);
-            const manualPrice = Boolean(item.manual_price);
-            const inheritedCreditPrice = item.price_source === 'credit_reservation';
-            const restoredCartLineId = item.cart_line_id && !usedCartLineIds.has(item.cart_line_id)
-                ? item.cart_line_id
-                : uniqueCartLineId(product.id, item.credit_line_id ?? null, usedCartLineIds);
+            const reserved = item.credit_line_id != null;
+            const reservationPrices = reserved ? reservationDraftPrices(item) : null;
+            const restoredCartLineId = reserved
+                ? reservationLineKey(item.credit_line_id!, usedCartLineIds)
+                : item.cart_line_id || newCartLineId(product.id);
+            if (!restoredCartLineId || (reserved && (!reservationPrices
+                    || (item.cart_line_id?.startsWith('credit-') && item.cart_line_id !== restoredCartLineId)))
+                || (!reserved && (usedCartLineIds.has(restoredCartLineId) || restoredCartLineId.startsWith('credit-')
+                    || item.price_source === 'credit_reservation' || item.reservation_commercial || item.credit_receipt_number
+                    || item.max_quantity != null || item.credit_reserved_quantity != null))) {
+                issues.push(`El borrador contiene una línea ambigua o incompleta de ${product.name}. No se restauró la operación.`);
+                return items;
+            }
             usedCartLineIds.add(restoredCartLineId);
+            const price = priceFromList(product, item.price_type_id ?? default_price_type_id, default_price_type_id);
+            if (reservationPrices?.price_source === 'price_list'
+                && (!item.price_type_id || reservationMoney(price.price) !== reservationMoney(reservationPrices.unit_price))) {
+                issues.push(`El precio seleccionado para ${product.name} cambió. Revisa el borrador antes de continuar.`);
+                return items;
+            }
+            const manualPrice = Boolean(item.manual_price);
 
             items.push({
                 cart_line_id: restoredCartLineId,
                 product,
                 quantity,
-                unit_price: (manualPrice || inheritedCreditPrice) ? (item.unit_price ?? price.price) : price.price,
-                original_price: (manualPrice || inheritedCreditPrice) ? (item.original_price ?? item.unit_price ?? price.price) : price.price,
-                price_type_id: item.price_type_id ?? price.priceTypeId ?? null,
-                price_source: item.price_source ?? 'price_list',
-                manual_price: manualPrice,
-                price_warning: price.warning,
+                unit_price: reservationPrices?.unit_price ?? (manualPrice ? item.unit_price ?? price.price : price.price),
+                original_price: reservationPrices?.original_price ?? (manualPrice ? item.original_price ?? item.unit_price ?? price.price : price.price),
+                price_type_id: reserved ? item.price_type_id ?? null : item.price_type_id ?? price.priceTypeId ?? null,
+                price_source: reservationPrices?.price_source ?? item.price_source ?? 'price_list',
+                manual_price: reserved ? reservationPrices?.price_source === 'manual' : manualPrice,
+                price_warning: reserved ? null : price.warning,
                 credit_line_id: item.credit_line_id ?? null,
                 max_quantity: item.max_quantity ?? null,
                 credit_reserved_quantity: item.credit_reserved_quantity ?? null,
@@ -2802,6 +2823,7 @@ export default function POS({
             }
             : null;
 
+        setLineDiscountForm(null);
         cartRef.current = prepared.cart;
         setCart(prepared.cart);
         // Every draft recovery must revalidate current reservation balances, even
@@ -2892,6 +2914,7 @@ export default function POS({
 
     function clearSaleState() {
         if (classicFelRef.current) return;
+        setLineDiscountForm(null);
         resetQuantityEdits();
         clearFiscalRecoveryState();
         pendingV2SubmissionKeyRef.current = null;
@@ -3548,19 +3571,19 @@ export default function POS({
             return;
         }
 
-        setLineDiscountProductId(lineId);
-        setLineDiscountForm({
-            amount: item.reservation_commercial?.line_discount?.value ?? item.line_discount_amount ?? '',
-            reason: item.reservation_commercial?.line_discount?.reason ?? item.line_discount_reason ?? '',
-            type: item.reservation_commercial?.line_discount?.type ?? 'fixed',
-        });
+        const inherited = isSnapshotItem(item) ? definitiveFor(item)?.plan?.original?.line_discount : undefined;
+        if (isSnapshotItem(item) && inherited === undefined) {
+            showError('Espera a que se verifique el descuento de esta línea.');
+            return;
+        }
+        setLineDiscountForm(lineDiscountFormFor(item, inherited));
         setLineDiscountFormError('');
     }
 
     function applyLineDiscount() {
-        if (reservationFiscalLocked) return;
-        const item = cart.find((cartItem) => cartLineId(cartItem) === lineDiscountProductId);
-        if (item && canEditReservationTerms(item) && canApplyDiscount) {
+        if (reservationFiscalLocked || !selectedDiscountLine || !lineDiscountForm || !canApplyDiscount) return;
+        const item = selectedDiscountLine;
+        if (canEditReservationTerms(item)) {
             const value = lineDiscountForm.amount.trim();
             const reason = lineDiscountForm.reason.trim();
             if (!/^\d+(?:\.\d{1,2})?$/.test(value) || !reason
@@ -3568,14 +3591,15 @@ export default function POS({
                 setLineDiscountFormError('Ingresa un descuento válido y un motivo. Usa cero para eliminar el descuento definitivo.');
                 return;
             }
-            updateReservationTerms(item, { ...item.reservation_commercial, line_discount: { type: lineDiscountForm.type, value: reservationMoney(value), reason } });
-            setLineDiscountProductId(null);
+            updateReservationTerms(item, { line_discount: { type: lineDiscountForm.type, value: reservationMoney(value), reason } });
+            setLineDiscountForm(null);
             return;
         }
-        if (item && isSnapshotItem(item)) return;
+        if (item.credit_line_id != null && (!creditInvoiceContractsVerified || reservationIdentityMismatch || isSnapshotItem(item))) return;
         const amount = roundMoney(Number(lineDiscountForm.amount));
+        const reason = lineDiscountForm.reason.trim();
 
-        if (!item || !Number.isFinite(amount) || amount <= 0 || amount >= lineSubtotal(item) || lineDiscountForm.reason.trim() === '') {
+        if (!Number.isFinite(amount) || amount <= 0 || amount >= lineSubtotal(item) || reason === '') {
             setLineDiscountFormError('Ingresa un monto mayor que cero, menor que el subtotal y un motivo.');
             return;
         }
@@ -3585,26 +3609,22 @@ export default function POS({
             ? {
                 ...cartItem,
                 line_discount_amount: amount.toFixed(2),
-                line_discount_reason: lineDiscountForm.reason.trim(),
+                line_discount_reason: reason,
             }
             : cartItem));
-        setLineDiscountProductId(null);
-        setLineDiscountForm({ amount: '', reason: '', type: 'fixed' });
+        setLineDiscountForm(null);
         setLineDiscountFormError('');
     }
 
     function updateReservationTerms(item: CartItem, changes: ReservationCommercialChanges) {
-        const next = Object.keys(changes).length ? changes : undefined;
-        if (JSON.stringify(item.reservation_commercial) === JSON.stringify(next)) return;
+        if (Object.entries(changes).every(([field, value]) =>
+            JSON.stringify(item.reservation_commercial?.[field as keyof ReservationCommercialChanges]) === JSON.stringify(value))) return;
         renewOperationKeyAfterFailedMutation();
-        setCart((items) => items.map((line) => cartLineId(line) === cartLineId(item)
-            ? { ...line, reservation_commercial: next } : line));
+        setCart((items) => editReservationLine(items, cartLineId(item), changes));
     }
 
     function restoreReservationTerm(item: CartItem, field: keyof ReservationCommercialChanges) {
-        const changes = { ...item.reservation_commercial };
-        delete changes[field];
-        updateReservationTerms(item, changes);
+        updateReservationTerms(item, { [field]: undefined });
     }
 
     function clearLineDiscount(lineId: string) {
@@ -3965,7 +3985,7 @@ export default function POS({
         };
     }
 
-    function requestLastCustomerPrice(product: Product) {
+    function requestLastCustomerPrice(product: Product, lineId: string) {
         if (!price_settings.remember_last_customer_product_price || !data.customer.id || data.customer.doc_number === 'CF' || data.customer.consumidor_final) {
             return;
         }
@@ -3982,7 +4002,8 @@ export default function POS({
                 }
 
                 setCart((items) => items.map((item) => (
-                    item.product.id === product.id && item.price_source === 'price_list'
+                    cartLineId(item) === lineId && item.credit_line_id == null
+                        && item.product.id === product.id && item.price_source === 'price_list'
                         ? {
                             ...item,
                             unit_price: String(payload.price),
@@ -4035,7 +4056,7 @@ export default function POS({
         setErrorMessage('');
         saveRecentProduct(product);
         if (!existing) {
-            requestLastCustomerPrice(product);
+            requestLastCustomerPrice(product, cartLineId(nextItems[0]));
         }
 
         return true;
@@ -4145,7 +4166,7 @@ export default function POS({
             return {
                 ...item,
                 unit_price: price.price,
-                original_price: price.price,
+                original_price: item.credit_line_id == null ? price.price : item.original_price,
                 price_type_id: price.priceTypeId ?? priceTypeId,
                 price_source: 'price_list',
                 manual_price: false,
@@ -4191,6 +4212,10 @@ export default function POS({
                 return item;
             }
 
+            if (item.credit_line_id != null) {
+                return { ...item, unit_price: item.original_price, price_type_id: null,
+                    price_source: 'credit_reservation', manual_price: false, price_warning: null };
+            }
             const price = priceFromList(item.product, item.price_type_id, default_price_type_id);
 
             return {
@@ -4215,7 +4240,7 @@ export default function POS({
         if (item && isSnapshotItem(item)) {
             const unit_price = manualPriceDraft.unitPrice.trim();
             if (!canUseManualPrice || !canEditReservationTerms(item) || !/^\d+(?:\.\d{1,2})?$/.test(unit_price) || Number(unit_price) <= 0) return;
-            updateReservationTerms(item, { ...item.reservation_commercial, unit_price: reservationMoney(unit_price) });
+            updateReservationTerms(item, { unit_price: reservationMoney(unit_price) });
             closeManualPriceModal();
             return;
         }
@@ -5879,9 +5904,11 @@ export default function POS({
         };
     }, [draftKey, quotation_edit_source]);
 
-    useEffect(() => {
+    useLayoutEffect(() => {
         cartRef.current = cart;
+    }, [cart]);
 
+    useEffect(() => {
         const queued = pendingQuantityAction.current;
         if (!queued) return;
         pendingQuantityAction.current = null;
@@ -7421,7 +7448,7 @@ export default function POS({
                                                     {canEditReservationTerms(item) && (priceEdited || lineDiscountEdited) && (
                                                         <button type="button" title="Restaurar precio y descuento de línea heredados"
                                                             className="text-slate-600 hover:text-slate-900"
-                                                            onClick={() => updateReservationTerms(item, {})}>Restaurar</button>
+                                                            onClick={() => updateReservationTerms(item, { unit_price: undefined, line_discount: undefined })}>Restaurar</button>
                                                     )}
                                                     <details key={creditInvoiceContractRefresh} className="group min-w-0 text-slate-500 open:basis-full">
                                                         <summary className="cursor-pointer">
@@ -8465,17 +8492,21 @@ export default function POS({
                 </div>
             )}
 
-            {lineDiscountProductId !== null && (
+            {lineDiscountForm && selectedDiscountLine && (
                 <div className="fixed inset-0 z-[90] flex items-center justify-center bg-slate-950/50 p-4 backdrop-blur-sm">
-                    <section className="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-6 shadow-2xl">
+                    <section key={lineDiscountForm.lineId} className="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-6 shadow-2xl">
                         <h2 className="text-lg font-semibold text-slate-950">Descuento de línea</h2>
+                        <p className="mt-1 break-words text-sm font-semibold text-slate-900">
+                            {selectedDiscountLine.product.name}
+                            {selectedDiscountLine.credit_line_id != null && ` · Reserva ${selectedDiscountLine.credit_receipt_number ?? selectedDiscountLine.credit_line_id}`}
+                        </p>
                         <p className="mt-1 text-sm text-slate-600">Se descuenta del subtotal de este producto sin cambiar su precio unitario.</p>
                         <div className="mt-5 space-y-4">
-                            {cart.some((item) => cartLineId(item) === lineDiscountProductId && canEditReservationTerms(item)) && (
+                            {canEditReservationTerms(selectedDiscountLine) && (
                                 <label className="block text-sm font-semibold text-slate-700">
                                     Tipo de descuento
                                     <select value={lineDiscountForm.type}
-                                        onChange={(event) => setLineDiscountForm((current) => ({ ...current, type: event.target.value as SaleDiscount['type'] }))}
+                                        onChange={(event) => setLineDiscountForm({ ...lineDiscountForm, type: event.target.value as SaleDiscount['type'] })}
                                         className="mt-1 w-full rounded-xl border-slate-300 text-sm">
                                         <option value="fixed">Monto fijo</option>
                                         <option value="percent">Porcentaje</option>
@@ -8485,16 +8516,16 @@ export default function POS({
                             )}
                             <label className="block">
                                 <span className="text-sm font-semibold text-slate-700">{lineDiscountForm.type === 'percent' ? 'Porcentaje' : 'Monto fijo'}</span>
-                                <input type="number" min={useReservationV2 ? '0' : '0.01'} step="0.01" value={lineDiscountForm.amount} onChange={(event) => setLineDiscountForm((current) => ({ ...current, amount: limitDecimalPlaces(event.target.value, 2) }))} className="mt-1 h-11 w-full rounded-xl border-slate-300 text-right text-sm font-semibold text-slate-900 focus:border-orange-400 focus:ring-4 focus:ring-orange-100" />
+                                <input type="number" min={canEditReservationTerms(selectedDiscountLine) ? '0' : '0.01'} step="0.01" value={lineDiscountForm.amount} onChange={(event) => setLineDiscountForm({ ...lineDiscountForm, amount: limitDecimalPlaces(event.target.value, 2) })} className="mt-1 h-11 w-full rounded-xl border-slate-300 text-right text-sm font-semibold text-slate-900 focus:border-orange-400 focus:ring-4 focus:ring-orange-100" />
                             </label>
                             <label className="block">
                                 <span className="text-sm font-semibold text-slate-700">Motivo</span>
-                                <textarea value={lineDiscountForm.reason} onChange={(event) => setLineDiscountForm((current) => ({ ...current, reason: event.target.value }))} rows={3} className="mt-1 w-full rounded-xl border-slate-300 text-sm text-slate-900 focus:border-orange-400 focus:ring-4 focus:ring-orange-100" />
+                                <textarea value={lineDiscountForm.reason} onChange={(event) => setLineDiscountForm({ ...lineDiscountForm, reason: event.target.value })} rows={3} className="mt-1 w-full rounded-xl border-slate-300 text-sm text-slate-900 focus:border-orange-400 focus:ring-4 focus:ring-orange-100" />
                             </label>
                             {lineDiscountFormError && <div className="rounded-xl border border-red-100 bg-red-50 px-4 py-3 text-sm font-semibold text-red-700">{lineDiscountFormError}</div>}
                         </div>
                         <div className="mt-5 flex justify-end gap-2">
-                            <button type="button" onClick={() => setLineDiscountProductId(null)} className="rounded-xl border border-slate-300 bg-white px-4 py-2 text-sm font-semibold text-slate-700 hover:bg-slate-50">Cancelar</button>
+                            <button type="button" onClick={() => setLineDiscountForm(null)} className="rounded-xl border border-slate-300 bg-white px-4 py-2 text-sm font-semibold text-slate-700 hover:bg-slate-50">Cancelar</button>
                             <button type="button" onClick={applyLineDiscount} className="rounded-xl bg-orange-600 px-4 py-2 text-sm font-semibold text-white shadow-sm hover:bg-orange-700">Aplicar descuento</button>
                         </div>
                     </section>

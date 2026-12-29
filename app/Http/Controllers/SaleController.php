@@ -499,7 +499,6 @@ class SaleController extends Controller
         $paymentMethods = CheckoutPaymentMethods::codesForCountry($country);
 
         $data = $request->validate([
-            ...$this->reservationCommercialRules(),
             'note' => ['nullable', 'string', 'max:2000'],
             'idempotency_key' => ['required', 'string', 'min:8', 'max:120'],
             'trace_id' => ['nullable', 'uuid'],
@@ -548,6 +547,8 @@ class SaleController extends Controller
             'items.*.credit_line_id' => ['nullable', 'integer', 'exists:credit_receipt_lines,id'],
             'items.*.line_discount_amount' => ['nullable', 'numeric', 'decimal:0,2', 'min:0'],
             'items.*.line_discount_reason' => ['nullable', 'string', 'max:1000'],
+            // Validate every product before optional overrides so Laravel preserves cart order.
+            ...$this->reservationCommercialRules(),
             'discount' => ['nullable', $request->integer('reservation_invoice_version') === 2 ? 'array:type,value,reason' : 'array'],
             'discount.type' => ['required_with:discount', 'in:fixed,percent'],
             'discount.value' => ['required_with:discount', 'numeric', 'decimal:0,2', $request->integer('reservation_invoice_version') === 2 ? 'min:0' : 'gt:0'],
@@ -1092,8 +1093,19 @@ class SaleController extends Controller
                     ]);
                 }
                 foreach ($saleLines as $index => &$line) {
-                    $line['definitive'] = $commercialTotals['lines'][$index]['definitive'];
-                    $line['credit_plan_line'] = $commercialTotals['lines'][$index]['plan'];
+                    $settled = $commercialTotals['lines'][$index];
+                    $plan = $settled['plan'];
+                    if (($plan['credit_line_id'] ?? null) !== $line['credit_line']?->id
+                        || ($plan !== null && ($plan['product_id'] !== (int) $line['product']->id
+                            || ProductQuantityPolicy::compare($plan['quantity'], $line['quantity']) !== 0))) {
+                        throw ValidationException::withMessages(['items' => 'Los importes no corresponden a la línea de reserva facturada.']);
+                    }
+                    $line['definitive'] = $settled['definitive'];
+                    $line['credit_plan_line'] = $plan;
+                    // The current list price is a validation reference, not the original reservation price.
+                    if (isset($plan['original'])) {
+                        $line['original_price'] = $plan['original']['unit_price'];
+                    }
                 }
                 unset($line);
                 $discount = $commercialTotals['discount'];
@@ -2656,7 +2668,6 @@ class SaleController extends Controller
     {
         abort_unless(module_enabled('pos') && Credits::reservationsEnabled(currentBusinessId()), 403);
         $data = $request->validate([
-            ...$this->reservationCommercialRules(),
             'reservation_invoice_version' => ['required', 'integer', 'in:2'],
             'customer_id' => ['required', 'integer'],
             'branch_id' => ['nullable', 'integer'],
@@ -2670,6 +2681,8 @@ class SaleController extends Controller
             'items.*.manual_price' => ['nullable', 'boolean'],
             'items.*.line_discount_amount' => ['nullable', 'numeric', 'decimal:0,2', 'min:0'],
             'items.*.line_discount_reason' => ['nullable', 'string', 'max:1000'],
+            // Match checkout order, including ordinary products interleaved with reservations.
+            ...$this->reservationCommercialRules(),
             'discount' => ['nullable', 'array:type,value,reason', 'required_array_keys:type,value,reason'],
             'discount.type' => ['in:fixed,percent'],
             'discount.value' => ['numeric', 'decimal:0,2', 'min:0'],
@@ -2697,6 +2710,9 @@ class SaleController extends Controller
                 $quantity = ProductQuantityPolicy::positive($product, $item['quantity']);
                 $creditLine = null;
                 $planLine = $planByLine->get($item['credit_line_id'] ?? 0);
+                if (isset($item['credit_line_id']) && ! $planLine) {
+                    throw ValidationException::withMessages(['items' => 'No se encontró el detalle de reserva para este producto.']);
+                }
                 if ($planLine) {
                     $creditLine = CreditReceiptLine::query()->with('receipt:id,customer_id')->findOrFail($planLine['credit_line_id']);
                     if ((int) $creditLine->receipt?->customer_id !== (int) $customer->id || (int) $planLine['product_id'] !== (int) $product->id) {
