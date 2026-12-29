@@ -12,6 +12,7 @@ import { compressImage } from '@/lib/images';
 import { evaluateAssistantPricing } from '@/lib/assistantPricing';
 import { t } from '@/lib/i18n';
 import { useToast } from '@/hooks/useToast';
+import type { TenantFeatures } from '@/types';
 import { formatCurrency } from '@/utils/currency';
 import { limitDecimalPlaces } from '@/utils/decimalInput';
 import { Head, Link, router, useForm, usePage } from '@inertiajs/react';
@@ -42,7 +43,7 @@ type Product = {
     stock: number | string;
     min_stock: number | string;
     allow_decimal_quantity: boolean;
-    requires_manual_billing_control?: boolean;
+    requires_manual_billing_control: boolean;
     location: string | null;
     is_active: boolean;
     image_url: string | null;
@@ -346,6 +347,7 @@ export default function ProductIndex({
     use_product_images?: boolean;
 }) {
     const page = usePage();
+    const manualBillingEnabled = (page.props.features as TenantFeatures | undefined)?.manual_billing_control_enabled === true;
     const business = page.props.business as { country?: string | null } | null;
     const auth = page.props.auth as { user?: { is_super_admin?: boolean }; permissions?: string[] } | undefined;
     const isSuperAdmin = Boolean(auth?.user?.is_super_admin);
@@ -435,6 +437,13 @@ export default function ProductIndex({
         return evaluateAssistantPricing(data.cost_price, prices);
     }, [activeBranch, canViewAssistantCosts, data.cost_price, data.name, data.prices, data.sale_price, editing?.id, priceTypes, pricingScope]);
 
+    function productPayload(formData: ProductForm) {
+        const { requires_manual_billing_control, ...fields } = formData;
+        return manualBillingEnabled && typeof requires_manual_billing_control === 'boolean'
+            ? { ...fields, requires_manual_billing_control }
+            : fields;
+    }
+
     function submit(event: FormEvent) {
         event.preventDefault();
 
@@ -444,7 +453,7 @@ export default function ProductIndex({
 
         if (editing) {
             transform((formData) => ({
-                ...formData,
+                ...productPayload(formData),
                 _method: 'put',
             }));
 
@@ -463,7 +472,7 @@ export default function ProductIndex({
         createSubmissionLockedRef.current = true;
 
         transform((formData) => ({
-            ...formData,
+            ...productPayload(formData),
             idempotency_key: idempotencyKey,
         }));
 
@@ -515,7 +524,7 @@ export default function ProductIndex({
             stock: String(product.stock),
             min_stock: String(product.min_stock),
             allow_decimal_quantity: product.allow_decimal_quantity,
-            requires_manual_billing_control: product.requires_manual_billing_control ?? false,
+            requires_manual_billing_control: product.requires_manual_billing_control,
             location: product.location ?? '',
             is_active: product.is_active,
             image: null,
@@ -989,7 +998,21 @@ export default function ProductIndex({
                         <input type="checkbox" checked={data.allow_decimal_quantity} onChange={(event) => setData('allow_decimal_quantity', event.target.checked)} className="mt-0.5 rounded border-slate-300 text-orange-600 focus:ring-orange-500" />
                         <span><span className="font-semibold text-slate-900">Permitir cantidades decimales</span><span className="mt-1 block text-xs text-slate-500">Permite fracciones de hasta cuatro decimales en operaciones de inventario habilitadas.</span></span>
                     </label>
-                        <label className="flex items-start gap-2 text-sm text-slate-700"><input type="checkbox" checked={data.requires_manual_billing_control} onChange={(event) => setData('requires_manual_billing_control', event.target.checked)} className="mt-0.5 rounded border-slate-300 text-orange-600 focus:ring-orange-500" /><span><span className="font-medium">Requiere control manual de facturación</span><span className="block text-xs text-slate-500">Se captura al finalizar ventas sólo si el tenant lo habilitó.</span></span></label>
+                    {manualBillingEnabled && (
+                        <label className="flex items-start gap-3 rounded-xl border border-slate-200 bg-slate-50 p-3 text-sm text-slate-700">
+                            <input
+                                type="checkbox"
+                                checked={data.requires_manual_billing_control}
+                                onChange={(event) => setData('requires_manual_billing_control', event.target.checked)}
+                                className="mt-0.5 rounded border-slate-300 text-orange-600 focus:ring-orange-500"
+                            />
+                            <span>
+                                <span className="font-semibold text-slate-900">Requiere control manual de facturación</span>
+                                <span className="mt-1 block text-xs text-slate-500">Se registra al finalizar la venta.</span>
+                            </span>
+                        </label>
+                    )}
+                    <InputError message={errors.requires_manual_billing_control} className="mt-2" />
 
                     <div className="grid grid-cols-2 gap-3">
                         <div>

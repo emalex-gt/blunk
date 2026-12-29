@@ -308,6 +308,7 @@ class HandleInertiaRequests extends Middleware
             'credit_collections_available' => false,
             'supplier_payables_enabled' => false,
             'supplier_payables_readable' => false,
+            'manual_billing_control_enabled' => false,
             'manual_billing_readable' => false,
             'payment_confirmations_readable' => false,
             'payment_confirmations_report_enabled' => false,
@@ -345,7 +346,8 @@ class HandleInertiaRequests extends Middleware
         $creditReservationsEnabled = $hasModule('credits') && (bool) ($settings?->enable_credit_reservations);
         $confirmations = app(PaymentConfirmationService::class);
         $country = $business?->country ?? 'GT';
-        $manualBillingReadable = $hasModule('pos') && (bool) $settings?->manual_billing_control_enabled;
+        $manualBillingEnabled = $hasModule('pos') && (bool) $settings?->manual_billing_control_enabled;
+        $manualBillingReadable = $manualBillingEnabled;
         $inventoryOpenings = false;
         if (! $manualBillingReadable && $hasModule('pos') && in_array('manual_billing.view', $permissions, true)) {
             $branch = BranchInventory::branchesEnabled($businessId)
@@ -368,6 +370,7 @@ class HandleInertiaRequests extends Middleware
                 && Credits::collectionsAvailable($businessId),
             'supplier_payables_enabled' => (bool) ($settings?->supplier_payables_enabled),
             'supplier_payables_readable' => $settings?->supplier_payables_enabled || SupplierPayablesService::readable($businessId),
+            'manual_billing_control_enabled' => $manualBillingEnabled,
             'manual_billing_readable' => (bool) $manualBillingReadable,
             'payment_confirmations_readable' => in_array('payment_confirmations.view', $permissions, true)
                 && $confirmations->availableForMenu(auth()->user(), $businessId, $country, $settings, $modules),

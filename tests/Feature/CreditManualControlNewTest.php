@@ -306,7 +306,12 @@ class CreditManualControlNewTest extends TestCase
         $this->assertSame($marked->id, $snapshot['items'][0]['product_id']);
         $marked->update(['requires_manual_billing_control' => false, 'name' => 'Nombre cambiado']);
         $unmarked->update(['requires_manual_billing_control' => true]);
-        $this->get(route('manual-billing.index'))->assertOk();
+        $this->get(route('manual-billing.index'))->assertOk()->assertInertia(fn (Assert $page) => $page
+            ->has('controls.data', 1)->where('controls.data.0.id', $control->id));
+        $this->get(route('manual-billing.inventory', ['state' => 'pending']))->assertInertia(fn (Assert $page) => $page
+            ->has('rows', 0));
+        $csv = $this->get(route('manual-billing.inventory.export', ['state' => 'pending']))->streamedContent();
+        $this->assertStringNotContainsString('Nombre cambiado', $csv);
         $this->assertSame($snapshot, $control->refresh()->snapshot);
         $this->assertSame([$marked->id], $control->items()->pluck('product_id')->all());
     }
@@ -534,6 +539,9 @@ class CreditManualControlNewTest extends TestCase
 
         $business->tenantSetting()->update(['manual_billing_control_enabled' => false]);
         $this->get(route('manual-billing.index', $filters))->assertInertia(fn (Assert $page) => $page
+            ->where('features.manual_billing_control_enabled', false)
+            ->where('features.manual_billing_readable', true)
+            ->where('features.manual_billing_inventory_readable', true)
             ->has('controls.data', 1)->where('enabled', false)->where('canConfirm', false)->where('canSkip', false));
         $this->post(route('manual-billing.resolve', $control), ['status' => 'confirmed'])->assertNotFound();
         $this->assertSame('pending', $control->refresh()->status);
@@ -602,6 +610,21 @@ class CreditManualControlNewTest extends TestCase
         }
         $this->post(route('manual-billing.adjust'), $payload)->assertSessionHasNoErrors();
         $candidate->update(['requires_manual_billing_control' => false]);
+
+        $this->get(route('manual-billing.inventory'))->assertInertia(fn (Assert $page) => $page
+            ->has('rows', 15)->where('rows.0.opening_quantity', '0.0000'));
+        $csv = $this->get(route('manual-billing.inventory.export'))->assertDownload('inventario-control.csv')->streamedContent();
+        $this->assertStringContainsString('Selector 01', $csv);
+        foreach (['Selector 16', 'Selector 00 ajeno', 'Selector 98 privado', 'Selector 99 privado'] as $name) {
+            $this->assertStringNotContainsString($name, $csv);
+        }
+        foreach ([['search' => 'Selector 16'], ['state' => 'adjusted']] as $stockFilters) {
+            $this->get(route('manual-billing.inventory', $stockFilters))->assertInertia(fn (Assert $page) => $page
+                ->has('rows', 0));
+            $csv = $this->get(route('manual-billing.inventory.export', $stockFilters))->streamedContent();
+            $this->assertStringNotContainsString('Selector 16', $csv);
+        }
+        $this->getJson(route('manual-billing.inventory.products', ['search' => 'Selector 16']))->assertJsonCount(0, 'data');
 
         $filters = ['tab' => 'adjustments', 'search' => 'Selector 16'];
         $this->get(route('manual-billing.inventory', $filters))->assertInertia(fn (Assert $page) => $page
@@ -859,6 +882,8 @@ class CreditManualControlNewTest extends TestCase
         $this->assertDatabaseCount('manual_billing_adjustments', 0);
         $this->actingAs($owner->fresh())->get(route('manual-billing.inventory', ['search' => 'Primero']))->assertOk()
             ->assertInertia(fn (Assert $page) => $page->where('enabled', false)->where('canAdjust', false)
+                ->where('features.manual_billing_control_enabled', false)
+                ->where('features.manual_billing_readable', false)
                 ->where('features.manual_billing_inventory_readable', true)->where('rows.0.stock_control', '2.1250'));
         $this->get(route('manual-billing.inventory.export'))->assertDownload('inventario-control.csv');
         $this->getJson(route('manual-billing.inventory.products'))->assertNotFound();

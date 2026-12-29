@@ -74,6 +74,7 @@ class ProductController extends Controller
                 'stock',
                 'min_stock',
                 'allow_decimal_quantity',
+                'requires_manual_billing_control',
                 'location',
                 'is_active',
                 'image_url',
@@ -293,6 +294,11 @@ class ProductController extends Controller
         DB::transaction(function () use ($request, $product, $useProductImages) {
             Credits::lockInventoryConfiguration((int) $product->business_id);
 
+            if ($request->has('requires_manual_billing_control')) {
+                $product = Product::query()->where('business_id', $product->business_id)
+                    ->lockForUpdate()->findOrFail($product->id);
+            }
+
             $data = $this->validatedProduct($request, $product);
             $prices = $data['prices'] ?? [];
             $categoryName = $data['category_name'] ?? null;
@@ -470,6 +476,7 @@ class ProductController extends Controller
 
         $data = $request->validate($rules, [
             'name.required' => 'El nombre es obligatorio.',
+            'requires_manual_billing_control.boolean' => 'Indica si el producto requiere control manual de facturación.',
             'image.max' => 'La imagen no debe superar los 5MB después de comprimirse.',
         ]);
         $data['code'] = $this->normalizeProductCode($data['code'] ?? null);
@@ -487,7 +494,20 @@ class ProductController extends Controller
         }
         $data['brand_id'] = $data['brand_id'] ?? null;
         $data['allow_decimal_quantity'] = (bool) ($data['allow_decimal_quantity'] ?? $product?->allow_decimal_quantity ?? false);
-        $data['requires_manual_billing_control'] = (bool) ($data['requires_manual_billing_control'] ?? $product?->requires_manual_billing_control ?? false);
+        $currentControl = (bool) $product?->requires_manual_billing_control;
+        $requestedControl = (bool) ($data['requires_manual_billing_control'] ?? $currentControl);
+        if ($requestedControl !== $currentControl
+            && (! module_enabled('pos') || ! tenantSetting('manual_billing_control_enabled', false))) {
+            throw ValidationException::withMessages([
+                'requires_manual_billing_control' => 'El control manual de facturación no está habilitado para este negocio.',
+            ]);
+        }
+        if ($product && $requestedControl === $currentControl) {
+            unset($data['requires_manual_billing_control']);
+        } else {
+            $data['requires_manual_billing_control'] = $requestedControl;
+        }
+
         $quantityProduct = new Product(['allow_decimal_quantity' => $data['allow_decimal_quantity']]);
         $data['stock'] = ProductQuantityPolicy::absolute($quantityProduct, $data['stock']);
         $data['min_stock'] = ProductQuantityPolicy::absolute($quantityProduct, $data['min_stock']);

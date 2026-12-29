@@ -57,20 +57,17 @@ class ManualBillingInventory
                 SUM(movement.quantity) FILTER (WHERE movement.type IN ('transfer_in', 'transfer_out', 'transfer_cancellation_in', 'transfer_cancellation_out')) AS transfers
             ")->groupBy('movement.product_id');
 
-        return Product::query()->where('products.business_id', $branch->business_id)
-            ->leftJoinSub($this->eligibleProducts($branch)->select('products.id'), 'eligible', 'eligible.id', '=', 'products.id')
+        return $this->eligibleProducts($branch)
             ->leftJoinSub($openings, 'opening', 'opening.product_id', '=', 'products.id')
             ->leftJoinSub($controls, 'controls', 'controls.product_id', '=', 'products.id')
             ->leftJoinSub($adjustments, 'adjustments', 'adjustments.product_id', '=', 'products.id')
             ->leftJoinSub($movements, 'movements', 'movements.product_id', '=', 'products.id')
             ->leftJoin('product_branch_stocks as stock', fn ($join) => $join->on('stock.product_id', '=', 'products.id')
                 ->on('stock.business_id', '=', 'products.business_id')->where('stock.branch_id', $branch->id))
-            ->where(fn ($query) => $query->whereNotNull('eligible.id')
-                ->orWhereNotNull('opening.product_id')->orWhereNotNull('controls.product_id')->orWhereNotNull('adjustments.product_id'))
             ->select(['products.id', 'products.name', 'products.code', 'products.barcode', 'opening.effective_at as opening_at'])
             ->withCasts(['eligible_for_opening' => 'boolean'])
             ->selectRaw('
-                (eligible.id IS NOT NULL AND opening.product_id IS NULL) AS eligible_for_opening,
+                (opening.product_id IS NULL) AS eligible_for_opening,
                 ROUND(COALESCE(stock.stock, 0), 4) AS physical_stock,
                 ROUND(COALESCE(controls.pending, 0), 4) AS pending,
                 ROUND(COALESCE(controls.confirmed, 0), 4) AS confirmed,

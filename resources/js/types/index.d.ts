@@ -36,6 +36,7 @@ export interface TenantSettings {
 }
 
 export interface TenantFeatures {
+    manual_billing_control_enabled: boolean;
     enable_credit_sales: boolean;
     enable_credit_reservations: boolean;
     reserve_stock_on_credit_reservations: boolean;

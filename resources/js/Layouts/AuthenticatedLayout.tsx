@@ -38,6 +38,7 @@ type TenantFeatures = {
     credit_collections_available?: boolean;
     supplier_payables_enabled?: boolean;
     supplier_payables_readable?: boolean;
+    manual_billing_control_enabled?: boolean;
     manual_billing_readable?: boolean;
     payment_confirmations_readable?: boolean;
     payment_confirmations_report_enabled?: boolean;
