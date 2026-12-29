@@ -714,6 +714,10 @@ class RouteExternalDeliveryReconciliationTest extends TestCase
             'date_from' => $originalSession->opened_at->copy()->timezone($zone)->toDateString(),
             'date_to' => $refund->refunded_at->copy()->timezone($zone)->toDateString(),
         ];
+        $this->as($actor, $business)->get(route('reports.profit', $reportScope))->assertOk()
+            ->assertInertia(fn (Assert $page) => $page->where('rows.total', 0)
+                ->where('profitOverview.revenue', 0)->where('profitOverview.refunds', 0)
+                ->where('profitOverview.profit', null));
         $this->as($actor, $business)
             ->get(route('reports.daily', [...$reportScope, 'payment_method' => 'cash']))
             ->assertOk()

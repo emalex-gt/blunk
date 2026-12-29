@@ -1260,18 +1260,25 @@ class ReportController extends Controller
         $business = Business::query()->findOrFail(currentBusinessId());
         [$scope, $branches] = BranchReportScope::selected($request, $business->id);
         $range = ReportDateRange::forReport($request, $business);
-        $group = $request->validate(['group_by' => ['nullable', 'in:detail,day,month']])['group_by'] ?? 'detail';
+        $filters = $request->validate([
+            'group_by' => ['nullable', 'in:detail,day,month'],
+            'coverage' => ['nullable', 'in:incomplete'],
+        ]);
+        $group = $filters['group_by'] ?? 'detail';
         $zone = tenantTimezone($business);
         $currency = $business->currency;
-        $report = new SalesProfitReport($scope, $range);
+        $report = new SalesProfitReport($scope, $range, $currency);
         $facts = $report->facts();
-        $totals = $report->totals($facts);
-        $expenses = $report->expenses();
-        $verifiableDifference = $totals->supported_cost === null ? null
-            : bcsub($totals->supported_revenue, $totals->supported_cost, 2);
+        $overview = $report->overview($report->totals($facts), $report->expenses());
+        $incompleteOnly = $group === 'detail' && ($filters['coverage'] ?? null) === 'incomplete';
+        $overview['incompleteOnly'] = $incompleteOnly;
+        $currency = $overview['currency'] ?? 'Monedas distintas';
         $percent = static fn ($value, $base) => $value !== null && (float) $base > 0 ? round((float) $value / (float) $base * 100, 2) : null;
         $page = $request->attributes->get('administrative_report_export') ? 1 : null;
         if ($group === 'detail') {
+            if ($incompleteOnly) {
+                $facts->where('verified', false);
+            }
             $rows = $facts->orderByDesc('recognized_at')->orderByDesc('id')
                 ->paginate($this->administrativeReportPerPage($request), page: $page)->withQueryString()
                 ->through(fn ($row) => [
@@ -1281,61 +1288,62 @@ class ReportController extends Controller
                     'cost' => $row->verified ? (float) $row->historical_cost : null,
                     'profit' => $row->verified ? (float) bcsub($row->total, $row->historical_cost, 2) : null,
                     'margin' => $row->verified ? $percent(bcsub($row->total, $row->historical_cost, 2), $row->total) : null,
-                    'basis' => match (true) {
-                        $row->verified => 'Importes registrados y costo histórico',
-                        (float) $row->unallocated_refunds > 0 => 'Devolución sin desglose de ingreso y costo',
-                        (int) $row->lines === 0 || (int) $row->lines !== (int) $row->costed_lines => 'Costo histórico insuficiente',
-                        default => 'Detalle de venta sin conciliar',
-                    },
-                    'currency' => $currency,
+                    'basis' => $report->basis($row),
+                    'currency' => $row->currency,
                 ]);
-            $columns = ['number' => 'No. venta', 'date' => 'Fecha reconocida local', 'customer' => 'Cliente',
-                'total' => 'Venta registrada', 'cost' => 'Costo histórico', 'profit' => 'Diferencia registrada',
-                'margin' => 'Margen registrado %', 'basis' => 'Base', 'currency' => 'Moneda'];
+            $columns = ['number' => 'No. venta', 'date' => 'Fecha local reconocida', 'customer' => 'Cliente',
+                'total' => 'Venta', 'cost' => 'Costo histórico', 'profit' => 'Utilidad bruta',
+                'margin' => 'Margen bruto %', 'basis' => 'Base comercial', 'currency' => 'Moneda fiscal o del negocio'];
         } else {
             $rows = $report->grouped($facts, $group, $zone)->paginate($this->administrativeReportPerPage($request), page: $page)
-                ->withQueryString()->through(function ($row) use ($currency, $percent) {
-                    $difference = $row->supported_cost === null ? null : bcsub($row->supported_revenue, $row->supported_cost, 2);
+                ->withQueryString()->through(function ($row) use ($percent, $business) {
+                    $comparable = (int) $row->currency_count === 1 && $row->currency === $business->currency;
+                    $difference = ! $comparable || $row->supported_cost === null ? null : bcsub($row->supported_revenue, $row->supported_cost, 2);
 
                     return [
-                        'date' => $row->period, 'total' => (float) $row->revenue, 'count' => (int) $row->sale_count,
-                        'cost' => $row->supported_cost === null ? null : (float) $row->supported_cost,
+                        'date' => $row->period, 'total' => $comparable ? (float) $row->revenue : null, 'count' => (int) $row->sale_count,
+                        'cost' => $difference === null ? null : (float) $row->supported_cost,
                         'profit' => $difference === null ? null : (float) $difference,
-                        'margin' => $percent($difference, $row->supported_revenue), 'unsupported' => (float) $row->unsupported_revenue,
-                        'currency' => $currency,
+                        'margin' => $percent($difference, $row->supported_revenue), 'unsupported' => $comparable ? (float) $row->unsupported_revenue : null,
+                        'currency' => (int) $row->currency_count === 1 ? $row->currency : 'Monedas distintas',
                     ];
                 });
-            $columns = ['date' => 'Inicio del período', 'count' => 'Ventas', 'total' => 'Ventas registradas',
-                'cost' => 'Costo histórico verificable', 'profit' => 'Diferencia verificable',
-                'margin' => 'Margen registrado %', 'unsupported' => 'Ventas sin base suficiente', 'currency' => 'Moneda'];
+            $columns = ['date' => 'Inicio del período', 'count' => 'Ventas', 'total' => 'Ventas totales',
+                'cost' => 'Costo histórico evaluable', 'profit' => 'Utilidad bruta calculada',
+                'margin' => 'Margen bruto %', 'unsupported' => 'Ventas sin información suficiente', 'currency' => 'Moneda'];
         }
 
         return $this->report('Utilidades', 'reports.profit', collect($columns)->map(fn ($label, $key) =>
             ['key' => $key, 'label' => $label] + (in_array($key, ['total', 'cost', 'profit', 'margin', 'unsupported'], true)
                 ? ['type' => 'number', 'decimals' => 2, 'missing' => 'No determinado'] : []))->values()->all(), $rows, [
             'filters' => ['date_from' => $range->dateFrom, 'date_to' => $range->dateTo,
-                'branch_id' => $scope->branch->id, 'group_by' => $group],
+                'branch_id' => $scope->branch->id, 'group_by' => $group, ...($incompleteOnly ? ['coverage' => 'incomplete'] : [])],
+            'profitOverview' => $overview,
             'reportFields' => [
                 'branch_id' => ['label' => 'Sucursal', 'options' => $branches],
                 'group_by' => ['label' => 'Agrupar por', 'options' => ['detail' => 'Venta', 'day' => 'Día', 'month' => 'Mes']],
             ],
             'summary' => [
-                ['label' => "Ventas registradas · $currency", 'value' => (float) $totals->revenue],
-                ['label' => "Costo histórico verificable · $currency", 'value' => $totals->supported_cost === null ? null : (float) $totals->supported_cost, 'missing' => 'No determinado'],
-                ['label' => "Diferencia verificable sobre importes registrados · $currency", 'value' => $verifiableDifference === null ? null : (float) $verifiableDifference, 'missing' => 'No determinada'],
-                ['label' => 'Margen sobre importes registrados %', 'value' => $percent($verifiableDifference, $totals->supported_revenue), 'missing' => 'No determinado'],
-                ['label' => 'Ventas con base suficiente', 'value' => $totals->verified_sales.' / '.$totals->sale_count],
-                ['label' => 'Líneas con costo histórico', 'value' => $totals->known_cost_lines.' / '.$totals->total_lines],
-                ['label' => "Ventas sin base suficiente · $currency", 'value' => (float) $totals->unsupported_revenue],
-                ['label' => "Devoluciones sin desglose comercial · $currency", 'value' => (float) $totals->unallocated_refunds],
-                ['label' => "Gastos operativos registrados · $currency", 'value' => (float) $expenses],
-                ['label' => "Resultado registrado después de gastos · $currency", 'value' => $verifiableDifference !== null
-                    && (int) $totals->verified_sales === (int) $totals->sale_count
-                    ? (float) bcsub($verifiableDifference, $expenses, 2) : 'No determinado'],
+                ['label' => "Ventas totales registradas · $currency", 'value' => $overview['revenue'], 'missing' => 'No determinado'],
+                ['label' => "Costo de mercadería vendida (histórico evaluable) · $currency", 'value' => $overview['cost'], 'missing' => 'No determinado'],
+                ['label' => "Utilidad bruta calculada sobre ventas evaluables · $currency", 'value' => $overview['profit'], 'missing' => 'No determinada'],
+                ['label' => 'Margen bruto sobre ventas evaluables %', 'value' => $overview['margin'], 'missing' => 'No determinado'],
+                ['label' => 'Ventas evaluables', 'value' => $overview['verified'].' / '.$overview['sales']],
+                ['label' => 'Líneas con costo histórico', 'value' => $overview['costedLines'].' / '.$overview['lines']],
+                ['label' => "Ventas sin información suficiente · $currency", 'value' => $overview['unsupported'], 'missing' => 'No determinado'],
+                ['label' => "Devoluciones sin desglose comercial · $currency", 'value' => $overview['refunds'], 'missing' => 'No determinado'],
+                ['label' => 'Gastos operativos registrados · '.$overview['expenseCurrency'], 'value' => $overview['expenses']],
+                ['label' => "Resultado después de gastos · $currency", 'value' => $overview['result'] ?? 'No determinado'],
                 ['label' => 'Utilidad bruta y margen sobre base fiscal neta', 'value' => 'No determinados'],
+                ['label' => 'Cobertura por importe %', 'value' => $overview['amountCoverage'], 'missing' => 'No determinada'],
+                ['label' => 'Cobertura por cantidad de ventas %', 'value' => $overview['salesCoverage'], 'missing' => 'No determinada'],
+                ...($overview['partialResult'] !== null ? [['label' => "Resultado parcial después de gastos · $currency", 'value' => $overview['partialResult']]] : []),
+                ...($incompleteOnly ? [['label' => 'Alcance', 'value' => 'Detalle de ventas sin información suficiente. Resumen de todo el período.']] : []),
+                ['label' => 'Base comercial', 'value' => 'Ventas descontadas con costo histórico. Se restan los gastos activos del período. La base fiscal neta requiere conciliación.'],
+                ...($overview['showCurrency'] ? [['label' => 'Moneda', 'value' => 'La moneda fiscal distinta de la del negocio no acredita la moneda de los importes comerciales. Se conserva el importe registrado sin conversión.']] : []),
             ],
             'branch' => $scope->payload(),
-            'notice' => 'La diferencia usa el total comercial descontado y el costo histórico registrado. La base fiscal neta no puede conciliarse con estos datos. Los gastos incluyen egresos operativos activos registrados y se descuentan del resultado solo con cobertura suficiente.',
+            'notice' => 'Se incluyen ventas vigentes después de descuentos, con la fecha original en sustituciones de ruta. Para calcular la utilidad, cada línea debe tener costo histórico positivo y el detalle debe conciliar con la venta. Las devoluciones sin desglose excluyen la venta del cálculo. Los gastos corresponden a egresos operativos activos del período.',
         ]);
     }
 
@@ -2227,6 +2235,7 @@ class ReportController extends Controller
     private function report(string $title, string $routeName, array $columns, $rows, array $extra = []): Response
     {
         return Inertia::render('Reports/Generic', [
+            ...($routeName === 'reports.profit' ? ['profitOverview' => $extra['profitOverview']] : []),
             'title' => $title,
             'routeName' => $routeName,
             'columns' => $columns,

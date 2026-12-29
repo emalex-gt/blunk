@@ -43,6 +43,9 @@ use App\Services\PaymentConfirmationService;
 use App\Services\Routes\RouteCashSettlementService;
 use App\Support\BranchInventory;
 use App\Support\Permissions;
+use App\Support\Reports\BranchReportScope;
+use App\Support\Reports\ReportDateRange;
+use App\Support\Reports\SalesProfitReport;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\DB;
 use Inertia\Testing\AssertableInertia as Assert;
@@ -825,6 +828,114 @@ class TenantReportsTest extends TestCase
                 ->where('summary.4.value', null));
     }
 
+    public function test_profit_overview_reconciles_partial_coverage_and_filters_only_the_detail(): void
+    {
+        [$business, $user, $main, $other] = $this->tenant('owner');
+        $product = $this->product($business, $main);
+        $at = '2026-06-15 18:00:00';
+        $this->sale($business, $main, $user, $product, total: 3307974.61, unitCost: 2754422.44, createdAt: $at);
+        $unknown = $this->sale($business, $main, $user, $product, total: 100000, unitCost: 0, createdAt: $at);
+        $this->sale($business, $main, $user, $product, total: 500, status: 'cancelled', createdAt: $at);
+        $this->sale($business, $other, $user, $product, total: 900, createdAt: $at);
+        [$foreign, $foreignUser, $foreignBranch] = $this->tenant();
+        $this->sale($foreign, $foreignBranch, $foreignUser, $this->product($foreign, $foreignBranch), total: 600, createdAt: $at);
+        CashExpense::create(['business_id' => $business->id, 'branch_id' => $main->id, 'description' => 'Gasto',
+            'status' => 'active', 'amount' => 242467.55])->forceFill(['created_at' => $at])->save();
+        $filters = ['date_from' => '2026-06-01', 'date_to' => '2026-06-30', 'branch_id' => $main->id];
+        $this->actingAs($user)->get(route('reports.profit', $filters))->assertOk()
+            ->assertInertia(fn (Assert $page) => $page->where('rows.total', 2)
+                ->where('profitOverview.revenue', 3407974.61)->where('profitOverview.cost', 2754422.44)
+                ->where('profitOverview.profit', 553552.17)->where('profitOverview.margin', 16.73)
+                ->where('profitOverview.amountCoverage', 97.07)->where('profitOverview.salesCoverage', 50)
+                ->where('profitOverview.costedLines', 1)->where('profitOverview.lines', 2)
+                ->where('profitOverview.result', null)->where('summary.9.value', 'No determinado')
+                ->where('profitOverview.partialResult', 311084.62)
+                ->where('profitOverview.distribution', [2754422.44, 242467.55, 311084.62, 100000]));
+        $this->get(route('reports.profit', ['group_by' => 'day'] + $filters))->assertOk()
+            ->assertInertia(fn (Assert $page) => $page->where('rows.data.0.count', 2)
+                ->where('rows.data.0.unsupported', 100000)->where('rows.data.0.profit', 553552.17));
+        $detail = ['coverage' => 'incomplete'] + $filters;
+        $this->get(route('reports.profit', $detail))->assertOk()
+            ->assertInertia(fn (Assert $page) => $page->where('rows.total', 1)
+                ->where('rows.data.0.number', (string) $unknown->business_number)
+                ->where('rows.data.0.cost', null)->where('profitOverview.sales', 2));
+        $csv = $this->get(route('reports.export', ['report' => 'profit', 'format' => 'csv'] + $detail))->assertOk()->streamedContent();
+        $this->assertStringContainsString('Costo histórico insuficiente', $csv);
+        $this->assertStringContainsString('311084.62', $csv);
+        $this->assertStringContainsString('No determinado', $csv);
+        $this->assertStringNotContainsString('Importes registrados y costo histórico', $csv);
+        $this->getJson(route('reports.export', ['report' => 'profit', 'format' => 'csv', 'date_from' => '2026-01-01', 'date_to' => '2026-04-02']))
+            ->assertUnprocessable()->assertJsonValidationErrors('date_to');
+    }
+
+    public function test_profit_overview_distinguishes_zero_missing_cost_losses_and_unallocated_refunds(): void
+    {
+        [$business, $user, $main] = $this->tenant('owner');
+        $product = $this->product($business, $main);
+        $this->actingAs($user);
+        $day = fn (string $date) => route('reports.profit', ['date_from' => $date, 'date_to' => $date]);
+        $this->sale($business, $main, $user, $product, total: 100, unitCost: 0, createdAt: '2026-06-01 18:00:00');
+        $this->get($day('2026-06-01'))->assertOk()->assertInertia(fn (Assert $page) => $page
+            ->where('profitOverview.cost', null)->where('profitOverview.profit', null)->where('profitOverview.margin', null)
+            ->where('profitOverview.partialResult', null)->where('profitOverview.distribution', null));
+        $this->sale($business, $main, $user, $product, total: 50, unitCost: 50, createdAt: '2026-06-02 18:00:00');
+        $this->get($day('2026-06-02'))->assertOk()->assertInertia(fn (Assert $page) => $page
+            ->where('profitOverview.profit', 0)->where('profitOverview.margin', 0)->where('profitOverview.result', 0)
+            ->where('profitOverview.distribution', [50, 0, 0, 0]));
+        $this->sale($business, $main, $user, $product, total: 100, unitCost: 80, createdAt: '2026-06-03 18:00:00');
+        CashExpense::create(['business_id' => $business->id, 'branch_id' => $main->id, 'description' => 'Gasto',
+            'status' => 'active', 'amount' => 30])->forceFill(['created_at' => '2026-06-03 18:00:00'])->save();
+        $this->get($day('2026-06-03'))->assertOk()->assertInertia(fn (Assert $page) => $page
+            ->where('profitOverview.profit', 20)->where('profitOverview.result', -10)->where('profitOverview.distribution', null));
+        $sale = $this->sale($business, $main, $user, $product, total: 100, unitCost: 110, createdAt: '2026-06-04 18:00:00');
+        $this->get($day('2026-06-04'))->assertOk()->assertInertia(fn (Assert $page) => $page
+            ->where('profitOverview.profit', -10)->where('profitOverview.margin', -10)->where('profitOverview.distribution', null));
+        // A full cash refund cancels its sale. A route correction refund has an allocation.
+        // Exercise the report's defensive case at the read boundary, without inventing a financial origin.
+        $range = ReportDateRange::fromRequest(request(), $business, '2026-06-04', '2026-06-04');
+        $report = new SalesProfitReport(new BranchReportScope($business->id, $main), $range, $business->currency);
+        $facts = DB::query()->fromSub($report->facts()->where('id', $sale->id)
+            ->select(['total', 'historical_cost', 'currency', 'lines', 'costed_lines'])
+            ->selectRaw('false as verified, 10.00::numeric as unallocated_refunds'), 'reported_refund');
+        $overview = $report->overview($report->totals($facts), '0.00');
+        $this->assertSame(100.0, $overview['revenue']);
+        $this->assertSame(10.0, $overview['refunds']);
+        $this->assertSame(0, $overview['verified']);
+        $this->assertNull($overview['profit']);
+        $this->assertNull($overview['distribution']);
+        $this->assertSame('Devolución sin desglose de ingreso y costo', $report->basis($facts->first()));
+    }
+
+    public function test_profit_overview_keeps_different_currencies_separate(): void
+    {
+        [$business, $user, $main] = $this->tenant('owner');
+        $product = $this->product($business, $main);
+        $this->sale($business, $main, $user, $product, total: 100, createdAt: '2026-06-01 18:00:00');
+        $sale = $this->sale($business, $main, $user, $product, total: 60, createdAt: '2026-06-02 19:00:00');
+        $doc = ElectronicDocument::create(['business_id' => $business->id, 'sale_id' => $sale->id, 'provider' => 'digifact',
+            'environment' => 'testing', 'document_type' => 'FACT', 'status' => 'certified',
+            'request_payload' => ['Header' => ['Currency' => 'USD']]]);
+        $sale->update(['electronic_document_id' => $doc->id]);
+        $filters = ['date_from' => '2026-06-01', 'date_to' => '2026-06-30'];
+        $this->actingAs($user)->get(route('reports.profit', $filters))->assertOk()
+            ->assertInertia(fn (Assert $page) => $page->where('profitOverview.currency', null)
+                ->where('profitOverview.revenue', null)->where('profitOverview.result', null)
+                ->where('profitOverview.distribution', null)->where('rows.data.0.currency', 'USD')
+                ->where('rows.total', 2)->where('rows.data.0.total', 60)->where('rows.data.0.cost', null)
+                ->where('rows.data.0.profit', null)->where('rows.data.0.margin', null)
+                ->where('rows.data.0.basis', 'Moneda fiscal distinta de la del negocio')
+                ->where('rows.data.1.currency', 'GTQ'));
+        $this->get(route('reports.profit', ['group_by' => 'month'] + $filters))->assertOk()
+            ->assertInertia(fn (Assert $page) => $page->where('rows.data.0.total', null)->where('rows.data.0.profit', null));
+        $this->get(route('reports.profit', ['coverage' => 'incomplete'] + $filters))->assertOk()
+            ->assertInertia(fn (Assert $page) => $page->where('rows.total', 1)->where('rows.data.0.currency', 'USD')
+                ->where('profitOverview.sales', 2)->where('profitOverview.verified', 1));
+        $this->get(route('reports.profit', ['date_from' => '2026-06-02', 'date_to' => '2026-06-02', 'group_by' => 'day']))
+            ->assertOk()->assertInertia(fn (Assert $page) => $page->where('profitOverview.currency', 'USD')
+                ->where('profitOverview.profit', null)->where('profitOverview.result', null)
+                ->where('rows.data.0.currency', 'USD')->where('rows.data.0.profit', null));
+    }
+
     public function test_profit_report_uses_stored_sale_line_cost_snapshot(): void
     {
         [$business, $user, $main] = $this->tenant();
@@ -956,7 +1067,8 @@ class TenantReportsTest extends TestCase
             ->assertInertia(fn (Assert $page) => $page->where('rows.total', 1)
                 ->where('rows.data.0.date', '2026-05-01')->where('rows.data.0.count', 1)
                 ->where('rows.data.0.total', 70)->where('rows.data.0.cost', 42)->where('rows.data.0.profit', 28)
-                ->where('rows.data.0.margin', 40)->where('summary.8.value', 8)->where('summary.9.value', 20));
+                ->where('rows.data.0.margin', 40)->where('summary.8.value', 8)->where('summary.9.value', 20)
+                ->where('profitOverview.distribution', [42, 8, 20, 0])->where('profitOverview.amountCoverage', 100));
         $this->get(route('reports.daily', $filters))->assertOk()
             ->assertInertia(fn (Assert $page) => $page->where('rows.total', 2)
                 ->where('rows.data.1.date', '2026-05-31 23:45')->where('rows.data.1.payment_method', 'Efectivo: 90.00')

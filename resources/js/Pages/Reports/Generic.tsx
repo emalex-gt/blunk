@@ -5,6 +5,8 @@ import { Head, Link, router, usePage } from '@inertiajs/react';
 import { ReactNode } from 'react';
 import { FormEvent, lazy, Suspense, useEffect, useMemo, useState } from 'react';
 import type { ReportChart } from './ReportCharts';
+import ProfitOverview, { profitTone, type ProfitData } from './ProfitOverview';
+import { profitMoney, type CurrencyFormat } from '@/lib/profitMoney';
 
 const ReportCharts = lazy(() => import('./ReportCharts'));
 
@@ -63,6 +65,7 @@ type Props = {
     columns: Column[];
     rows: Paginator<Record<string, unknown>>;
     summary?: SummaryItem[];
+    profitOverview?: ProfitData;
     filters?: Record<string, string | number | null>;
     reportFields?: Record<string, { label: string; type?: 'number'; options?: Record<string, string> }> | null;
     chart?: ReportChart | null;
@@ -129,6 +132,7 @@ export default function GenericReport({
     columns,
     rows,
     summary = [],
+    profitOverview,
     filters = {},
     reportFields = null,
     chart = null,
@@ -161,6 +165,15 @@ export default function GenericReport({
     const [reservationError, setReservationError] = useState<string | null>(null);
     const visibleSummary = summary.filter((item) => !item.hidden);
     const data = rows?.data ?? [];
+    const currencyFormat = page.props.currency_format as CurrencyFormat | undefined;
+    const tableColumns = profitOverview ? columns.filter(column =>
+        (column.key !== 'currency' || profitOverview.showCurrency)
+        && (column.key !== 'basis' || profitOverview.verified !== profitOverview.sales)
+    ) : columns;
+    const profitHeadings: Record<string, string> = {
+        date: 'Fecha', total: 'Venta', cost: 'Costo', profit: 'Utilidad', margin: 'Margen',
+        basis: 'Base', unsupported: 'Sin información suficiente',
+    };
 
     const filterKeys = useMemo(() => Object.keys(filters).filter((key) => !reportFields?.[key]), [filters, reportFields]);
     const dateErrors = limitDateRange ? reportDateErrors(form.date_from ?? '', form.date_to ?? '') : {};
@@ -439,13 +452,14 @@ export default function GenericReport({
                         </form>
                     </section>
 
-                    {notice && (
+                    {profitOverview && <ProfitOverview data={profitOverview} format={currencyFormat} filters={exportFilters} notice={notice} />}
+                    {!profitOverview && notice && (
                         <section className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-900" role="note">
                             {notice}
                         </section>
                     )}
 
-                    {visibleSummary.length > 0 && (
+                    {!profitOverview && visibleSummary.length > 0 && (
                         <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
                             {visibleSummary.map((item) => (
                                 <div key={item.label} className="rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
@@ -464,9 +478,9 @@ export default function GenericReport({
                             <table className="min-w-full text-sm">
                                 <thead>
                                     <tr className="bg-slate-50 text-left text-xs font-semibold uppercase text-slate-500">
-                                        {columns.map((column) => (
+                                        {tableColumns.map((column) => (
                                             <th key={column.key} className={reportFields && column.type === 'number' ? 'px-4 py-3 text-right' : 'px-4 py-3'}>
-                                                {column.label}
+                                                {profitOverview ? profitHeadings[column.key] ?? column.label : column.label}
                                             </th>
                                         ))}
                                     </tr>
@@ -474,16 +488,19 @@ export default function GenericReport({
                                 <tbody className="divide-y divide-slate-100">
                                     {data.length === 0 ? (
                                         <tr>
-                                            <td colSpan={columns.length} className="px-4 py-10 text-center text-sm text-slate-500">
+                                            <td colSpan={tableColumns.length} className="px-4 py-10 text-center text-sm text-slate-500">
                                                 {emptyMessage}
                                             </td>
                                         </tr>
                                     ) : (
                                         data.map((row, index) => (
-                                            <tr key={index} className="hover:bg-slate-50/70">
-                                                {columns.map((column) => (
+                                            <tr key={index} className={profitOverview && (row.cost === null || Number(row.unsupported ?? 0) !== 0)
+                                                ? 'bg-amber-50/60 hover:bg-amber-50' : 'hover:bg-slate-50/70'}>
+                                                {tableColumns.map((column) => (
                                                     <td key={column.key} className={`whitespace-nowrap px-4 py-3 text-slate-700${reportFields && column.type === 'number' ? ' text-right tabular-nums' : ''}`}>
-                                                        {renderCell(row, column, country, openReservationExplanation)}
+                                                        {profitOverview && column.type === 'number'
+                                                            ? <ProfitCell column={column} row={row} format={currencyFormat} businessCurrency={profitOverview.expenseCurrency} />
+                                                            : renderCell(row, column, country, openReservationExplanation)}
                                                     </td>
                                                 ))}
                                             </tr>
@@ -532,6 +549,19 @@ export default function GenericReport({
             )}
         </AuthenticatedLayout>
     );
+}
+
+function ProfitCell({ column, row, format, businessCurrency }: {
+    column: Column; row: Record<string, unknown>; format?: CurrencyFormat; businessCurrency: string;
+}) {
+    const value = row[column.key] as number | null;
+    if (value === null) return <span className="text-xs text-amber-800">{column.missing}</span>;
+    if (row.currency !== businessCurrency) {
+        return <span className="text-amber-800">{value.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</span>;
+    }
+    const margin = column.key === 'margin';
+    const tone = margin || column.key === 'profit' ? profitTone(value) : '';
+    return <span className={tone}>{margin ? `${value.toFixed(2)} %` : profitMoney(value, String(row.currency), format)}</span>;
 }
 
 function stringifyFilters(filters: Record<string, string | number | null>): Record<string, string> {
