@@ -14,8 +14,6 @@ return [
     'connect_timeout' => (int) env('DIGIFACT_CONNECT_TIMEOUT', 5),
     'token_timeout' => (int) env('DIGIFACT_TOKEN_TIMEOUT', 10),
     'certification_timeout' => (int) env('DIGIFACT_CERTIFICATION_TIMEOUT', 20),
-    // Shared checkout budget, including local preparation, token and certification.
-    'pos_certification_budget_ms' => 7000,
     // Local QA only. DigifactInvoiceService additionally hard-blocks this
     // switch outside local/testing, even if it is accidentally configured.
     'simulate_certification_timeout' => env('FEL_SIMULATE_CERTIFICATION_TIMEOUT', false),

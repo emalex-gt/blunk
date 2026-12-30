@@ -251,9 +251,9 @@ class FiscalDocumentIntentService
         });
     }
 
-    public function certify(FiscalDocumentIntent $intent, bool $allowCommercialFinalization = false, ?string $traceId = null, ?int $posDeadlineNs = null): FiscalDocumentIntent
+    public function certify(FiscalDocumentIntent $intent, bool $allowCommercialFinalization = false, ?string $traceId = null): FiscalDocumentIntent
     {
-        return $this->withProviderLock($intent, function () use ($intent, $allowCommercialFinalization, $traceId, $posDeadlineNs) {
+        return $this->withProviderLock($intent, function () use ($intent, $allowCommercialFinalization, $traceId) {
             $claimed = $this->claimForCertification($intent);
             if (! $claimed) {
                 return $intent->refresh();
@@ -273,7 +273,7 @@ class FiscalDocumentIntentService
             $certificationStarted = microtime(true);
             try {
                 $this->assertProviderIdentity($intent);
-                $certification = $this->invoiceService->certifyIntent($intent, $traceId, posDeadlineNs: $posDeadlineNs);
+                $certification = $this->invoiceService->certifyIntent($intent, $traceId);
             } catch (FelException $exception) {
                 return $this->recordCertificationFailure($intent, $exception);
             } catch (\Throwable $exception) {

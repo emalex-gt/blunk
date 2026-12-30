@@ -9,7 +9,7 @@ import { t } from '@/lib/i18n';
 import { clearDraft, loadDraft, makeDraftKey, saveDraft } from '@/lib/draftStorage';
 import { forgetPosCheckout, persistPosCheckout, readPosCheckout, type FrozenPosCheckout } from '@/lib/posCheckoutStorage';
 import { recoverPosCustomerIdentity } from '@/lib/posCustomerIdentity';
-import { conflictsWithParkedFel, editableClassicFelDraft, parkedFelKey, parkedFelKeys, parkFelSnapshot, watchClassicFel } from '@/lib/posFelWatch';
+import { conflictsWithParkedFel, editableClassicFelDraft, parkedFelKey, parkedFelKeys, parkFelSnapshot, POS_FEL_WAIT_SECONDS, watchClassicFel } from '@/lib/posFelWatch';
 import { reservationInvoiceContract } from '@/lib/reservationInvoiceContract';
 import { editReservationLine, lineDiscountFormFor, matchReservationPreview, reservationDraftPrices, reservationLineKey } from '@/lib/posReservationLines';
 import { discardOperationDraft, formatOperationDraftUpdatedAt, listOperationDrafts, OperationDraftRecord, saveOperationDraft } from '@/lib/operationDrafts';
@@ -1372,7 +1372,6 @@ export default function POS({
         action: 'checkout' | 'openQuotation' | 'saveQuotation' | 'submitSale' | 'holdSale';
     } | null>(null);
     const messageTimerRef = useRef<number | null>(null);
-    const tokenPrewarmStartedRef = useRef(false);
     const saleSubmitLockedRef = useRef(false);
     const pendingV2SubmissionKeyRef = useRef<string | null>(null);
     const pendingJsonCheckoutRef = useRef(false);
@@ -1477,15 +1476,6 @@ export default function POS({
             setDocumentType(availableCheckoutTypes[0]);
         }
     }, [availableCheckoutTypes, availableDocumentTypesKey, documentType, singleDocumentType]);
-
-    useEffect(() => {
-        if (tokenPrewarmStartedRef.current || country !== 'GT' || !fel?.module_enabled || !fel?.enabled) {
-            return;
-        }
-
-        tokenPrewarmStartedRef.current = true;
-        void window.axios.post(route('sales.fel.prewarm-token'), {}).catch(() => undefined);
-    }, [country, fel?.enabled, fel?.module_enabled]);
 
     const paymentMethods = useMemo(
         () =>
@@ -3048,7 +3038,7 @@ export default function POS({
     }
 
     function isCurrentClassicFel(operation: ClassicFelOperation) {
-        return classicFelRef.current === operation && operation.scope === checkoutScopeRef.current
+        return classicFelRef.current === operation && operation.scope === productScopeRef.current
             && operation.key === checkoutOperationKeyRef.current && operation.branchId === activeBranchId;
     }
 
@@ -3058,8 +3048,9 @@ export default function POS({
             return null;
         }
         const draft = buildDraft();
+        if (useReservationV2) draft.pending_v2_submission = true;
         const operation: ClassicFelOperation = {
-            scope: checkoutScope, source: incomingSourceKey, key: idempotencyKey,
+            scope: draftKey, source: incomingSourceKey, key: idempotencyKey,
             branchId: activeBranchId, draft, restored: false, submitting: true,
         };
         try {
@@ -3080,7 +3071,7 @@ export default function POS({
         fiscalStatusRequestRef.current++;
         classicFelRef.current = operation;
         setClassicFel(operation);
-        setFelStatusMessage('Certificando factura FEL…');
+        setFelStatusMessage(`Si la certificación sigue en curso después de ${POS_FEL_WAIT_SECONDS} segundos, consultaremos el estado de la factura.`);
         setPendingPrintUrl(null);
         clearErrors();
         return operation;
@@ -3129,7 +3120,7 @@ export default function POS({
             throw new Error('El registro de recuperación FEL no coincide con esta sucursal.');
         }
         const operation: ClassicFelOperation = {
-            scope: checkoutScope, source, key: draft.idempotency_key, branchId, draft, restored: true,
+            scope: draftKey, source, key: draft.idempotency_key, branchId, draft, restored: true,
             parkedKey: storageKey === classicFelStorageKey ? undefined : storageKey,
         };
         draftRecoveryRequestRef.current++;
@@ -3535,9 +3526,10 @@ export default function POS({
         if (operation) {
             if (!isCurrentClassicFel(operation) || operation.key !== operationKey || operation.branchId !== branchId
                 || operation.checking || acceptingProvisionalReceipt) return;
+            const firstCheck = operation.submitting;
             operation.submitting = false;
             operation.checking = true;
-            if (!background) setFelStatusMessage('Verificando la factura de la operación original…');
+            if (firstCheck || !background) setFelStatusMessage('Verificando la factura de la operación original…');
         } else if (checkingFelStatus || !isCurrentFiscalOperation(operationKey, branchId)) return;
 
         const requestId = ++fiscalStatusRequestRef.current;
@@ -5268,9 +5260,9 @@ export default function POS({
         }
         if (hasParkedFelConflict(buildDraft())) return;
         const submittedBranchId = activeBranchId;
-        const classicInvoice = !json_checkout && !useReservationV2 && effectiveDocumentType === 'invoice';
-        const operation = classicInvoice ? startClassicFel() : null;
-        if (classicInvoice && !operation) return;
+        const inertiaInvoice = !json_checkout && effectiveDocumentType === 'invoice';
+        const operation = inertiaInvoice ? startClassicFel() : null;
+        if (inertiaInvoice && !operation) return;
         let verificationStarted = false;
         const verifyOperationOutcome = () => {
             if (operation) {
@@ -5311,7 +5303,7 @@ export default function POS({
         beginOperationSubmit();
         lastSubmittedReservationFingerprint.current = reservationPreview?.fingerprint ?? null;
         if (hasReservationCartLines && !useReservationV2) setClassicReservationCheckout(true);
-        if (useReservationV2 && !json_checkout) persistV2Submission(true, json_checkout);
+        if (useReservationV2 && !json_checkout && !operation) persistV2Submission(true, json_checkout);
         const submission = {
             idempotency_key: idempotencyKey,
             ...(useReservationV2 && reservationPreview ? {
@@ -5540,9 +5532,13 @@ export default function POS({
         const handleCheckoutErrors = (errors: Record<string, string>, definite = false) => {
             if (operation) {
                 if (!isCurrentClassicFel(operation)) return;
-                operation.error = errors.document_type ?? Object.values(errors)[0];
-                verifyOperationOutcome();
-                return;
+                // Preserve the V2 form's explicit pre-dispatch validation path.
+                if (!useReservationV2 || errors.fiscal_intent_status || !isDefiniteV2CheckoutRejection(errors, effectiveDocumentType)) {
+                    operation.error = errors.document_type ?? Object.values(errors)[0];
+                    verifyOperationOutcome();
+                    return;
+                }
+                if (!releaseClassicFel(operation)) return;
             }
             if (useReservationV2) {
                 if (!definite && !isDefiniteV2CheckoutRejection(errors, effectiveDocumentType)) {
@@ -5747,7 +5743,7 @@ export default function POS({
             operation.cancel?.();
             saleSubmitLockedRef.current = false;
         };
-    }, [checkoutScope]);
+    }, [draftKey]);
 
     useEffect(() => {
         setParkedFelOpen(false);
@@ -6355,12 +6351,12 @@ export default function POS({
     })();
     const isFelProcessing = processing && effectiveDocumentType === 'invoice';
     useEffect(() => {
-        if (!isFelProcessing) {
+        if (!isFelProcessing || classicFel) {
             setFelSlowNotice(false);
             return;
         }
 
-        const timer = window.setTimeout(() => setFelSlowNotice(true), classicFel ? 10_000 : 30_000);
+        const timer = window.setTimeout(() => setFelSlowNotice(true), 30_000);
 
         return () => window.clearTimeout(timer);
     }, [isFelProcessing, idempotencyKey, classicFel]);
@@ -6477,7 +6473,7 @@ export default function POS({
 
             {classicFel ? (
                 <section className="mx-auto mt-8 max-w-lg rounded-2xl border border-amber-200 bg-white p-6 shadow-sm">
-                    <h2 className="text-lg font-semibold text-slate-950">Verificación de factura FEL</h2>
+                    <h2 className="text-lg font-semibold text-slate-950">{classicFel.submitting ? 'Certificando factura FEL' : 'Verificación de factura FEL'}</h2>
                     <p role="status" className="mt-3 text-sm text-slate-700">
                         {classicFelStorageError
                             ? 'No se pudo leer la operación guardada. Recarga el POS para verificarla antes de continuar.'
@@ -6491,7 +6487,7 @@ export default function POS({
                             onClick={() => void consultFelStatus(classicFel.key, classicFel.branchId)}>
                             {checkingFelStatus ? 'Consultando estado…' : 'Consultar estado'}
                         </button>
-                        <button type="button" disabled={acceptingProvisionalReceipt}
+                        <button type="button" disabled={classicFel.submitting || acceptingProvisionalReceipt}
                             onClick={() => void parkClassicFel(classicFel)}
                             className="rounded-xl border border-slate-300 px-4 py-2 text-sm font-semibold text-slate-700">
                             Apartar y comenzar otra venta

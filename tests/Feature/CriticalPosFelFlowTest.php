@@ -4302,7 +4302,9 @@ class CriticalPosFelFlowTest extends TestCase
         $verify = Str::before(Str::after($source, 'const verifyOperationOutcome = () => {'), 'const posTrace');
         $draftStatus = Str::before(Str::after($source, 'async function posSaleStatusForDraft('), 'function hasVerifiableDraftOperation(');
 
-        $this->assertStringContainsString('if (useReservationV2 && !json_checkout) persistV2Submission(true, json_checkout);', $source);
+        $this->assertStringContainsString('if (useReservationV2 && !json_checkout && !operation) persistV2Submission(true, json_checkout);', $source);
+        $this->assertStringContainsString("const inertiaInvoice = !json_checkout && effectiveDocumentType === 'invoice';", $source);
+        $this->assertStringContainsString('if (useReservationV2) draft.pending_v2_submission = true;', $source);
         $this->assertMatchesRegularExpression('/void persistPosCheckout\(.*?persistV2Submission\(true, json_checkout\);\s*return sendFrozenPosCheckout\(original,/s', $source);
         $this->assertStringContainsString('if (useReservationV2 || json_checkout)', $verify);
         $this->assertStringNotContainsString('effectiveDocumentType', $verify);
@@ -6586,7 +6588,12 @@ class CriticalPosFelFlowTest extends TestCase
         $customer = $receipt->customer()->firstOrFail();
         $original = $line->only(['quantity', 'unit_price', 'subtotal_before_discount', 'line_discount_amount', 'general_discount_amount', 'total_after_discount']);
         $this->openCashRegister($business, $user);
-        $this->mockRealIntentPayload($this->successfulIntentCertification('FERRYMAS-RES-V2'));
+        $certifications = 0;
+        $this->mockRealIntentPayload(function () use (&$certifications) {
+            $certifications++;
+            $this->travel(16)->seconds();
+            return ($this->successfulIntentCertification('FERRYMAS-RES-V2'))();
+        });
         $items = [[
             'product' => $product, 'quantity' => 90, 'credit_line_id' => $line->id,
             'reservation_commercial' => [
@@ -6620,7 +6627,9 @@ class CriticalPosFelFlowTest extends TestCase
         }
 
         $payload['reservation_preview_fingerprint'] = $preview->json('data.fingerprint');
+        $this->post(route('sales.store'), $payload)->assertSessionHasNoErrors()->assertSessionHas('fel_print_url');
         $this->post(route('sales.store'), $payload)->assertSessionHasNoErrors();
+        $this->assertSame(1, $certifications);
         $sale = Sale::query()->sole();
         $item = $sale->items()->where('product_id', $product->id)->sole();
         $this->assertSame('90.0000', $item->quantity);
@@ -10735,12 +10744,64 @@ class CriticalPosFelFlowTest extends TestCase
         $this->assertSame(['code' => 'REJECTED'], $result->provider_response);
     }
 
+    public function test_pos_fel_direct_certification_uses_independent_http_timeouts_and_finishes_after_fifteen_seconds(): void
+    {
+        [$business, $user, $product] = $this->realDigifactInvoiceContext();
+        config(['digifact.connect_timeout' => 5, 'digifact.token_timeout' => 10, 'digifact.certification_timeout' => 20]);
+        $uuid = (string) Str::uuid();
+        $started = now();
+        $calls = [];
+        Http::preventStrayRequests();
+        Http::fake([
+            '*login/get_token' => function ($request, $options) use (&$calls) {
+                $calls[] = 'token';
+                $this->assertEquals(5, $options['connect_timeout']);
+                $this->assertEquals(10, $options['timeout']);
+                $this->travel(2)->seconds();
+                return Http::response(['Token' => 'pos-token']);
+            },
+            '*v2/transform/nuc_json*' => function ($request, $options) use (&$calls, $uuid) {
+                $calls[] = 'certify';
+                $this->assertEquals(5, $options['connect_timeout']);
+                $this->assertEquals(20, $options['timeout']);
+                $intent = FiscalDocumentIntent::query()->sole();
+                $this->assertSame('dispatch_reserved', $intent->last_reconciliation_result['outcome']);
+                $this->assertFalse($intent->canAcceptProvisional());
+                $this->assertDatabaseCount('sales', 0);
+                $this->travel(14)->seconds();
+                return Http::response(['Codigo' => 1, 'GUID' => $uuid, 'Serie' => 'A', 'Numero' => '42']);
+            },
+        ]);
+        $payload = $this->salePayload($product, quantity: 1, total: 100, documentType: 'invoice', customer: [
+            'name' => 'Consumidor Final', 'doc_type' => 'CF', 'doc_number' => 'CF', 'country' => 'GT', 'consumidor_final' => true,
+        ]);
+        try {
+            $this->actingAs($user)->post(route('sales.store'), $payload)->assertRedirect(route('sales.create'))
+                ->assertSessionHasNoErrors()->assertSessionHas('fel_print_url');
+            $this->assertTrue(now()->greaterThanOrEqualTo($started->copy()->addSeconds(16)));
+            $intent = FiscalDocumentIntent::query()->sole();
+            $this->assertSame(FiscalDocumentIntent::FINALIZED, $intent->status);
+            $this->assertSame($business->id, $intent->business_id);
+            $this->assertNull($intent->provisional_accepted_at);
+            $this->post(route('sales.store'), $payload)->assertSessionHasNoErrors()
+                ->assertSessionHas('fel_print_sale_id', $intent->finalized_sale_id);
+            $this->assertSame(['token', 'certify'], $calls);
+            Http::assertSentCount(2);
+            foreach (['sales', 'sale_items', 'sale_payments', 'stock_movements', 'cash_movements', 'electronic_documents'] as $table) {
+                $this->assertDatabaseCount($table, 1);
+            }
+        } finally {
+            $this->travelBack();
+        }
+    }
+
     public function test_digifact_token_timeout_leaves_the_intent_unknown_without_final_sale_effects(): void
     {
         [$business, $user, $product] = $this->realDigifactInvoiceContext();
 
         Http::fake([
-            '*login/get_token' => function () {
+            '*login/get_token' => function ($request, $options) {
+                $this->assertEquals(config('digifact.token_timeout'), $options['timeout']);
                 throw new \Illuminate\Http\Client\ConnectionException('token timeout');
             },
         ]);
@@ -10756,7 +10817,8 @@ class CriticalPosFelFlowTest extends TestCase
         $settings->update(['token' => 'cached-token', 'token_expires_at' => now()->addHour()]);
 
         Http::fake([
-            '*v2/transform/nuc_json*' => function () {
+            '*v2/transform/nuc_json*' => function ($request, $options) {
+                $this->assertEquals(config('digifact.certification_timeout'), $options['timeout']);
                 throw new \Illuminate\Http\Client\ConnectionException('certification timeout');
             },
         ]);
@@ -10872,6 +10934,7 @@ class CriticalPosFelFlowTest extends TestCase
         $intent = FiscalDocumentIntent::query()->where('business_id', $business->id)->firstOrFail();
         $this->assertSame(FiscalDocumentIntent::REJECTED, $intent->status);
         $this->assertStringContainsString('Rechazo fiscal explícito', (string) $intent->last_reconciliation_error);
+        Http::assertSentCount(1);
         $this->assertDatabaseCount('sales', 0);
         $this->assertDatabaseCount('stock_movements', 0);
         $this->assertDatabaseMissing('stock_reservations', ['source_type' => 'fiscal_document_intent', 'source_id' => $intent->id, 'status' => 'active']);

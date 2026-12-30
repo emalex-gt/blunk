@@ -63,7 +63,7 @@ class DigifactClient
         return new self($business, $settings);
     }
 
-    public function getToken(?TenantFelSetting $settings = null, ?int $posDeadlineNs = null): string
+    public function getToken(?TenantFelSetting $settings = null): string
     {
         $started = microtime(true);
         $settings ??= $this->settings;
@@ -100,9 +100,8 @@ class DigifactClient
             'full_url' => $this->buildUrl($this->endpoint('token')),
         ]));
 
-        $timeout = $this->remainingTimeout((int) config('digifact.token_timeout', 10), $posDeadlineNs);
-        $response = Http::connectTimeout($this->connectionTimeout($timeout, $posDeadlineNs))
-            ->timeout($timeout)
+        $response = Http::connectTimeout((int) config('digifact.connect_timeout', 5))
+            ->timeout((int) config('digifact.token_timeout', 10))
             ->acceptJson()
             ->asJson()
             ->post($this->buildUrl($this->endpoint('token')), [
@@ -465,7 +464,7 @@ class DigifactClient
         return $results;
     }
 
-    public function certify(array $payload, string $format = 'XML', ?\Closure $beforeSend = null, ?int $posDeadlineNs = null): array
+    public function certify(array $payload, string $format = 'XML', ?\Closure $beforeSend = null): array
     {
         $this->ensureReadyForCalls();
 
@@ -482,7 +481,7 @@ class DigifactClient
             'TAXID' => $this->issuerTaxId(),
             'USERNAME' => $this->settings->username,
             'FORMAT' => $format,
-        ], (int) config('digifact.certification_timeout', 20), $beforeSend, $posDeadlineNs);
+        ], (int) config('digifact.certification_timeout', 20), $beforeSend);
     }
 
     public function findDocumentByInternalReference(
@@ -765,11 +764,11 @@ class DigifactClient
         ];
     }
 
-    private function postCertification(string $endpoint, array $payload, array $query, int $timeout, ?\Closure $beforeSend, ?int $posDeadlineNs): array
+    private function postCertification(string $endpoint, array $payload, array $query, int $timeout, ?\Closure $beforeSend): array
     {
         $started = microtime(true);
         $url = $this->buildUrl($endpoint);
-        $request = $this->authorizedRequest($timeout, $posDeadlineNs);
+        $request = $this->authorizedRequest($timeout);
         $beforeSend?->__invoke();
         $response = $request->post($url.'?'.http_build_query($query), $payload);
 
@@ -924,32 +923,11 @@ class DigifactClient
         return $code !== null && $code !== '1';
     }
 
-    private function remainingTimeout(int $configured, ?int $posDeadlineNs): int|float
+    private function authorizedRequest(int $timeout = 10)
     {
-        if ($posDeadlineNs === null) {
-            return $configured;
-        }
-        $remaining = ($posDeadlineNs - hrtime(true)) / 1_000_000_000;
-        if ($remaining < 0.001) {
-            throw new FelException('Se agotó el tiempo de certificación del POS. La operación requiere verificación.');
-        }
+        $token = $this->getToken();
 
-        return $configured > 0 ? min($configured, $remaining) : $remaining;
-    }
-
-    private function connectionTimeout(int|float $timeout, ?int $posDeadlineNs): int|float
-    {
-        $configured = (int) config('digifact.connect_timeout', 5);
-
-        return $posDeadlineNs === null ? $configured : ($configured > 0 ? min($configured, $timeout) : $timeout);
-    }
-
-    private function authorizedRequest(int $timeout = 10, ?int $posDeadlineNs = null)
-    {
-        $token = $this->getToken(null, $posDeadlineNs);
-        $timeout = $this->remainingTimeout($timeout, $posDeadlineNs);
-
-        return Http::connectTimeout($this->connectionTimeout($timeout, $posDeadlineNs))
+        return Http::connectTimeout((int) config('digifact.connect_timeout', 5))
             ->timeout($timeout)
             ->acceptJson()
             ->asJson()

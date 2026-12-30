@@ -127,7 +127,7 @@ test('un resultado incierto temprano se vuelve a consultar sin parpadeos ni reen
     assert.deepEqual(time.checks, [300]);
     time.advance(1300);
     watch.observe({ status: 'failed', safe_to_edit: true });
-    time.advance(10000);
+    time.advance(15000);
     watch.verify();
     assert.deepEqual(time.checks, [300, 1300]);
 });
@@ -137,25 +137,34 @@ test('la confirmación inmediata cancela el temporizador y su respuesta tardía'
     const watch = time.start();
     time.advance(1200);
     watch.stop();
-    time.advance(10000);
+    time.advance(15000);
     watch.verify();
     assert.deepEqual(time.checks, []);
 });
 
-test('la recuperación se mide desde el clic y solo consulta mientras falta evidencia', () => {
+test('una respuesta válida antes de los quince segundos evita cualquier consulta preventiva', () => {
     const time = clock();
     time.advance(600);
     const watch = time.start();
-    time.advance(7499);
+    time.advance(12000);
+    watch.stop();
+    time.advance(16000);
     assert.deepEqual(time.checks, []);
-    time.advance(7500);
-    watch.observe({ status: 'not_found' });
-    time.advance(7750);
+});
+
+test('la recuperación empieza a los quince segundos desde el clic y admite la respuesta tardía', () => {
+    const time = clock();
+    time.advance(600);
+    const watch = time.start();
+    time.advance(14999);
+    assert.deepEqual(time.checks, []);
+    time.advance(15000);
     watch.observe({ status: 'fiscal_unknown', can_accept_provisional: false });
-    time.advance(8000);
-    watch.observe({ status: 'fiscal_unknown', can_accept_provisional: true });
-    time.advance(11000);
-    assert.deepEqual(time.checks, [7500, 7750, 8000]);
+    time.advance(16200);
+    watch.stop();
+    watch.verify();
+    time.advance(20000);
+    assert.deepEqual(time.checks, [15000]);
 });
 
 test('el fallo temprano consulta inmediatamente y el rechazo detiene el seguimiento', () => {
@@ -164,29 +173,28 @@ test('el fallo temprano consulta inmediatamente y el rechazo detiene el seguimie
     time.advance(450);
     watch.verify();
     watch.observe({ status: 'fiscal_rejected' });
-    time.advance(10000);
+    time.advance(15000);
     assert.deepEqual(time.checks, [450]);
 });
 
-test('el límite de 10 segundos no convierte una respuesta pendiente en aceptación', () => {
+test('el límite de 15 segundos no convierte una respuesta pendiente en aceptación', () => {
     const time = clock();
     const watch = time.start();
-    time.advance(7500);
-    time.advance(9800);
+    time.advance(14800);
     assert.equal(watch.remaining(), 200);
     watch.observe({ status: 'fiscal_pending' });
     time.advance(15000);
     assert.equal(watch.remaining(), 0);
-    assert.deepEqual(time.checks, [7500]);
+    assert.deepEqual(time.checks, []);
 });
 
 test('la pérdida de conexión conserva la operación y permite una consulta posterior', () => {
     const time = clock();
     const watch = time.start();
-    time.advance(7500);
+    time.advance(15000);
     watch.stop();
-    time.advance(11000);
-    assert.deepEqual(time.checks, [7500]);
+    time.advance(16000);
+    assert.deepEqual(time.checks, [15000]);
     const pos = fs.readFileSync(path.resolve(__dirname, '../../resources/js/Pages/Sales/POS.tsx'), 'utf8');
     const failure = pos.slice(pos.indexOf('async function consultFelStatus('), pos.indexOf('function finishProvisionalReceipt('));
     assert.match(failure, /Verificación pendiente/);

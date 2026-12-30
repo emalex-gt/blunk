@@ -1,5 +1,5 @@
-const FIRST_CHECK_MS = 7500;
-const DEADLINE_MS = 10000;
+export const POS_FEL_WAIT_SECONDS = 15;
+const DEADLINE_MS = POS_FEL_WAIT_SECONDS * 1000;
 const POLL_DELAY_MS = 250;
 
 export function parkedFelKey(scope: string, key: string) {
@@ -65,7 +65,7 @@ export function watchClassicFel(startedAt: number, check: () => void) {
         window.clearTimeout(timer);
         if (!stopped) check();
     };
-    timer = window.setTimeout(verify, Math.max(0, remaining() - (DEADLINE_MS - FIRST_CHECK_MS)));
+    timer = window.setTimeout(verify, remaining());
 
     return {
         verify,
