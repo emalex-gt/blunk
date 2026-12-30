@@ -10,6 +10,7 @@ use App\Models\Sale;
 use App\Services\BranchAccessService;
 use App\Models\OperationDraft;
 use App\Models\Supplier;
+use App\Models\TenantFelSetting;
 use App\Support\OperationDrafts;
 use App\Support\Permissions;
 use App\Support\IdempotencyService;
@@ -73,24 +74,29 @@ class OperationDraftController extends Controller
             return response()->json(['status' => 'not_found']);
         }
 
-        // Only a marked validation failure can be retried. Any technical or
-        // historical failure remains unresolved unless its fiscal state can be
-        // verified independently.
+        // Recheck the scoped claim and absence of an intent under the checkout lock.
         if (IdempotencyService::isSafelyRecoverableFailure($record)) {
             try {
-                $safe = app(IdempotencyService::class)->withPosCheckoutLock($businessId, $request->user()->id,
-                    $data['idempotency_key'], function () use ($record, $businessId, $data): bool {
+                $status = app(IdempotencyService::class)->withPosCheckoutLock($businessId, $request->user()->id,
+                    $data['idempotency_key'], function () use ($record, $businessId, $data): array {
                         $current = $record->fresh();
+                        if (! $current || ! IdempotencyService::isSafelyRecoverableFailure($current)
+                            || FiscalDocumentIntent::query()->where('business_id', $businessId)
+                                ->where('idempotency_key', $data['idempotency_key'])->exists()) {
+                            return ['status' => 'unresolved'];
+                        }
 
-                        return $current && IdempotencyService::isSafelyRecoverableFailure($current)
-                            && ! FiscalDocumentIntent::query()->where('business_id', $businessId)
-                                ->where('idempotency_key', $data['idempotency_key'])->exists();
+                        $message = $current->last_error === TenantFelSetting::MISSING_ISSUER_NAME
+                            ? $current->last_error : data_get($current->response_payload, 'document_type_error');
+
+                        return ['status' => 'failed', 'safe_to_edit' => true]
+                            + (is_string($message) && $message !== '' ? ['message' => $message] : []);
                     });
             } catch (IdempotencyConflictException) {
-                $safe = false;
+                $status = ['status' => 'unresolved'];
             }
 
-            return response()->json(['status' => $safe ? 'failed' : 'unresolved']);
+            return response()->json($status);
         }
 
         if (! in_array($record->result_type, ['sale', 'fiscal_document_intent'], true)) {

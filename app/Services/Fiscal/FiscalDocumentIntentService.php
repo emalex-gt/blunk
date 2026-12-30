@@ -88,7 +88,14 @@ class FiscalDocumentIntentService
                 if ($duplicate) {
                     $this->throwPendingDuplicate($duplicate);
                 }
-                $fiscalPayload = $this->invoiceService->buildIntentPayload($sale, $internalReference);
+                // This builder is local. Certification only starts after the POS transaction commits.
+                try {
+                    $fiscalPayload = $this->invoiceService->buildIntentPayload($sale, $internalReference);
+                } catch (FelException $exception) {
+                    throw ValidationException::withMessages([
+                        'document_type' => $exception->getMessage() ?: 'No se pudo preparar la factura FEL.',
+                    ]);
+                }
                 if (data_get($operationPayload, 'credit_reservation_invoice_plan.version') === CreditReservationCommercialInvoice::VERSION) {
                     $this->assertReservationFiscalPayload($sale, $sale->items, $fiscalPayload);
                 }

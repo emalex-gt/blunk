@@ -8,6 +8,8 @@ use Illuminate\Database\Eloquent\Relations\HasMany;
 
 class TenantFelSetting extends Model
 {
+    public const MISSING_ISSUER_NAME = 'Configura la razón social del emisor antes de certificar una nueva factura FEL.';
+
     protected $fillable = [
         'business_id',
         'provider',
@@ -76,7 +78,7 @@ class TenantFelSetting extends Model
     {
         $name = trim((string) $this->issuer_name);
         if ($name === '') {
-            throw new \App\Services\Fel\FelException('Configura la razón social del emisor antes de certificar una nueva factura FEL.');
+            throw new \App\Services\Fel\FelException(self::MISSING_ISSUER_NAME);
         }
 
         return $name;

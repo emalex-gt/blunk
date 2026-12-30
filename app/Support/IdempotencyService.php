@@ -3,6 +3,7 @@
 namespace App\Support;
 
 use App\Models\OperationIdempotencyKey;
+use App\Models\TenantFelSetting;
 use Closure;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
@@ -20,9 +21,12 @@ class IdempotencyService
     public static function isSafelyRecoverableFailure(OperationIdempotencyKey $record): bool
     {
         return $record->status === self::STATUS_FAILED
-            && ! $record->result_id
-            && ! $record->result_type
-            && data_get($record->response_payload, 'failure_kind') === self::FAILURE_KIND_VALIDATION;
+            && $record->result_id === null
+            && $record->result_type === null
+            && (data_get($record->response_payload, 'failure_kind') === self::FAILURE_KIND_VALIDATION
+                // Older POS versions recorded this specific local builder error before converting it to validation.
+                || ($record->operation_type === 'pos_sale' && $record->response_payload === null
+                    && $record->last_error === TenantFelSetting::MISSING_ISSUER_NAME));
     }
 
     public function withPosCheckoutLock(int $businessId, int $userId, string $key, Closure $checkout): mixed
@@ -359,6 +363,10 @@ class IdempotencyService
         $failurePayload = $exception instanceof ValidationException
             ? ['failure_kind' => self::FAILURE_KIND_VALIDATION]
             : null;
+        if ($operationType === 'pos_sale' && $exception instanceof ValidationException
+            && array_keys($exception->errors()) === ['document_type']) {
+            $failurePayload['document_type_error'] = $this->safeError($exception);
+        }
         $failurePayloadJson = $failurePayload === null
             ? null
             : json_encode($failurePayload, JSON_THROW_ON_ERROR);

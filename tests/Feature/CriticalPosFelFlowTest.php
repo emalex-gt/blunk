@@ -893,6 +893,116 @@ class CriticalPosFelFlowTest extends TestCase
         }
     }
 
+    public function test_pos_fel_independent_sales_continue_with_multiple_pending_operations(): void
+    {
+        [$business, $user] = $this->tenant(country: 'GT', modules: ['pos', 'cash_register', 'fel_gt'], allowInvoices: true);
+        $this->felSettings($business);
+        $branch = $this->setConfirmedFelBranchLocation($business);
+        $this->openCashRegister($business, $user);
+        $this->actingAs($user);
+        Http::fake();
+        $dispatches = 0;
+        $this->mockRealIntentPayload(function () use (&$dispatches) {
+            $dispatches++;
+            throw new \RuntimeException('Timeout de certificación simulado');
+        });
+        $pending = [];
+        foreach ([25, 45] as $amount) {
+            $product = $this->product($business, name: "Pendiente $amount", stock: 10, salePrice: $amount);
+            $payload = $this->salePayload($product, quantity: 1, total: $amount, documentType: 'invoice', customer: [
+                'name' => 'Consumidor Final', 'doc_type' => 'CF', 'doc_number' => 'CF', 'country' => 'GT', 'consumidor_final' => true,
+            ]);
+            $response = $this->from(route('sales.create'))->post(route('sales.store'), $payload);
+            $intent = FiscalDocumentIntent::query()->where('idempotency_key', $payload['idempotency_key'])->sole();
+            $this->assertSame(FiscalDocumentIntent::UNKNOWN, $intent->status);
+            $response->assertRedirect(route('sales.create'))->assertSessionHasNoErrors()
+                ->assertSessionHas('warning')->assertSessionHas('fiscal_intent_id', $intent->id);
+            $pending[] = $payload;
+        }
+        $this->assertSame(2, $dispatches);
+        $this->assertDatabaseCount('fiscal_document_intents', 2);
+        $ordinary = $this->product($business, name: 'Venta independiente', stock: 10, salePrice: 80);
+        $sale = $this->salePayload($ordinary, quantity: 1, total: 80);
+        $this->post(route('sales.store'), $sale)->assertSessionHasNoErrors();
+        $this->post(route('sales.store'), $sale)->assertSessionHasNoErrors();
+        foreach (array_reverse($pending) as $payload) {
+            $key = $payload['idempotency_key'];
+            $intent = FiscalDocumentIntent::query()->where('idempotency_key', $key)->sole();
+            $this->getJson(route('operation-drafts.pos-sale-status', ['idempotency_key' => $key, 'branch_id' => $branch->id]))
+                ->assertOk()->assertJsonPath('status', 'fiscal_unknown')->assertJsonPath('fiscal_intent_id', $intent->id)
+                ->assertJsonPath('safe_to_edit', false);
+            $this->post(route('sales.store'), $payload)->assertRedirect(route('sales.create'))->assertSessionHasNoErrors()
+                ->assertSessionHas('warning')->assertSessionHas('fiscal_intent_id', $intent->id);
+        }
+        $this->assertSame(2, $dispatches);
+        $this->assertDatabaseCount('fiscal_document_intents', 2);
+        $this->assertDatabaseCount('sales', 1);
+        $this->assertDatabaseCount('sale_payments', 1);
+        $this->assertDatabaseCount('stock_movements', 1);
+        $this->assertDatabaseCount('cash_movements', 1);
+        $this->assertSame('80.00', Sale::query()->sole()->total);
+        Http::assertNothingSent();
+    }
+
+    public function test_pos_fel_missing_issuer_rolls_back_before_dispatch_and_returns_the_original_error(): void
+    {
+        [$business, $user] = $this->tenant(country: 'GT', modules: ['pos', 'cash_register', 'fel_gt'], allowInvoices: true);
+        $this->felSettings($business)->update(['issuer_name' => null]);
+        $branch = $this->setConfirmedFelBranchLocation($business);
+        $product = $this->product($business, stock: 10, salePrice: 100);
+        $this->openCashRegister($business, $user);
+        Http::fake();
+        $this->mockRealIntentPayload(fn () => $this->fail('La validación local no debe enviar una certificación.'));
+        $payload = $this->salePayload($product, quantity: 1, total: 100, documentType: 'invoice', customer: [
+            'name' => 'Consumidor Final', 'doc_type' => 'CF', 'doc_number' => 'CF', 'country' => 'GT', 'consumidor_final' => true,
+        ]);
+        $this->actingAs($user)->from(route('sales.create'))->post(route('sales.store'), $payload)
+            ->assertSessionHasErrors(['document_type' => TenantFelSetting::MISSING_ISSUER_NAME]);
+        $record = OperationIdempotencyKey::query()->where('idempotency_key', $payload['idempotency_key'])->sole();
+        $this->assertSame(IdempotencyService::STATUS_FAILED, $record->status);
+        $this->assertSame(IdempotencyService::FAILURE_KIND_VALIDATION, $record->response_payload['failure_kind']);
+        $this->assertNull($record->result_id);
+        $this->assertNull($record->result_type);
+        $this->assertSame(TenantFelSetting::MISSING_ISSUER_NAME, $record->last_error);
+        $url = route('operation-drafts.pos-sale-status', ['idempotency_key' => $payload['idempotency_key'], 'branch_id' => $branch->id]);
+        for ($i = 0; $i < 2; $i++) {
+            $this->getJson($url)->assertOk()->assertExactJson([
+                'status' => 'failed', 'safe_to_edit' => true, 'message' => TenantFelSetting::MISSING_ISSUER_NAME,
+            ]);
+        }
+        foreach (['sales', 'sale_items', 'sale_payments', 'stock_movements', 'cash_movements', 'fiscal_document_intents'] as $table) {
+            $this->assertDatabaseCount($table, 0);
+        }
+        Http::assertNothingSent();
+    }
+
+    public function test_pos_fel_historical_failure_requires_exact_local_error_and_no_fiscal_evidence(): void
+    {
+        [$business, $user] = $this->tenant(country: 'GT', modules: ['pos', 'fel_gt'], allowInvoices: true);
+        $branch = BranchInventory::defaultBranchForBusiness($business);
+        $key = 'historical-issuer-'.uniqid();
+        $record = OperationIdempotencyKey::query()->create([
+            'business_id' => $business->id, 'branch_id' => $branch->id, 'user_id' => $user->id,
+            'operation_type' => 'pos_sale', 'idempotency_key' => $key, 'request_hash' => hash('sha256', $key),
+            'status' => 'failed', 'last_error' => TenantFelSetting::MISSING_ISSUER_NAME, 'expires_at' => now()->addDay(),
+        ]);
+        $url = route('operation-drafts.pos-sale-status', ['idempotency_key' => $key, 'branch_id' => $branch->id]);
+        $this->actingAs($user)->getJson($url)->assertOk()->assertExactJson([
+            'status' => 'failed', 'safe_to_edit' => true, 'message' => TenantFelSetting::MISSING_ISSUER_NAME,
+        ]);
+        $this->assertNull($record->fresh()->response_payload);
+        foreach (['Timeout', TenantFelSetting::MISSING_ISSUER_NAME.' Timeout'] as $error) {
+            $record->update(['last_error' => $error]);
+            $this->getJson($url)->assertOk()->assertExactJson(['status' => 'unresolved']);
+        }
+        $record->update(['last_error' => TenantFelSetting::MISSING_ISSUER_NAME, 'response_payload' => ['status' => 'unknown']]);
+        $this->getJson($url)->assertOk()->assertExactJson(['status' => 'unresolved']);
+        $record->update(['response_payload' => null]);
+        $intent = $this->unknownFiscalIntent($business, $user);
+        $intent->update(['idempotency_key' => $key]);
+        $this->getJson($url)->assertOk()->assertExactJson(['status' => 'unresolved']);
+    }
+
     public function test_only_marked_validation_failures_without_a_fiscal_intent_are_recoverable_pos_drafts(): void
     {
         [$business, $user] = $this->tenant(country: 'GT', modules: ['pos']);
